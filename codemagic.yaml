@@ -1,0 +1,143 @@
+workflows:
+  android-apk-download:
+    name: Mark-LVII JARVIS — Instant APK Download
+    max_build_duration: 60
+    instance_type: linux_x2
+    environment:
+      java: 21
+      vars:
+        GRADLE_VERSION: "9.3.1"
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: main
+          include: true
+          source: true
+        - pattern: master
+          include: true
+          source: true
+    scripts:
+      - name: Prepare Android SDK, Keystore & Environment
+        script: |
+          set -e
+          # Configure Android SDK path for Codemagic CI runner
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          echo "sdk.dir=$SDK_ROOT" > "$CM_BUILD_DIR/local.properties"
+
+          # Ensure .env exists for Secrets Gradle Plugin
+          if [ ! -f "$CM_BUILD_DIR/.env" ] && [ -f "$CM_BUILD_DIR/.env.example" ]; then
+            cp "$CM_BUILD_DIR/.env.example" "$CM_BUILD_DIR/.env"
+          fi
+
+          # Restore project debug.keystore from debug.keystore.base64 so debugConfig signs cleanly
+          if [ ! -f "$CM_BUILD_DIR/debug.keystore" ]; then
+            if [ -f "$CM_BUILD_DIR/debug.keystore.base64" ]; then
+              base64 -d "$CM_BUILD_DIR/debug.keystore.base64" > "$CM_BUILD_DIR/debug.keystore"
+            else
+              keytool -genkeypair -v \
+                -keystore "$CM_BUILD_DIR/debug.keystore" \
+                -storepass android \
+                -alias androiddebugkey \
+                -keypass android \
+                -keyalg RSA -keysize 2048 -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US"
+            fi
+          fi
+
+          # Accept Android SDK licenses and install SDK 36.1 / 36 required by AGP 9.1.1
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager "platform-tools" "platforms;android-36" "platforms;android-36.1" "build-tools;36.0.0" || true
+
+      - name: Install Gradle 9.3.1 & Build Installable APK
+        script: |
+          set -e
+          if [ -x "$CM_BUILD_DIR/gradlew" ]; then
+            GRADLE_CMD="$CM_BUILD_DIR/gradlew"
+          else
+            GRADLE_DIR="$HOME/.gradle-dist/gradle-${GRADLE_VERSION}"
+            if [ ! -x "$GRADLE_DIR/bin/gradle" ]; then
+              mkdir -p "$HOME/.gradle-dist"
+              curl -fsSL "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip" -o "/tmp/gradle-${GRADLE_VERSION}.zip"
+              unzip -q "/tmp/gradle-${GRADLE_VERSION}.zip" -d "$HOME/.gradle-dist"
+            fi
+            GRADLE_CMD="$GRADLE_DIR/bin/gradle"
+          fi
+
+          "$GRADLE_CMD" --version
+          "$GRADLE_CMD" :app:assembleDebug --no-daemon --stacktrace
+
+          # Provide a clean named copy for one-tap APK download
+          if [ -f "app/build/outputs/apk/debug/app-debug.apk" ]; then
+            cp "app/build/outputs/apk/debug/app-debug.apk" "app/build/outputs/apk/debug/Mark-LVII-JARVIS.apk"
+          fi
+    artifacts:
+      - app/build/outputs/apk/debug/Mark-LVII-JARVIS.apk
+      - app/build/outputs/apk/debug/*.apk
+    publishing:
+      email:
+        recipients:
+          - safick0007@gmail.com
+        notify:
+          success: true
+          failure: true
+
+  android-release-aab-apk:
+    name: Mark-LVII JARVIS — Signed Release APK & AAB
+    max_build_duration: 60
+    instance_type: linux_x2
+    environment:
+      java: 21
+      android_signing:
+        - keystore_reference
+      vars:
+        GRADLE_VERSION: "9.3.1"
+    scripts:
+      - name: Prepare Release Signing & SDK
+        script: |
+          set -e
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          echo "sdk.dir=$SDK_ROOT" > "$CM_BUILD_DIR/local.properties"
+
+          if [ ! -f "$CM_BUILD_DIR/.env" ] && [ -f "$CM_BUILD_DIR/.env.example" ]; then
+            cp "$CM_BUILD_DIR/.env.example" "$CM_BUILD_DIR/.env"
+          fi
+
+          # Map Codemagic keystore environment variables to app/build.gradle.kts release signingConfig
+          export KEYSTORE_PATH="${CM_KEYSTORE_PATH:-$CM_BUILD_DIR/my-upload-key.jks}"
+          export STORE_PASSWORD="${CM_KEYSTORE_PASSWORD:-}"
+          export KEY_PASSWORD="${CM_KEY_PASSWORD:-}"
+
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager "platform-tools" "platforms;android-36" "platforms;android-36.1" "build-tools;36.0.0" || true
+
+      - name: Install Gradle 9.3.1 & Build Release APK + AAB
+        script: |
+          set -e
+          export KEYSTORE_PATH="${CM_KEYSTORE_PATH:-$CM_BUILD_DIR/my-upload-key.jks}"
+          export STORE_PASSWORD="${CM_KEYSTORE_PASSWORD:-}"
+          export KEY_PASSWORD="${CM_KEY_PASSWORD:-}"
+
+          if [ -x "$CM_BUILD_DIR/gradlew" ]; then
+            GRADLE_CMD="$CM_BUILD_DIR/gradlew"
+          else
+            GRADLE_DIR="$HOME/.gradle-dist/gradle-${GRADLE_VERSION}"
+            if [ ! -x "$GRADLE_DIR/bin/gradle" ]; then
+              mkdir -p "$HOME/.gradle-dist"
+              curl -fsSL "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip" -o "/tmp/gradle-${GRADLE_VERSION}.zip"
+              unzip -q "/tmp/gradle-${GRADLE_VERSION}.zip" -d "$HOME/.gradle-dist"
+            fi
+            GRADLE_CMD="$GRADLE_DIR/bin/gradle"
+          fi
+
+          "$GRADLE_CMD" :app:assembleRelease :app:bundleRelease --no-daemon --stacktrace
+    artifacts:
+      - app/build/outputs/apk/release/*.apk
+      - app/build/outputs/bundle/release/*.aab
+    publishing:
+      email:
+        recipients:
+          - safick0007@gmail.com
+        notify:
+          success: true
+          failure: true

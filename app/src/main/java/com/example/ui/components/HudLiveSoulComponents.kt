@@ -1,0 +1,546 @@
+package com.example.ui.components
+
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CallEnd
+import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.Piano
+import androidx.compose.material.icons.filled.SpatialAudioOff
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import com.example.core.livesoul.LiveSoulStatus
+import com.example.core.livesoul.LiveSoulUiState
+import com.example.core.livesoul.LiveSoulVoicePreset
+import com.example.data.AssistantSettings
+import com.example.ui.theme.ArcCyan
+import com.example.ui.theme.ArcCyanBright
+import com.example.ui.theme.HudBorderCyan
+import com.example.ui.theme.HudCrimsonAlert
+import com.example.ui.theme.HudDeepSpace
+import com.example.ui.theme.HudEmerald
+import com.example.ui.theme.HudPanelDark
+import com.example.ui.theme.HudTextMuted
+import com.example.ui.theme.HudTextPrimary
+import com.example.ui.theme.HudTextSecondary
+import com.example.ui.theme.JarvisGold
+import com.example.ui.theme.JarvisGoldBright
+import com.example.ui.theme.OrbitronFamily
+
+/**
+ * Dedicated glowing circular "Live Soul Mode" trigger button placed right beside
+ * the signature gold Voice Mic button on the JARVIS Home Screen HUD dock.
+ */
+@Composable
+fun LiveSoulDockButton(
+    state: LiveSoulUiState,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val active = state.isActive
+    val transition = rememberInfiniteTransition(label = "live_soul_btn")
+    val pulse by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1600, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "soul_glow"
+    )
+
+    val ringColor = when {
+        state.status == LiveSoulStatus.SPEAKING -> JarvisGoldBright
+        state.status == LiveSoulStatus.LISTENING -> HudEmerald
+        state.status == LiveSoulStatus.CONNECTING -> ArcCyanBright
+        else -> ArcCyan
+    }
+
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = modifier
+            .clip(RoundedCornerShape(16.dp))
+            .testTag("live_soul_toggle_button")
+            .clickable(onClick = onClick)
+            .padding(horizontal = 6.dp, vertical = 4.dp)
+    ) {
+        Box(
+            modifier = Modifier.size(56.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val center = Offset(size.width / 2f, size.height / 2f)
+                val baseR = size.minDimension * 0.42f
+                val reactiveBoost = if (active) (state.outputAmplitude.coerceAtLeast(state.inputAmplitude) * 5.dp.toPx()) else 0f
+
+                // Outer glowing soul aura
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            ringColor.copy(alpha = if (active) 0.42f + pulse * 0.18f else 0.16f + pulse * 0.08f),
+                            Color.Transparent
+                        ),
+                        center = center,
+                        radius = size.minDimension * 0.52f + reactiveBoost
+                    ),
+                    radius = size.minDimension * 0.52f + reactiveBoost,
+                    center = center
+                )
+
+                // Dark metallic center disc
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            if (active) ringColor.copy(alpha = 0.28f) else Color(0xFF0E293C),
+                            HudDeepSpace
+                        ),
+                        center = center,
+                        radius = baseR
+                    ),
+                    radius = baseR,
+                    center = center
+                )
+
+                // Luminous cyan-gold gradient border ring
+                drawCircle(
+                    brush = Brush.sweepGradient(
+                        colors = listOf(ringColor, JarvisGoldBright, ArcCyanBright, ringColor),
+                        center = center
+                    ),
+                    radius = baseR,
+                    center = center,
+                    style = Stroke(width = if (active) 2.4.dp.toPx() else 1.6.dp.toPx())
+                )
+            }
+
+            Icon(
+                imageVector = Icons.Default.GraphicEq,
+                contentDescription = if (active) "End Live Soul Mode" else "Start Live Soul Mode",
+                tint = if (active) ringColor else ArcCyanBright,
+                modifier = Modifier.size(23.dp)
+            )
+        }
+
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = if (active) "SOUL ON" else "LIVE SOUL",
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = OrbitronFamily,
+                fontSize = 8.5.sp,
+                fontWeight = FontWeight.Bold,
+                color = if (active) ringColor else JarvisGoldBright,
+                letterSpacing = 0.6.sp
+            ),
+            maxLines = 1
+        )
+    }
+}
+
+/**
+ * Active HUD Indicator & Controls shown while Gemini Live Soul Mode is streaming native audio:
+ * - "LIVE SOUL ACTIVE • EMOTIONAL AUDIO" glowing badge
+ * - Live Bangla/English rolling transcription line
+ * - Low-volume Ambient Piano toggle for poetry/recitation
+ * - One-tap "End Session" button
+ */
+@Composable
+fun LiveSoulActiveBanner(
+    state: LiveSoulUiState,
+    onToggleAmbientPiano: (Boolean) -> Unit,
+    onEndSession: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val accent = when (state.status) {
+        LiveSoulStatus.SPEAKING -> JarvisGoldBright
+        LiveSoulStatus.LISTENING -> HudEmerald
+        LiveSoulStatus.CONNECTING -> ArcCyanBright
+        else -> ArcCyan
+    }
+    val statusBadge = when (state.status) {
+        LiveSoulStatus.CONNECTING -> "CONNECTING..."
+        LiveSoulStatus.SPEAKING -> "SPEAKING"
+        LiveSoulStatus.LISTENING -> "LISTENING"
+        else -> "ACTIVE"
+    }
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = HudPanelDark.copy(alpha = 0.96f),
+        border = BorderStroke(1.5.dp, accent),
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp)
+            .testTag("live_soul_active_banner")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(
+                    Brush.horizontalGradient(
+                        listOf(
+                            accent.copy(alpha = 0.16f),
+                            ArcCyan.copy(alpha = 0.08f),
+                            JarvisGold.copy(alpha = 0.10f)
+                        )
+                    )
+                )
+                .padding(horizontal = 12.dp, vertical = 10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(9.dp)
+                            .clip(CircleShape)
+                            .background(accent)
+                    )
+                    Spacer(Modifier.width(7.dp))
+                    Column {
+                        Text(
+                            text = "LIVE SOUL ACTIVE • EMOTIONAL AUDIO",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = OrbitronFamily,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = accent
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "${state.voicePreset} • $statusBadge • Interrupt anytime (Barge-In)",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 10.sp,
+                                color = HudTextSecondary
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            // Optional rolling native audio transcript preview
+            val transcriptLine = when {
+                state.liveJarvisTranscript.isNotBlank() -> "JARVIS: ${state.liveJarvisTranscript}"
+                state.liveUserTranscript.isNotBlank() -> "YOU: ${state.liveUserTranscript}"
+                else -> ""
+            }
+            if (transcriptLine.isNotBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = transcriptLine,
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        color = HudTextPrimary,
+                        fontSize = 11.5.sp
+                    ),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            Spacer(Modifier.height(8.dp))
+
+            // Quick Controls: Ambient Soft Piano Toggle + End Session Button
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (state.ambientPianoEnabled) JarvisGold.copy(alpha = 0.22f) else HudDeepSpace,
+                    border = BorderStroke(
+                        1.dp,
+                        if (state.ambientPianoEnabled) JarvisGoldBright else HudBorderCyan
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("live_soul_piano_toggle")
+                        .clickable { onToggleAmbientPiano(!state.ambientPianoEnabled) }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Piano,
+                            contentDescription = "Toggle ambient poetry piano",
+                            tint = if (state.ambientPianoEnabled) JarvisGoldBright else ArcCyanBright,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (state.ambientPianoEnabled) "Piano: ON" else "Soft Piano",
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                color = if (state.ambientPianoEnabled) JarvisGoldBright else HudTextPrimary,
+                                fontWeight = FontWeight.SemiBold
+                            ),
+                            maxLines = 1
+                        )
+                    }
+                }
+
+                Button(
+                    onClick = onEndSession,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = HudCrimsonAlert,
+                        contentColor = Color.White
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("end_live_soul_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.CallEnd,
+                        contentDescription = "End Live Soul session",
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = "End Session",
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Control Dashboard Settings card for configuring Live Soul Mode (Gemini Live Native Audio):
+ * - Voice preset selector (Charon / Fenrir / Puck)
+ * - Default ambient soft piano toggle for poetry & soothing sessions
+ * - Quick Launch Live Soul button
+ */
+@Composable
+fun LiveSoulSettingsCard(
+    settings: AssistantSettings,
+    liveSoulState: LiveSoulUiState,
+    onUpdateSettings: ((AssistantSettings) -> AssistantSettings) -> Unit,
+    onStartLiveSoul: () -> Unit,
+    onStopLiveSoul: () -> Unit
+) {
+    val context = LocalContext.current
+    val activeVoice = LiveSoulVoicePreset.fromId(settings.liveSoulVoicePreset)
+    val micPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) onStartLiveSoul()
+    }
+
+    HudGlassCard(accentGold = true) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Default.SpatialAudioOff,
+                    contentDescription = null,
+                    tint = JarvisGoldBright,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = "LIVE SOUL MODE (GEMINI LIVE)",
+                    style = MaterialTheme.typography.labelLarge.copy(color = JarvisGoldBright)
+                )
+            }
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = if (liveSoulState.isActive) HudEmerald.copy(alpha = 0.2f) else HudPanelDark,
+                border = BorderStroke(1.dp, if (liveSoulState.isActive) HudEmerald else HudBorderCyan),
+                modifier = Modifier.testTag("live_soul_settings_status_badge")
+            ) {
+                Text(
+                    text = if (liveSoulState.isActive) "LIVE" else activeVoice.voiceId.uppercase(),
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        color = if (liveSoulState.isActive) HudEmerald else ArcCyanBright,
+                        fontWeight = FontWeight.Bold
+                    ),
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                )
+            }
+        }
+
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = "Real-time bidirectional native audio powered by Firebase AI Logic (zero manual API key). Supports natural Bangla & English emotion, genuine laughter, poetic recitation, gentle acapella humming/singing, and instant mid-sentence barge-in with hardware AEC & Noise Suppression.",
+            style = MaterialTheme.typography.bodySmall.copy(color = HudTextSecondary)
+        )
+
+        Spacer(Modifier.height(10.dp))
+
+        Text(
+            text = "NATIVE VOICE PRESET (${activeVoice.titleEn})",
+            style = MaterialTheme.typography.labelMedium.copy(color = ArcCyanBright)
+        )
+        Spacer(Modifier.height(4.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            LiveSoulVoicePreset.entries.forEach { preset ->
+                val selected = activeVoice == preset
+                FilterChip(
+                    selected = selected,
+                    onClick = {
+                        onUpdateSettings { it.copy(liveSoulVoicePreset = preset.voiceId) }
+                    },
+                    label = {
+                        Text(
+                            text = preset.voiceId,
+                            textAlign = TextAlign.Center,
+                            maxLines = 1
+                        )
+                    },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = JarvisGold.copy(alpha = 0.26f),
+                        selectedLabelColor = JarvisGoldBright
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("live_soul_voice_${preset.voiceId.lowercase()}_chip")
+                )
+            }
+        }
+        Text(
+            text = "${activeVoice.titleEn} • ${activeVoice.subtitleBn}",
+            style = MaterialTheme.typography.labelSmall.copy(color = HudTextMuted)
+        )
+
+        Spacer(Modifier.height(10.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Soft Ambient Piano for Poetry",
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        color = HudTextPrimary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                )
+                Text(
+                    text = "Plays gentle low-volume Rhodes chords that auto-duck while JARVIS speaks",
+                    style = MaterialTheme.typography.labelSmall.copy(color = HudTextSecondary)
+                )
+            }
+            Switch(
+                checked = settings.liveSoulAmbientPiano,
+                onCheckedChange = { enabled ->
+                    onUpdateSettings { it.copy(liveSoulAmbientPiano = enabled) }
+                },
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = HudDeepSpace,
+                    checkedTrackColor = JarvisGoldBright
+                ),
+                modifier = Modifier.testTag("live_soul_ambient_piano_settings_switch")
+            )
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        if (liveSoulState.isActive) {
+            OutlinedButton(
+                onClick = onStopLiveSoul,
+                border = BorderStroke(1.dp, HudCrimsonAlert),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("settings_stop_live_soul_button")
+            ) {
+                Icon(Icons.Default.CallEnd, contentDescription = null, tint = HudCrimsonAlert, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("End Active Live Soul Session", color = HudCrimsonAlert, fontWeight = FontWeight.Bold)
+            }
+        } else {
+            Button(
+                onClick = {
+                    val hasMic = ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.RECORD_AUDIO
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (hasMic) onStartLiveSoul() else micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = ArcCyan,
+                    contentColor = HudDeepSpace
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("settings_start_live_soul_button")
+            ) {
+                Icon(Icons.Default.GraphicEq, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Launch Live Soul Mode (${activeVoice.voiceId})", fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}

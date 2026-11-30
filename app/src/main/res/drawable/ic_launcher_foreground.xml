@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer tactical gold ring inside 66dp safe zone (radius 28 from center 54,54) -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,26 A28,28 0 1,1 53.99,26 Z"
+        android:strokeWidth="2.8"
+        android:strokeColor="#E6B84C" />
+    <!-- Cyan halo ring -->
+    <path
+        android:fillColor="#1800E5FF"
+        android:pathData="M54,30 A24,24 0 1,1 53.99,30 Z"
+        android:strokeWidth="2.0"
+        android:strokeColor="#00E5FF" />
+    <!-- 8 Gold Arc Reactor Coil Segments -->
+    <path
+        android:fillColor="#E6B84C"
+        android:pathData="M51.5,27.5 L56.5,27.5 L55.8,35.5 L52.2,35.5 Z" />
+    <path
+        android:fillColor="#E6B84C"
+        android:pathData="M51.5,80.5 L56.5,80.5 L55.8,72.5 L52.2,72.5 Z" />
+    <path
+        android:fillColor="#E6B84C"
+        android:pathData="M27.5,51.5 L35.5,52.2 L35.5,55.8 L27.5,56.5 Z" />
+    <path
+        android:fillColor="#E6B84C"
+        android:pathData="M80.5,51.5 L72.5,52.2 L72.5,55.8 L80.5,56.5 Z" />
+    <path
+        android:fillColor="#E6B84C"
+        android:pathData="M34.5,37.8 L37.8,34.5 L42.5,40.2 L40.2,42.5 Z" />
+    <path
+        android:fillColor="#E6B84C"
+        android:pathData="M73.5,70.2 L70.2,73.5 L65.5,67.8 L67.8,65.5 Z" />
+    <path
+        android:fillColor="#E6B84C"
+        android:pathData="M70.2,34.5 L73.5,37.8 L67.8,42.5 L65.5,40.2 Z" />
+    <path
+        android:fillColor="#E6B84C"
+        android:pathData="M37.8,73.5 L34.5,70.2 L40.2,65.5 L42.5,67.8 Z" />
+    <!-- Luminous cyan inner energy ring -->
+    <path
+        android:fillColor="#4400E5FF"
+        android:pathData="M54,39 A15,15 0 1,1 53.99,39 Z"
+        android:strokeWidth="2.4"
+        android:strokeColor="#64F3FF" />
+    <!-- Bright Arc Core -->
+    <path
+        android:fillColor="#E0FBFF"
+        android:pathData="M54,45 A9,9 0 1,1 53.99,45 Z" />
+    <!-- Center Precision Ring -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,48.5 A5.5,5.5 0 1,1 53.99,48.5 Z"
+        android:strokeWidth="1.2"
+        android:strokeColor="#00B8D4" />
+</vector>

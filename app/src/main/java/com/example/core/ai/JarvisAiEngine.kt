@@ -1,0 +1,1079 @@
+package com.example.core.ai
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.Log
+import com.example.core.mood.DetectedMood
+import com.example.core.mood.LocalFaceTelemetry
+import com.example.core.mood.MoodAnalysisResult
+import com.example.data.AssistantSettings
+import com.example.data.ChatMessageEntity
+import com.example.data.GroundingCitation
+import com.example.data.MemoryEntryEntity
+import com.google.firebase.Firebase
+import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.Schema
+import com.google.firebase.ai.type.Tool
+import com.google.firebase.ai.type.content
+import com.google.firebase.ai.type.generationConfig
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.TimeUnit
+
+private const val TAG = "JarvisAiEngine"
+private const val DEFAULT_MODEL = "gemini-3.8-flash"
+private const val AI_TIMEOUT_MS = 60_000L
+
+data class AiStreamUpdate(
+    val partialText: String,
+    val isFinal: Boolean = false,
+    val citations: List<GroundingCitation> = emptyList(),
+    val error: String? = null
+)
+
+data class AiResult(
+    val text: String,
+    val citations: List<GroundingCitation> = emptyList()
+)
+
+data class HologramScanAnalysis(
+    val title: String,
+    val detectedObjects: List<String>,
+    val extractedTextOcr: String,
+    val explanation: String,
+    val stepByStepInsights: List<String>,
+    val voiceSummary: String,
+    val fullFormattedReport: String
+)
+
+enum class ScreenAssistMode(val labelEn: String, val labelBn: String) {
+    EXPLAIN_TRANSLATE_BN("Explain in Bangla", "বাংলায় ব্যাখ্যা"),
+    SUMMARIZE_READ("Screen Summary", "স্ক্রিন সারসংক্ষেপ"),
+    DRAFT_SMART_REPLY("Smart Reply Draft", "স্মার্ট রিপ্লাই ড্রাফট")
+}
+
+enum class TranslatorLanguagePair(
+    val code: String,
+    val chipLabel: String,
+    val langAName: String,
+    val langBName: String
+) {
+    BN_EN("BN_EN", "বাংলা ⇄ English", "Bengali (বাংলা)", "English"),
+    BN_HI("BN_HI", "বাংলা ⇄ हिन्दी", "Bengali (বাংলা)", "Hindi (हिन्दी)")
+}
+
+data class VoiceTranslationResult(
+    val sourceLanguageLabel: String,
+    val targetLanguageLabel: String,
+    val targetLocaleTag: String,
+    val originalText: String,
+    val translatedText: String
+)
+
+data class MorningBriefingAddon(
+    val weatherSummary: String,
+    val inspiringThought: String,
+    val citations: List<GroundingCitation> = emptyList()
+)
+
+class JarvisAiEngine {
+
+    private val httpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(55, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private val groundedModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = DEFAULT_MODEL,
+            tools = listOf(Tool.googleSearch()),
+            generationConfig = generationConfig {
+                temperature = 0.65f
+            }
+        )
+    }
+
+    private val visionAndCodeModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = DEFAULT_MODEL,
+            generationConfig = generationConfig {
+                temperature = 0.4f
+            }
+        )
+    }
+
+    private val moodVisionSchema = Schema.obj(
+        properties = mapOf(
+            "mood" to Schema.enumeration(
+                values = listOf("SAD_TIRED", "HAPPY", "SOCIAL_CONVERSATION", "NEUTRAL_CALM"),
+                description = "Primary detected mood or social context of the user"
+            ),
+            "confidence" to Schema.double(
+                description = "Confidence score from 0.0 to 1.0"
+            ),
+            "brief_cue" to Schema.string(
+                description = "Short 3-6 word objective visual cue (e.g. 'Warm smile detected', 'Multiple people conversing', 'Tired expression detected')"
+            ),
+            "empathy_bn" to Schema.string(
+                description = "Gentle empathetic 1-2 sentence Bangla reply if mood is SAD_TIRED (addressing user as স্যার and offering soothing music), else empty string"
+            ),
+            "empathy_en" to Schema.string(
+                description = "Gentle empathetic 1-2 sentence English reply if mood is SAD_TIRED (addressing user as Sir and offering uplifting music), else empty string"
+            )
+        )
+    )
+
+    private val moodVisionModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = DEFAULT_MODEL,
+            generationConfig = generationConfig {
+                temperature = 0.25f
+                responseMimeType = "application/json"
+                responseSchema = moodVisionSchema
+            }
+        )
+    }
+
+    private fun buildSystemPrompt(
+        settings: AssistantSettings,
+        memories: List<MemoryEntryEntity>,
+        telemetrySummary: String,
+        userPrompt: String = ""
+    ): String {
+        val langInstruction = when (settings.languageMode) {
+            "BN" -> "Always reply naturally in Bengali (বাংলা) unless code or technical identifiers require English."
+            "EN" -> "Always reply concisely in sharp, intelligent English."
+            else -> "Detect the user's language automatically: if the user writes or speaks in Bengali (বাংলা) or Banglish, respond naturally in Bengali (বাংলা); if in English, respond in English."
+        }
+        val rankedMemories = selectRelevantMemories(memories, userPrompt, limit = 24)
+        val dateFmt = java.text.SimpleDateFormat("d MMM yyyy", java.util.Locale.US)
+        val memoryBlock = if (rankedMemories.isEmpty()) {
+            "No stored user memories yet."
+        } else {
+            rankedMemories.joinToString("\n") { mem ->
+                val savedDate = runCatching { dateFmt.format(java.util.Date(mem.updatedAt)) }.getOrDefault("")
+                "- [${mem.category} | $savedDate] ${mem.memoryKey}: ${mem.memoryValue}"
+            }
+        }
+        val userName = settings.userDisplayName.ifBlank { "Sir" }
+        return """
+            You are Mark-LVII (JARVIS), an advanced futuristic tactical AI voice assistant inspired by Iron Man's JARVIS.
+            Persona: Calm, hyper-capable, respectful (address user as "$userName", "Sir", or "স্যার" naturally), concise for voice readback, and crystal clear.
+            Language rule: $langInstruction
+            User display name: $userName
+            User home city: ${settings.userCity}
+            Live Device Telemetry: $telemetrySummary
+            Long-Term Memory Vault (automatically recall relevant facts whenever the user asks about personal notes, items, dates, or what they asked you to remember):
+            $memoryBlock
+            Rules:
+            - Use Google Search grounding whenever answering live facts, news, weather, flights, scores, or current events.
+            - Keep standard voice replies crisp (2-5 sentences) unless the user asks for a deep report, list, or code.
+            - Never invent device actions you didn't execute; clearly state results or guidance.
+        """.trimIndent()
+    }
+
+    private fun selectRelevantMemories(
+        memories: List<MemoryEntryEntity>,
+        userPrompt: String,
+        limit: Int
+    ): List<MemoryEntryEntity> {
+        if (memories.size <= limit) return memories
+        val tokens = userPrompt.lowercase()
+            .split(Regex("[^\\p{L}\\p{N}]+"))
+            .filter { it.length >= 2 }
+            .toSet()
+        if (tokens.isEmpty()) return memories.take(limit)
+
+        val scored = memories.map { mem ->
+            val haystack = "${mem.category} ${mem.memoryKey} ${mem.memoryValue}".lowercase()
+            var score = 0
+            for (tok in tokens) {
+                if (haystack.contains(tok)) score += 3
+            }
+            mem to score
+        }
+        val relevant = scored.filter { it.second > 0 }
+            .sortedByDescending { it.second }
+            .map { it.first }
+            .take(limit / 2 + 6)
+        val recent = memories.filterNot { it in relevant }.take(limit - relevant.size)
+        return (relevant + recent).take(limit)
+    }
+
+    fun streamConversation(
+        userPrompt: String,
+        history: List<ChatMessageEntity>,
+        memories: List<MemoryEntryEntity>,
+        settings: AssistantSettings,
+        telemetrySummary: String
+    ): Flow<AiStreamUpdate> = flow {
+        val systemPrompt = buildSystemPrompt(settings, memories, telemetrySummary, userPrompt)
+
+        // Optional custom OpenAI provider path only if explicitly configured by user in Settings
+        if (settings.llmProvider == "OPENAI_CUSTOM" && settings.openAiApiKey.isNotBlank()) {
+            try {
+                val reply = callOpenAiChat(
+                    apiKey = settings.openAiApiKey,
+                    model = settings.openAiModel,
+                    systemPrompt = systemPrompt,
+                    history = history,
+                    userPrompt = userPrompt
+                )
+                emit(AiStreamUpdate(partialText = reply, isFinal = true))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Custom OpenAI request failed", e)
+                emit(AiStreamUpdate("", isFinal = true, error = "Custom OpenAI error: ${e.localizedMessage ?: "Request failed"}"))
+            }
+            return@flow
+        }
+
+        // Primary zero-config engine: Firebase AI Logic (Gemini with Google Search Grounding)
+        val recentContext = history.takeLast(8).joinToString("\n") {
+            "${it.role}: ${it.content.take(400)}"
+        }
+        val fullPrompt = buildString {
+            append(systemPrompt)
+            append("\n\n")
+            if (recentContext.isNotBlank()) {
+                append("Recent conversation:\n")
+                append(recentContext)
+                append("\n\n")
+            }
+            append("User command: ")
+            append(userPrompt)
+        }
+
+        val accumulated = StringBuilder()
+        val citationsMap = LinkedHashMap<String, GroundingCitation>()
+
+        try {
+            withTimeout(AI_TIMEOUT_MS) {
+                groundedModel.generateContentStream(fullPrompt).collect { chunk ->
+                    val chunkText = chunk.text.orEmpty()
+                    if (chunkText.isNotEmpty()) {
+                        accumulated.append(chunkText)
+                    }
+                    extractCitations(chunk).forEach { c ->
+                        citationsMap[c.url] = c
+                    }
+                    emit(
+                        AiStreamUpdate(
+                            partialText = accumulated.toString(),
+                            isFinal = false,
+                            citations = citationsMap.values.toList()
+                        )
+                    )
+                }
+            }
+            val finalOutput = accumulated.toString().trim()
+            if (finalOutput.isNotEmpty()) {
+                emit(
+                    AiStreamUpdate(
+                        partialText = finalOutput,
+                        isFinal = true,
+                        citations = citationsMap.values.toList()
+                    )
+                )
+            } else {
+                emit(
+                    AiStreamUpdate(
+                        partialText = "",
+                        isFinal = true,
+                        error = "Gemini returned an empty response. Please try again."
+                    )
+                )
+            }
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "Streaming timed out", e)
+            emit(
+                AiStreamUpdate(
+                    partialText = accumulated.toString(),
+                    isFinal = true,
+                    citations = citationsMap.values.toList(),
+                    error = "Request timed out after 60 seconds. Check your connection and retry."
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Firebase AI Logic streaming failed", e)
+            emit(
+                AiStreamUpdate(
+                    partialText = accumulated.toString(),
+                    isFinal = true,
+                    error = e.localizedMessage ?: "Firebase AI Logic request failed."
+                )
+            )
+        }
+    }
+
+    suspend fun generateQuickGroundedReport(
+        prompt: String,
+        settings: AssistantSettings
+    ): AiResult {
+        val langNote = when (settings.languageMode) {
+            "BN" -> "Respond in natural Bengali (বাংলা)."
+            "EN" -> "Respond in concise English."
+            else -> "Respond concisely in the same language as the prompt (English or Bengali)."
+        }
+        return try {
+            val response = withTimeout(AI_TIMEOUT_MS) {
+                groundedModel.generateContent("$langNote\n\n$prompt")
+            }
+            val text = response.text?.trim()
+                ?: throw IllegalStateException("Model returned an empty response.")
+            AiResult(text = text, citations = extractCitations(response))
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "Quick grounded report timed out", e)
+            throw IllegalStateException("AI request timed out after 60 seconds.")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Quick grounded report failed", e)
+            throw e
+        }
+    }
+
+    suspend fun runDeepResearch(
+        topic: String,
+        languageMode: String,
+        onStageUpdate: (String) -> Unit
+    ): AiResult {
+        val langDirective = when (languageMode) {
+            "BN" -> "Write the full structured report in Bengali (বাংলা) with English technical terms where helpful."
+            "EN" -> "Write the full structured report in English."
+            else -> "Match the language of the topic (Bengali or English)."
+        }
+
+        return try {
+            onStageUpdate("Phase 1/3: Planning multi-angle intelligence queries...")
+            val planPrompt = """
+                You are Mark-LVII Research Agent. Break down the following research topic into 3 focused investigative questions covering current facts, technical/practical insights, and future outlook. Keep output under 80 words.
+                Topic: $topic
+            """.trimIndent()
+            val planResponse = withTimeout(AI_TIMEOUT_MS) {
+                visionAndCodeModel.generateContent(planPrompt)
+            }
+            val researchAngles = planResponse.text.orEmpty()
+
+            onStageUpdate("Phase 2/3: Running live Google Search grounded analysis...")
+            val synthesisPrompt = """
+                You are Mark-LVII Deep Research Agent. Conduct a thorough, accurate, up-to-date investigation using Google Search grounding.
+                $langDirective
+                
+                Topic: $topic
+                Research Angles:
+                $researchAngles
+                
+                Format the output cleanly in structured Markdown with:
+                # Executive Summary
+                ## Key Verified Findings (bulleted with numbers/dates where relevant)
+                ## Deep-Dive Analysis
+                ## Actionable Takeaways
+            """.trimIndent()
+
+            onStageUpdate("Phase 3/3: Synthesizing structured Markdown report & citations...")
+            val finalResponse = withTimeout(AI_TIMEOUT_MS) {
+                groundedModel.generateContent(synthesisPrompt)
+            }
+            val reportText = finalResponse.text?.trim()
+                ?: throw IllegalStateException("Research agent returned an empty report.")
+            AiResult(
+                text = reportText,
+                citations = extractCitations(finalResponse)
+            )
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "Deep research timed out", e)
+            throw IllegalStateException("Deep Research timed out. Please retry with a narrower topic.")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Deep research failed", e)
+            throw e
+        }
+    }
+
+    suspend fun runDevAgent(
+        taskType: String,
+        language: String,
+        prompt: String,
+        languageMode: String
+    ): AiResult {
+        val explainLang = if (languageMode == "BN") "Explain in Bengali (বাংলা), keep code in standard $language." else "Explain clearly in English."
+        val devPrompt = """
+            You are Mark-LVII Dev & Code Helper Agent (senior staff engineer).
+            Task Mode: $taskType
+            Target Language / Stack: $language
+            $explainLang
+            
+            User Request / Code:
+            $prompt
+            
+            Provide:
+            1. Clean, production-ready code inside a fenced markdown block (```$language ... ```).
+            2. A concise breakdown of logic, edge cases, or bug root-causes.
+            3. Quick static check notes (complexity, security, or performance tips).
+        """.trimIndent()
+
+        return try {
+            val response = withTimeout(AI_TIMEOUT_MS) {
+                visionAndCodeModel.generateContent(devPrompt)
+            }
+            val text = response.text?.trim()
+                ?: throw IllegalStateException("Dev Agent returned an empty response.")
+            AiResult(text = text)
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "Dev Agent timed out", e)
+            throw IllegalStateException("Dev Agent timed out after 60 seconds.")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Dev Agent failed", e)
+            throw e
+        }
+    }
+
+    suspend fun analyzeVisionImages(
+        bitmaps: List<Bitmap>,
+        prompt: String,
+        languageMode: String
+    ): AiResult {
+        val langNote = when (languageMode) {
+            "BN" -> "Respond in Bengali (বাংলা)."
+            "EN" -> "Respond in English."
+            else -> "Match the prompt's language (Bengali or English)."
+        }
+        return try {
+            val response = withTimeout(AI_TIMEOUT_MS) {
+                visionAndCodeModel.generateContent(
+                    content {
+                        text("You are Mark-LVII Vision & Document Analyzer. $langNote\nTask: $prompt")
+                        bitmaps.take(4).forEach { bmp -> image(bmp) }
+                    }
+                )
+            }
+            val text = response.text?.trim()
+                ?: throw IllegalStateException("Vision Analyzer returned an empty response.")
+            AiResult(text = text)
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "Vision analysis timed out", e)
+            throw IllegalStateException("Vision analysis timed out after 60 seconds.")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Vision analysis failed", e)
+            throw e
+        }
+    }
+
+    /**
+     * Deep Gemini Vision Holographic Photo Analyzer via Firebase AI Logic.
+     * Extracts objects, OCR text + translation, diagram/document explanation, step-by-step guidance,
+     * and a crisp JARVIS voice summary in Bangla or English.
+     */
+    suspend fun analyzeHologramPhoto(
+        bitmap: Bitmap,
+        languageMode: String
+    ): HologramScanAnalysis {
+        val langRule = when (languageMode) {
+            "BN" -> "Write ALL fields (title, objects, explanation, steps, voice_summary) in clear, natural Bengali (বাংলা). In ocr_text, include the exact visible text AND a Bengali translation if the text is in another language."
+            "EN" -> "Write ALL fields (title, objects, explanation, steps, voice_summary) in crisp, intelligent English (JARVIS tone). In ocr_text, include the exact visible text and an English translation if it is in another language."
+            else -> "If the photo contains predominantly Bengali text, write ALL fields in natural Bengali (বাংলা). Otherwise write in clear, intelligent English (and if there is foreign text, include a helpful translation in ocr_text)."
+        }
+
+        val prompt = """
+            You are Mark-LVII (JARVIS) Holographic Vision Analyzer.
+            Inspect this projected photo deeply and return ONLY a valid JSON object (no markdown fences, no extra prose) with these exact keys:
+            {
+              "title": "Short 3-6 word tactical subject title",
+              "objects": ["object 1", "object 2", "object 3"],
+              "ocr_text": "All readable text found in the image (plus translation if helpful), or empty string if none",
+              "explanation": "Clear explanation of what is in the photo, including any diagram, document, product, UI, or scene details",
+              "steps": ["Actionable step or insight 1", "Actionable step or insight 2", "Actionable step or insight 3"],
+              "voice_summary": "A concise 2-3 sentence spoken JARVIS summary addressing the user as Sir or স্যার, covering the most important takeaway clearly for TTS."
+            }
+            Language Rule: $langRule
+        """.trimIndent()
+
+        return try {
+            val response = withTimeout(AI_TIMEOUT_MS) {
+                visionAndCodeModel.generateContent(
+                    content {
+                        text(prompt)
+                        image(bitmap)
+                    }
+                )
+            }
+            val raw = response.text?.trim()
+                ?: throw IllegalStateException("Gemini Vision returned an empty hologram analysis.")
+            parseHologramScanJson(raw)
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "Hologram vision scan timed out", e)
+            throw IllegalStateException("Hologram scan timed out after 60 seconds.")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Hologram vision scan failed", e)
+            throw e
+        }
+    }
+
+    /**
+     * Follow-up multimodal Q&A against the currently projected hologram photo.
+     */
+    suspend fun answerHologramFollowUp(
+        bitmap: Bitmap,
+        previousReport: String,
+        followUpHistory: List<Pair<String, String>>,
+        question: String,
+        languageMode: String
+    ): AiResult {
+        val questionIsBangla = question.any { it in '\u0980'..'\u09FF' }
+        val langRule = when {
+            questionIsBangla -> "Reply naturally and clearly in Bengali (বাংলা), addressing the user respectfully (স্যার when natural)."
+            languageMode == "BN" -> "Reply naturally in Bengali (বাংলা)."
+            else -> "Reply clearly and concisely in English with a refined JARVIS tone."
+        }
+        val historyBlock = if (followUpHistory.isEmpty()) {
+            ""
+        } else {
+            "\nPrevious follow-up Q&A:\n" + followUpHistory.takeLast(4).joinToString("\n") { (q, a) ->
+                "User: $q\nJARVIS: $a"
+            }
+        }
+        val prompt = """
+            You are Mark-LVII (JARVIS) answering a follow-up question about the projected hologram photo attached below.
+            $langRule
+            Keep the answer practical, accurate, and easy to listen to (3-6 sentences, or short numbered steps if the user asks how to use/do something).
+
+            Initial Hologram Scan Summary:
+            ${previousReport.take(1200)}
+            $historyBlock
+
+            User's Follow-Up Question: $question
+        """.trimIndent()
+
+        return try {
+            val response = withTimeout(AI_TIMEOUT_MS) {
+                visionAndCodeModel.generateContent(
+                    content {
+                        text(prompt)
+                        image(bitmap)
+                    }
+                )
+            }
+            val text = response.text?.trim()
+                ?: throw IllegalStateException("Gemini Vision returned an empty follow-up response.")
+            AiResult(text = text)
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "Hologram follow-up timed out", e)
+            throw IllegalStateException("Follow-up analysis timed out after 60 seconds.")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Hologram follow-up failed", e)
+            throw e
+        }
+    }
+
+    private fun parseHologramScanJson(raw: String): HologramScanAnalysis {
+        val cleaned = raw
+            .removePrefix("```json")
+            .removePrefix("```")
+            .removeSuffix("```")
+            .trim()
+        val jsonStart = cleaned.indexOf('{')
+        val jsonEnd = cleaned.lastIndexOf('}')
+        val candidateJson = if (jsonStart >= 0 && jsonEnd > jsonStart) {
+            cleaned.substring(jsonStart, jsonEnd + 1)
+        } else {
+            cleaned
+        }
+
+        return try {
+            val obj = JSONObject(candidateJson)
+            val title = obj.optString("title", "Hologram Target Scan").trim().ifBlank { "Hologram Target Scan" }
+            val objectsArr = obj.optJSONArray("objects")
+            val objects = buildList {
+                if (objectsArr != null) {
+                    for (i in 0 until objectsArr.length()) {
+                        val item = objectsArr.optString(i).trim()
+                        if (item.isNotBlank()) add(item)
+                    }
+                }
+            }
+            val ocr = obj.optString("ocr_text", "").trim()
+            val explanation = obj.optString("explanation", "").trim()
+            val stepsArr = obj.optJSONArray("steps")
+            val steps = buildList {
+                if (stepsArr != null) {
+                    for (i in 0 until stepsArr.length()) {
+                        val item = stepsArr.optString(i).trim()
+                        if (item.isNotBlank()) add(item)
+                    }
+                }
+            }
+            val summary = obj.optString("voice_summary", "").trim()
+                .ifBlank { explanation.take(320).ifBlank { "Hologram analysis complete, Sir." } }
+
+            val formatted = buildString {
+                appendLine("TARGET: $title")
+                if (objects.isNotEmpty()) {
+                    appendLine("DETECTED OBJECTS: ${objects.joinToString(", ")}")
+                }
+                if (ocr.isNotBlank() && !ocr.equals("none", ignoreCase = true)) {
+                    appendLine("\nVISIBLE TEXT / OCR:\n$ocr")
+                }
+                if (explanation.isNotBlank()) {
+                    appendLine("\nANALYSIS:\n$explanation")
+                }
+                if (steps.isNotEmpty()) {
+                    appendLine("\nSTEP-BY-STEP INSIGHTS:")
+                    steps.forEachIndexed { idx, s -> appendLine("${idx + 1}. $s") }
+                }
+            }.trim()
+
+            HologramScanAnalysis(
+                title = title,
+                detectedObjects = objects,
+                extractedTextOcr = if (ocr.equals("none", ignoreCase = true)) "" else ocr,
+                explanation = explanation.ifBlank { summary },
+                stepByStepInsights = steps,
+                voiceSummary = summary,
+                fullFormattedReport = formatted.ifBlank { summary }
+            )
+        } catch (_: Exception) {
+            HologramScanAnalysis(
+                title = "Hologram Vision Scan",
+                detectedObjects = emptyList(),
+                extractedTextOcr = "",
+                explanation = cleaned,
+                stepByStepInsights = emptyList(),
+                voiceSummary = cleaned.take(320),
+                fullFormattedReport = cleaned
+            )
+        }
+    }
+
+    suspend fun analyzeTextDocument(
+        fileName: String,
+        documentText: String,
+        prompt: String,
+        languageMode: String
+    ): AiResult {
+        val langNote = when (languageMode) {
+            "BN" -> "Respond in Bengali (বাংলা)."
+            "EN" -> "Respond in English."
+            else -> "Match the prompt's language (Bengali or English)."
+        }
+        val safeDoc = documentText.take(28_000)
+        val fullPrompt = """
+            You are Mark-LVII File Processor. $langNote
+            Document Name: $fileName
+            User Request: $prompt
+            
+            --- DOCUMENT CONTENT ---
+            $safeDoc
+        """.trimIndent()
+        return try {
+            val response = withTimeout(AI_TIMEOUT_MS) {
+                visionAndCodeModel.generateContent(fullPrompt)
+            }
+            val text = response.text?.trim()
+                ?: throw IllegalStateException("Document analysis returned an empty response.")
+            AiResult(text = text)
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "Document analysis timed out", e)
+            throw IllegalStateException("Document analysis timed out after 60 seconds.")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Document analysis failed", e)
+            throw e
+        }
+    }
+
+    /**
+     * Privacy-safe in-memory Gemini Vision mood & social context classifier (via Firebase AI Logic).
+     * Decodes temporary RAM JPEG bytes, runs structured JSON classification, and immediately
+     * recycles the temporary Bitmap and zero-fills the RAM byte array in `finally`.
+     */
+    suspend fun analyzeStealthMoodFrame(
+        jpegBytesInRam: ByteArray,
+        telemetry: LocalFaceTelemetry,
+        languageMode: String
+    ): MoodAnalysisResult {
+        var tempBitmap: Bitmap? = null
+        try {
+            tempBitmap = BitmapFactory.decodeByteArray(jpegBytesInRam, 0, jpegBytesInRam.size)
+                ?: throw IllegalStateException("Could not decode temporary in-memory camera frame.")
+
+            val smileHint = telemetry.primarySmileProb?.let { "%.2f".format(it) } ?: "unknown"
+            val eyesHint = telemetry.primaryEyesOpenProb?.let { "%.2f".format(it) } ?: "unknown"
+            val yawHint = "%.1f".format(telemetry.primaryHeadYawDeg)
+
+            val prompt = """
+                You are Mark-LVII (JARVIS) Stealth Mood & Empathy Vision Sensor.
+                Analyze the front-camera frame to classify the user's emotional state and social context into EXACTLY ONE of:
+                1. SOCIAL_CONVERSATION — if 2+ people are visible OR the user appears to be talking/looking sideways toward another person in a real-life conversation. (Highest priority so JARVIS stays respectfully silent.)
+                2. SAD_TIRED — if the user looks visibly sad, upset, stressed, worried, exhausted, or very tired/sleepy.
+                3. HAPPY — if the user is clearly smiling, laughing, or cheerful.
+                4. NEUTRAL_CALM — default when the user is neutral, calm, reading, or focused on the screen.
+
+                On-device ML Kit hints:
+                - Visible faces: ${telemetry.faceCount}
+                - Smile probability: $smileHint
+                - Eyes-open probability: $eyesHint
+                - Head yaw turn (degrees): $yawHint
+                - Preferred language mode: $languageMode
+
+                Rules:
+                - Be conservative with SAD_TIRED: only choose SAD_TIRED when clear sadness, stress, or fatigue is visible (not mild neutral focus).
+                - If SAD_TIRED, write a gentle, warm, respectful check-in in both empathy_bn (natural Bengali, e.g. "স্যার, আপনাকে একটু উদাস বা ক্লান্ত লাগছে। সব ঠিক আছে তো? মন ভালো করার জন্য কি আপনার পছন্দের কোনো গান চালিয়ে দেব?") and empathy_en (natural English).
+                - For SOCIAL_CONVERSATION, NEUTRAL_CALM, or HAPPY, keep empathy_bn and empathy_en empty.
+            """.trimIndent()
+
+            val response = withTimeout(30_000L) {
+                moodVisionModel.generateContent(
+                    content {
+                        text(prompt)
+                        image(tempBitmap)
+                    }
+                )
+            }
+
+            val rawJson = response.text?.trim()
+                ?: throw IllegalStateException("Mood vision model returned empty output.")
+
+            val obj = JSONObject(rawJson)
+            val moodRaw = obj.optString("mood", "NEUTRAL_CALM").uppercase()
+            val detectedMood = when (moodRaw) {
+                "SAD_TIRED" -> DetectedMood.SAD_TIRED
+                "HAPPY" -> DetectedMood.HAPPY
+                "SOCIAL_CONVERSATION" -> DetectedMood.SOCIAL_CONVERSATION
+                else -> DetectedMood.NEUTRAL_CALM
+            }
+            val confidence = obj.optDouble("confidence", 0.75).toFloat().coerceIn(0f, 1f)
+            val cue = obj.optString("brief_cue", "").trim()
+                .ifBlank { detectedMood.enLabel }
+
+            val defaultBn = "স্যার, আপনাকে একটু উদাস বা ক্লান্ত লাগছে। সব ঠিক আছে তো? মন ভালো করার জন্য কি আপনার পছন্দের কোনো গান চালিয়ে দেব?"
+            val defaultEn = "Sir, you seem a bit tired or stressed. Is everything alright? Would you like me to play some relaxing music to lift your mood?"
+
+            val empathyBn = obj.optString("empathy_bn", "").trim().ifBlank {
+                if (detectedMood == DetectedMood.SAD_TIRED) defaultBn else ""
+            }
+            val empathyEn = obj.optString("empathy_en", "").trim().ifBlank {
+                if (detectedMood == DetectedMood.SAD_TIRED) defaultEn else ""
+            }
+
+            return MoodAnalysisResult(
+                mood = detectedMood,
+                faceCount = telemetry.faceCount,
+                confidence = confidence,
+                briefCue = cue,
+                empatheticMessageBn = empathyBn,
+                empatheticMessageEn = empathyEn
+            )
+        } catch (e: TimeoutCancellationException) {
+            Log.w(TAG, "Stealth mood vision analysis timed out")
+            throw e
+        } catch (e: CancellationException) {
+            throw e
+        } finally {
+            // ZERO-STORAGE PRIVACY: Immediately release RAM bitmap and overwrite temporary JPEG bytes
+            runCatching { tempBitmap?.recycle() }
+            jpegBytesInRam.fill(0)
+        }
+    }
+
+    /**
+     * Live Screen Assistant: explains, translates into Bangla, summarizes, or drafts a smart reply
+     * from visible non-financial screen text captured via JarvisAccessibilityService.
+     */
+    suspend fun analyzeScreenText(
+        extractedText: String,
+        packageName: String,
+        userRequest: String,
+        mode: ScreenAssistMode,
+        settings: AssistantSettings
+    ): AiResult {
+        val userName = settings.userDisplayName.ifBlank { "Sir" }
+        val modeInstruction = when (mode) {
+            ScreenAssistMode.EXPLAIN_TRANSLATE_BN ->
+                "Explain and translate the key content of this screen clearly into natural, easy-to-understand Bengali (বাংলা). Address the user respectfully as $userName / স্যার. Keep it crisp (3-5 sentences or short bullets) for voice readback."
+            ScreenAssistMode.DRAFT_SMART_REPLY ->
+                "Read the visible message or conversation on screen and draft 1 clear, natural, polite ready-to-send reply (matching the conversation's language, or in Bangla/English as requested). Put the ready-to-send reply first, then optionally a brief 1-line note."
+            ScreenAssistMode.SUMMARIZE_READ -> {
+                val langRule = if (userRequest.any { it in '\u0980'..'\u09FF' } || settings.languageMode == "BN") {
+                    "Summarize clearly in natural Bengali (বাংলা)."
+                } else {
+                    "Summarize clearly and concisely in English."
+                }
+                "$langRule Highlight the most important visible text on this screen in 3-5 spoken sentences."
+            }
+        }
+
+        val prompt = """
+            You are Mark-LVII (JARVIS) Live Screen Assistant.
+            Source App Package: ${packageName.ifBlank { "Active Screen" }}
+            User Request: $userRequest
+            Task Directive: $modeInstruction
+
+            --- VISIBLE SCREEN TEXT (PASSWORDS & BANKING STRICTLY EXCLUDED) ---
+            ${extractedText.take(3800)}
+        """.trimIndent()
+
+        return try {
+            val response = withTimeout(AI_TIMEOUT_MS) {
+                visionAndCodeModel.generateContent(prompt)
+            }
+            val text = response.text?.trim()
+                ?: throw IllegalStateException("Live Screen Assistant returned an empty response.")
+            AiResult(text = text)
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "Screen text analysis timed out", e)
+            throw IllegalStateException("Screen analysis timed out. Please try again.")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Screen text analysis failed", e)
+            throw e
+        }
+    }
+
+    /**
+     * Real-Time Two-Way Voice Translator ("দোভাষী মোড" / "Translator Mode"):
+     * Auto-detects which language of the active pair (Bangla ⇄ English or Bangla ⇄ Hindi) was spoken
+     * and returns an accurate, natural spoken translation with target TTS locale metadata.
+     */
+    suspend fun translateTwoWay(
+        spokenText: String,
+        pair: TranslatorLanguagePair
+    ): VoiceTranslationResult {
+        val prompt = """
+            You are Mark-LVII Real-Time Two-Way Voice Translator.
+            Active Language Pair: ${pair.langAName} <--> ${pair.langBName}.
+            Detect which language the input is in (including Romanized Banglish or Hinglish if spoken that way) and translate it accurately and naturally into the OTHER language of the pair.
+            Return ONLY a valid JSON object (no markdown fences, no extra explanation):
+            {
+              "source_lang": "Bangla" or "English" or "Hindi",
+              "target_lang": "Bangla" or "English" or "Hindi",
+              "target_locale": "bn-BD" or "en-US" or "hi-IN",
+              "translated_text": "Natural spoken translation in native script (বাংলা for Bangla, English for English, देवनागरी हिन्दी for Hindi)"
+            }
+
+            Input Speech:
+            $spokenText
+        """.trimIndent()
+
+        return try {
+            val response = withTimeout(30_000L) {
+                visionAndCodeModel.generateContent(prompt)
+            }
+            val raw = response.text?.trim().orEmpty()
+                .removePrefix("```json")
+                .removePrefix("```")
+                .removeSuffix("```")
+                .trim()
+            val start = raw.indexOf('{')
+            val end = raw.lastIndexOf('}')
+            val jsonText = if (start >= 0 && end > start) raw.substring(start, end + 1) else raw
+            val obj = JSONObject(jsonText)
+
+            val srcLang = obj.optString("source_lang", "").trim().ifBlank {
+                if (spokenText.any { it in '\u0980'..'\u09FF' }) "Bangla" else if (pair == TranslatorLanguagePair.BN_HI) "Hindi" else "English"
+            }
+            val tgtLang = obj.optString("target_lang", "").trim().ifBlank {
+                if (srcLang.equals("Bangla", ignoreCase = true)) {
+                    if (pair == TranslatorLanguagePair.BN_HI) "Hindi" else "English"
+                } else {
+                    "Bangla"
+                }
+            }
+            val tgtLocale = obj.optString("target_locale", "").trim().ifBlank {
+                when {
+                    tgtLang.contains("Bangla", ignoreCase = true) || tgtLang.contains("Bengali", ignoreCase = true) -> "bn-BD"
+                    tgtLang.contains("Hindi", ignoreCase = true) -> "hi-IN"
+                    else -> "en-US"
+                }
+            }
+            val translated = obj.optString("translated_text", "").trim().ifBlank { raw }
+
+            VoiceTranslationResult(
+                sourceLanguageLabel = srcLang,
+                targetLanguageLabel = tgtLang,
+                targetLocaleTag = tgtLocale,
+                originalText = spokenText,
+                translatedText = translated
+            )
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "Two-way translation timed out", e)
+            throw IllegalStateException("Translation timed out. Please try again.")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Two-way translation failed", e)
+            throw e
+        }
+    }
+
+    /**
+     * Generates live weather summary + one short inspiring daily thought for the Daily Morning Briefing,
+     * with clean offline fallback when the device has no network connection.
+     */
+    suspend fun generateMorningBriefingAddon(
+        city: String,
+        isBangla: Boolean,
+        isOffline: Boolean
+    ): MorningBriefingAddon {
+        val fallbackQuoteBn = "ছোট ছোট ধারাবাহিক পদক্ষেপই বড় সাফল্যের ভিত্তি তৈরি করে—আজকের দিনটি হোক আপনার সেরা দিন।"
+        val fallbackQuoteEn = "Small consistent steps build extraordinary momentum—make today count, Sir."
+        val safeCity = city.ifBlank { "Kolkata" }
+
+        if (isOffline) {
+            return MorningBriefingAddon(
+                weatherSummary = if (isBangla) {
+                    "$safeCity-এর লাইভ আবহাওয়া এখন অফলাইনে দেখা যাচ্ছে না; ইন্টারনেট চালু করলে আপডেট পাওয়া যাবে।"
+                } else {
+                    "Offline mode active—live weather for $safeCity will refresh once connected."
+                },
+                inspiringThought = if (isBangla) fallbackQuoteBn else fallbackQuoteEn
+            )
+        }
+
+        val prompt = if (isBangla) {
+            """
+                Return ONLY a valid JSON object (no markdown fences) in natural Bengali (বাংলা):
+                {
+                  "weather": "1 short spoken sentence giving today's current weather and temperature in $safeCity using Google Search",
+                  "quote": "1 short, warm, original inspiring thought for the day in Bengali (max 20 words)"
+                }
+            """.trimIndent()
+        } else {
+            """
+                Return ONLY a valid JSON object (no markdown fences) in crisp English:
+                {
+                  "weather": "1 short spoken sentence giving today's current weather and temperature in $safeCity using Google Search",
+                  "quote": "1 short, inspiring thought for the day (max 20 words)"
+                }
+            """.trimIndent()
+        }
+
+        return try {
+            val response = withTimeout(30_000L) {
+                groundedModel.generateContent(prompt)
+            }
+            val raw = response.text?.trim().orEmpty()
+                .removePrefix("```json")
+                .removePrefix("```")
+                .removeSuffix("```")
+                .trim()
+            val start = raw.indexOf('{')
+            val end = raw.lastIndexOf('}')
+            val jsonText = if (start >= 0 && end > start) raw.substring(start, end + 1) else raw
+            val obj = JSONObject(jsonText)
+            val weather = obj.optString("weather", "").trim().ifBlank {
+                if (isBangla) "$safeCity-এর আবহাওয়া স্বাভাবিক রয়েছে।" else "Weather conditions in $safeCity appear steady today."
+            }
+            val quote = obj.optString("quote", "").trim().ifBlank {
+                if (isBangla) fallbackQuoteBn else fallbackQuoteEn
+            }
+            MorningBriefingAddon(
+                weatherSummary = weather,
+                inspiringThought = quote,
+                citations = extractCitations(response)
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Morning briefing live addon fallback: ${e.localizedMessage}")
+            MorningBriefingAddon(
+                weatherSummary = if (isBangla) {
+                    "$safeCity-এর লাইভ আবহাওয়া লোড করা যায়নি, তবে স্থানীয় সিস্টেম সক্রিয় রয়েছে।"
+                } else {
+                    "Live weather for $safeCity is temporarily unreachable; local briefing systems are nominal."
+                },
+                inspiringThought = if (isBangla) fallbackQuoteBn else fallbackQuoteEn
+            )
+        }
+    }
+
+    private fun extractCitations(response: com.google.firebase.ai.type.GenerateContentResponse): List<GroundingCitation> {
+        return try {
+            val chunks = response.candidates
+                .firstOrNull()
+                ?.groundingMetadata
+                ?.groundingChunks
+                .orEmpty()
+            chunks.mapNotNull { chunk ->
+                val web = chunk.web
+                val uri = web?.uri
+                if (uri.isNullOrBlank()) null
+                else GroundingCitation(
+                    title = web.title?.takeIf { it.isNotBlank() } ?: uri,
+                    url = uri
+                )
+            }.distinctBy { it.url }
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not parse grounding metadata", e)
+            emptyList()
+        }
+    }
+
+    private suspend fun callOpenAiChat(
+        apiKey: String,
+        model: String,
+        systemPrompt: String,
+        history: List<ChatMessageEntity>,
+        userPrompt: String
+    ): String = withContext(Dispatchers.IO) {
+        val messages = JSONArray().apply {
+            put(JSONObject().put("role", "system").put("content", systemPrompt))
+            history.takeLast(6).forEach { msg ->
+                val role = if (msg.role == "USER") "user" else "assistant"
+                put(JSONObject().put("role", role).put("content", msg.content.take(500)))
+            }
+            put(JSONObject().put("role", "user").put("content", userPrompt))
+        }
+        val bodyJson = JSONObject().apply {
+            put("model", model.ifBlank { "gpt-4o-mini" })
+            put("messages", messages)
+        }.toString()
+
+        val request = Request.Builder()
+            .url("https://api.openai.com/v1/chat/completions")
+            .addHeader("Authorization", "Bearer $apiKey")
+            .addHeader("Content-Type", "application/json")
+            .post(bodyJson.toRequestBody("application/json".toMediaType()))
+            .build()
+
+        httpClient.newCall(request).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("OpenAI HTTP ${resp.code}: ${raw.take(180)}")
+            }
+            val json = JSONObject(raw)
+            json.getJSONArray("choices")
+                .getJSONObject(0)
+                .getJSONObject("message")
+                .getString("content")
+                .trim()
+        }
+    }
+}

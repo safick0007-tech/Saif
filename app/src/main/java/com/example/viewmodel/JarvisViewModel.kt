@@ -1,0 +1,3549 @@
+package com.example.viewmodel
+
+import android.app.Application
+import android.app.KeyguardManager
+import android.content.Context
+import android.graphics.Bitmap
+import android.net.Uri
+import android.util.Log
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.viewModelScope
+import com.example.core.DeviceActionsController
+import com.example.core.FileProcessor
+import com.example.core.LoadedAttachment
+import com.example.core.ReminderScheduler
+import com.example.core.RingerModeTarget
+import com.example.core.SystemMonitor
+import com.example.core.accessibility.AccessibilitySafetyShield
+import com.example.core.accessibility.AccessibilityShieldUiState
+import com.example.core.accessibility.JarvisAccessibilityBridge
+import com.example.core.accessibility.SafeGestureDirection
+import com.example.core.accessibility.SafeGlobalAction
+import com.example.core.ai.JarvisAiEngine
+import com.example.core.ai.ScreenAssistMode
+import com.example.core.ai.TranslatorLanguagePair
+import com.example.core.comms.CallAnswerController
+import com.example.core.comms.ContactCandidate
+import com.example.core.comms.ContactsLookupHelper
+import com.example.core.comms.WhatsAppCommandParser
+import com.example.core.livesoul.LiveSoulEngine
+import com.example.core.livesoul.LiveSoulStatus
+import com.example.core.media.JarvisMediaController
+import com.example.core.media.LocalAudioLibrary
+import com.example.core.media.MediaControlAction
+import com.example.core.media.StreamingProvider
+import com.example.core.media.VolumeFeedbackResult
+import com.example.core.mood.DetectedMood
+import com.example.core.mood.EmpatheticCheckInCard
+import com.example.core.mood.MoodSensorUiState
+import com.example.core.mood.StealthMoodSensorEngine
+import com.example.core.mood.StealthSampleOutcome
+import com.example.core.notifications.IncomingMessageNotification
+import com.example.core.notifications.NotificationReaderBridge
+import com.example.core.notifications.NotificationReaderUiState
+import com.example.core.scheduler.ParsedPhotoScheduleCommand
+import com.example.core.scheduler.ScheduledPhotoAlarmManager
+import com.example.core.scheduler.ScheduledPhotoExecutionService
+import com.example.core.scheduler.ScheduledPhotoJson
+import com.example.core.scheduler.ScheduledPhotoStorage
+import com.example.core.scheduler.SharePlatformCatalog
+import com.example.core.voice.AudioConflictMonitor
+import com.example.core.voice.AudioConflictReason
+import com.example.core.voice.LockScreenListeningBridge
+import com.example.core.voice.LockScreenServiceUiState
+import com.example.core.voice.PhoneCallState
+import com.example.core.voice.VisemeShape
+import com.example.core.voice.VoiceEngine
+import com.example.core.voice.VoiceState
+import com.example.data.ActionLogEntity
+import com.example.data.AssistantSettings
+import com.example.data.ChatMessageEntity
+import com.example.data.GroundingCitation
+import com.example.data.InteractionMode
+import com.example.data.JarvisDatabase
+import com.example.data.JarvisPreferences
+import com.example.data.JarvisRepository
+import com.example.data.MemoryCategory
+import com.example.data.MemoryEntryEntity
+import com.example.data.MessageRole
+import com.example.data.PluginActionType
+import com.example.data.PluginCommandEntity
+import com.example.data.ReminderEntity
+import com.example.data.RoutineEntity
+import com.example.data.RoutineStep
+import com.example.data.RoutineStepType
+import com.example.data.ScheduledPhotoJobEntity
+import com.example.data.ScheduledPhotoStatus
+import com.example.data.UndoActionType
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+private const val TAG = "JarvisViewModel"
+
+class JarvisViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val appContext = application.applicationContext
+    private val database = JarvisDatabase.getInstance(appContext)
+    private val preferences = JarvisPreferences(appContext)
+    private val repository = JarvisRepository(database, preferences)
+    private val aiEngine = JarvisAiEngine()
+    private val systemMonitor = SystemMonitor(appContext)
+    private val deviceActions = DeviceActionsController(appContext)
+    private val fileProcessor = FileProcessor(appContext)
+    private val mediaController = JarvisMediaController(appContext, viewModelScope)
+    private val moodSensorEngine = StealthMoodSensorEngine(appContext)
+    private val liveSoulEngine = LiveSoulEngine(
+        context = appContext,
+        onSessionEndedUnexpectedly = { reason ->
+            handleLiveSoulUnexpectedEnd(reason)
+        }
+    )
+    private var resumeHandsFreeAfterLiveSoul: Boolean = false
+
+    private val voiceEngine = VoiceEngine(
+        context = appContext,
+        scope = viewModelScope,
+        onCommandRecognized = { spoken ->
+            processCommand(spoken, fromVoice = true)
+        },
+        onWakeWordTriggered = {
+            deviceActions.vibratePulse(45L)
+            _hudState.update { it.copy(activeTaskLabel = "WAKE WORD DETECTED // LISTENING") }
+        },
+        onVoiceError = { msg ->
+            _hudState.update { it.copy(errorBanner = msg) }
+        }
+    )
+
+    val settings: StateFlow<AssistantSettings> = repository.settings.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = AssistantSettings()
+    )
+
+    val messages: StateFlow<List<ChatMessageEntity>> = repository.messages.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    val memories: StateFlow<List<MemoryEntryEntity>> = repository.memories.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    val reminders: StateFlow<List<ReminderEntity>> = repository.reminders.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    val routines: StateFlow<List<RoutineEntity>> = repository.routines.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    val plugins: StateFlow<List<PluginCommandEntity>> = repository.plugins.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    val actionLogs: StateFlow<List<ActionLogEntity>> = repository.actionLogs.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    val scheduledPhotoJobs: StateFlow<List<ScheduledPhotoJobEntity>> = repository.scheduledPhotoJobs.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    private val _selectedTab = MutableStateFlow(JarvisTab.HUD)
+    val selectedTab: StateFlow<JarvisTab> = _selectedTab.asStateFlow()
+
+    private val _selectedAgentSubTab = MutableStateFlow(AgentSubTab.RESEARCH)
+    val selectedAgentSubTab: StateFlow<AgentSubTab> = _selectedAgentSubTab.asStateFlow()
+
+    private val _hudState = MutableStateFlow(HudLiveState())
+    val hudState: StateFlow<HudLiveState> = _hudState.asStateFlow()
+
+    private val _researchState = MutableStateFlow<AgentWorkState>(AgentWorkState.Idle)
+    val researchState: StateFlow<AgentWorkState> = _researchState.asStateFlow()
+
+    private val _devState = MutableStateFlow<AgentWorkState>(AgentWorkState.Idle)
+    val devState: StateFlow<AgentWorkState> = _devState.asStateFlow()
+
+    private val _visionState = MutableStateFlow(VisionWorkUiState())
+    val visionState: StateFlow<VisionWorkUiState> = _visionState.asStateFlow()
+
+    private val _deviceHubState = MutableStateFlow(DeviceHubState())
+    val deviceHubState: StateFlow<DeviceHubState> = _deviceHubState.asStateFlow()
+
+    private val _pendingConfirmation = MutableStateFlow<PendingConfirmation?>(null)
+    val pendingConfirmation: StateFlow<PendingConfirmation?> = _pendingConfirmation.asStateFlow()
+
+    private val _pendingWhatsAppChoice = MutableStateFlow<PendingWhatsAppContactChoice?>(null)
+    val pendingWhatsAppChoice: StateFlow<PendingWhatsAppContactChoice?> = _pendingWhatsAppChoice.asStateFlow()
+
+    private val _commsState = MutableStateFlow(CommunicationPermissionsState())
+    val commsState: StateFlow<CommunicationPermissionsState> = _commsState.asStateFlow()
+
+    private val _needsContactsPermissionPrompt = MutableStateFlow(false)
+    val needsContactsPermissionPrompt: StateFlow<Boolean> = _needsContactsPermissionPrompt.asStateFlow()
+
+    private var deferredWhatsAppAfterPermission: Triple<String, String, String>? = null
+
+    private val _needsAudioPermissionPrompt = MutableStateFlow(false)
+    val needsAudioPermissionPrompt: StateFlow<Boolean> = _needsAudioPermissionPrompt.asStateFlow()
+
+    private var deferredLocalAudioAfterPermission: Pair<String, Boolean>? = null
+
+    val accessibilityState: StateFlow<AccessibilityShieldUiState> = JarvisAccessibilityBridge.state
+    val ttsEngineStatus: StateFlow<String> = voiceEngine.ttsEngineStatus
+    val lockScreenState: StateFlow<LockScreenServiceUiState> = LockScreenListeningBridge.state
+    val notificationReaderState: StateFlow<NotificationReaderUiState> = NotificationReaderBridge.state
+
+    private var activeAiJob: Job? = null
+    private var hologramJob: Job? = null
+    private var volumeFeedbackJob: Job? = null
+    private var moodLoopJob: Job? = null
+
+    private var moodLifecycleOwnerRef: java.lang.ref.WeakReference<LifecycleOwner>? = null
+    private var isAppForegrounded: Boolean = false
+    private var isScreenLocked: Boolean = false
+    private var isPhoneCallActive: Boolean = false
+    private var isExternalCameraBusy: Boolean = false
+    private var isFlashlightHoldingCamera: Boolean = false
+    @Volatile
+    private var isAwaitingNotificationVoiceReply: Boolean = false
+
+    private val inAppCallMonitor = AudioConflictMonitor(
+        context = appContext,
+        onConflictChanged = { reason ->
+            if (reason == AudioConflictReason.PHONE_CALL) {
+                // CRITICAL MIC & CAMERA SAFETY: Immediately silence mic/TTS/media, close Live Soul, and release front camera on call
+                if (liveSoulEngine.state.value.isActive) {
+                    stopLiveSoulMode("Live Soul paused for incoming phone call.")
+                }
+                voiceEngine.stopListening()
+                voiceEngine.stopSpeaking()
+                mediaController.pauseBuiltInIfPlaying()
+                isPhoneCallActive = true
+                moodSensorEngine.forceUnbindCamera("Phone Call")
+                evaluateStealthMoodSensorLoop()
+            }
+        },
+        onCallStateChanged = { callState ->
+            val ringing = callState == PhoneCallState.RINGING
+            val activeCall = callState == PhoneCallState.RINGING || callState == PhoneCallState.OFFHOOK
+            _commsState.update { it.copy(isIncomingCallRinging = ringing) }
+            if (activeCall && liveSoulEngine.state.value.isActive) {
+                stopLiveSoulMode("Live Soul closed for incoming phone call.")
+            }
+            if (callState == PhoneCallState.OFFHOOK) {
+                voiceEngine.stopListening()
+                voiceEngine.stopSpeaking()
+                mediaController.pauseBuiltInIfPlaying()
+            }
+            if (isPhoneCallActive != activeCall) {
+                isPhoneCallActive = activeCall
+                if (activeCall) {
+                    moodSensorEngine.forceUnbindCamera("Phone Call")
+                }
+                evaluateStealthMoodSensorLoop()
+            }
+        }
+    )
+
+    init {
+        ReminderScheduler.ensureChannel(appContext)
+        JarvisAccessibilityBridge.refreshSystemEnabledStatus(appContext)
+        LockScreenListeningBridge.refreshSystemChecks(appContext)
+        refreshCommunicationPermissions()
+        refreshMoodCameraPermission()
+        refreshTacticalPermissions()
+        inAppCallMonitor.start()
+
+        viewModelScope.launch {
+            repository.ensureStarterData()
+            loadInstalledApps()
+        }
+
+        // Observe Hands-Free Smart Notification Reader incoming WhatsApp/Messenger/Telegram/SMS events
+        viewModelScope.launch {
+            NotificationReaderBridge.incomingEvents.collect { item ->
+                handleIncomingSmartNotification(item)
+            }
+        }
+
+        // Sync DataStore settings into VoiceEngine, Accessibility Safety Shield, Call Monitor, and Mood Sensor
+        viewModelScope.launch {
+            settings.collect { current ->
+                voiceEngine.updateSettings(current)
+                JarvisAccessibilityBridge.updateUserExcludedPackages(current.excludedAccessibilityPackages)
+                inAppCallMonitor.setAllowListeningWhileRinging(
+                    current.voiceCallAnswerEnabled && CallAnswerController.hasAnswerPhoneCallsPermission(appContext)
+                )
+                updateMoodState { it.copy(isEnabled = current.moodSensorEnabled) }
+                evaluateStealthMoodSensorLoop()
+            }
+        }
+
+        // Sync Built-in JARVIS Mini-Player state into HUD
+        viewModelScope.launch {
+            mediaController.miniPlayerState.collect { miniState ->
+                _hudState.update { it.copy(miniPlayer = miniState) }
+            }
+        }
+
+        // Sync Live Soul Mode (Gemini Live Native Audio) into HUD, Arc Reactor waveform & Holographic Avatar lip-sync
+        viewModelScope.launch {
+            liveSoulEngine.state.collect { soul ->
+                if (soul.isActive) {
+                    LockScreenListeningBridge.setInAppMicActive(true)
+                }
+                _hudState.update { state ->
+                    if (soul.isActive) {
+                        val liveAmp = when (soul.status) {
+                            LiveSoulStatus.SPEAKING -> soul.outputAmplitude
+                            LiveSoulStatus.LISTENING -> soul.inputAmplitude
+                            else -> 0.15f
+                        }
+                        val liveViseme = if (soul.status == LiveSoulStatus.SPEAKING) {
+                            soul.outputAmplitude.coerceIn(0.08f, 1f)
+                        } else 0f
+                        val liveVisemeShape = when {
+                            liveViseme <= 0.06f -> VisemeShape.CLOSED
+                            liveViseme > 0.62f -> VisemeShape.AH
+                            liveViseme > 0.36f -> VisemeShape.OH
+                            liveViseme > 0.18f -> VisemeShape.WIDE
+                            else -> VisemeShape.EE
+                        }
+                        state.copy(
+                            liveSoul = soul,
+                            audioLevel = liveAmp,
+                            visemeLevel = liveViseme,
+                            visemeShape = liveVisemeShape,
+                            activeTaskLabel = "LIVE SOUL ACTIVE • EMOTIONAL AUDIO"
+                        )
+                    } else {
+                        state.copy(
+                            liveSoul = soul,
+                            audioLevel = if (state.liveSoul.isActive) 0f else state.audioLevel,
+                            visemeLevel = if (state.liveSoul.isActive) 0f else state.visemeLevel,
+                            visemeShape = if (state.liveSoul.isActive) VisemeShape.CLOSED else state.visemeShape,
+                            activeTaskLabel = if (state.liveSoul.isActive) "STANDBY // ALL SYSTEMS NOMINAL" else state.activeTaskLabel
+                        )
+                    }
+                }
+            }
+        }
+
+        // Combine VoiceEngine flows into HUD state
+        viewModelScope.launch {
+            combine(
+                voiceEngine.voiceState,
+                voiceEngine.audioLevel,
+                voiceEngine.visemeLevel,
+                voiceEngine.visemeShape,
+                voiceEngine.partialTranscript
+            ) { vState, level, visLevel, visShape, partial ->
+                Triple(vState, Pair(level, visLevel), Pair(visShape, partial))
+            }.collect { (vState, levels, visAndPartial) ->
+                val liveSoulOn = liveSoulEngine.state.value.isActive
+                // Yield background Lock-Screen service mic whenever in-app HUD mic or Live Soul Mode is active
+                LockScreenListeningBridge.setInAppMicActive(
+                    liveSoulOn || vState == VoiceState.LISTENING || vState == VoiceState.WAKE_STANDBY
+                )
+                if (liveSoulOn) return@collect
+                _hudState.update { state ->
+                    state.copy(
+                        voiceState = vState,
+                        audioLevel = levels.first,
+                        visemeLevel = levels.second,
+                        visemeShape = visAndPartial.first,
+                        partialTranscript = visAndPartial.second,
+                        activeTaskLabel = when {
+                            state.isAiThinking -> state.activeTaskLabel
+                            vState == VoiceState.LISTENING -> "VOICE LINK ACTIVE // LISTENING"
+                            vState == VoiceState.WAKE_STANDBY -> "HANDS-FREE // AWAITING '${settings.value.wakeWord.uppercase()}'"
+                            vState == VoiceState.SPEAKING -> "VOICE OUTPUT // VISEME SYNC ACTIVE"
+                            else -> "STANDBY // ALL SYSTEMS NOMINAL"
+                        }
+                    )
+                }
+            }
+        }
+
+        // Sync live spoken TTS utterance text into HUD for Glossy Curved Holographic Live Captions
+        viewModelScope.launch {
+            voiceEngine.currentSpokenText.collect { spoken ->
+                if (spoken.isNotBlank()) {
+                    _hudState.update { it.copy(spokenCaptionText = spoken) }
+                }
+            }
+        }
+
+        // Real-time device telemetry loop (Battery, RAM, Storage, Network, Clock)
+        viewModelScope.launch {
+            while (isActive) {
+                val snap = withContext(Dispatchers.IO) { systemMonitor.captureTelemetry() }
+                val vol = deviceActions.getMediaVolumePercent()
+                _hudState.update {
+                    it.copy(
+                        telemetry = snap,
+                        mediaVolumePercent = vol,
+                        flashlightOn = deviceActions.isFlashlightOn
+                    )
+                }
+                delay(5_000L)
+            }
+        }
+    }
+
+    fun selectTab(tab: JarvisTab) {
+        _selectedTab.value = tab
+        evaluateStealthMoodSensorLoop()
+    }
+
+    fun selectAgentSubTab(subTab: AgentSubTab) {
+        _selectedAgentSubTab.value = subTab
+        evaluateStealthMoodSensorLoop()
+    }
+
+    // ---- STEALTH MOOD & EMPATHY SENSOR (PREVIEW-LESS CAMERAX + ML KIT + GEMINI VISION) ----
+
+    private fun updateMoodState(transform: (MoodSensorUiState) -> MoodSensorUiState) {
+        _hudState.update { state ->
+            state.copy(moodSensor = transform(state.moodSensor))
+        }
+    }
+
+    fun refreshMoodCameraPermission() {
+        val granted = moodSensorEngine.hasCameraPermission()
+        updateMoodState { it.copy(hasCameraPermission = granted) }
+        evaluateStealthMoodSensorLoop()
+    }
+
+    fun attachMoodLifecycleOnResume(lifecycleOwner: LifecycleOwner) {
+        moodLifecycleOwnerRef = java.lang.ref.WeakReference(lifecycleOwner)
+        isAppForegrounded = true
+        val km = appContext.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        isScreenLocked = km?.isKeyguardLocked == true
+        refreshMoodCameraPermission()
+        evaluateStealthMoodSensorLoop()
+    }
+
+    fun onAppBackgroundedOnPause() {
+        isAppForegrounded = false
+        moodLoopJob?.cancel()
+        moodLoopJob = null
+        moodSensorEngine.forceUnbindCamera("Background")
+        updateMoodState {
+            it.copy(
+                isSamplingFrame = false,
+                isPausedBySafety = settings.value.moodSensorEnabled,
+                pauseReason = if (settings.value.moodSensorEnabled) "Background" else ""
+            )
+        }
+    }
+
+    fun onScreenLockStateChanged(locked: Boolean) {
+        isScreenLocked = locked
+        if (locked) {
+            moodLoopJob?.cancel()
+            moodLoopJob = null
+            moodSensorEngine.forceUnbindCamera("Screen Locked")
+        } else {
+            // Auto-execute any scheduled photo jobs waiting for unlock immediately upon ACTION_USER_PRESENT
+            viewModelScope.launch(Dispatchers.IO) {
+                val waiting = repository.getWaitingForUnlockPhotoJobsOnce()
+                if (waiting.isNotEmpty()) {
+                    ScheduledPhotoExecutionService.notifyUserUnlockedIfPending(appContext)
+                }
+            }
+        }
+        evaluateStealthMoodSensorLoop()
+    }
+
+    fun setExternalVisionCameraBusy(busy: Boolean) {
+        isExternalCameraBusy = busy
+        if (busy) {
+            moodLoopJob?.cancel()
+            moodLoopJob = null
+            moodSensorEngine.forceUnbindCamera("Live Vision Camera")
+        }
+        evaluateStealthMoodSensorLoop()
+    }
+
+    fun toggleMoodSensor(enabled: Boolean) {
+        viewModelScope.launch {
+            if (enabled && !moodSensorEngine.hasCameraPermission()) {
+                updateMoodState { it.copy(hasCameraPermission = false, statusDetail = "Camera permission required") }
+                showToast("Camera permission is required for Stealth Mood Sensor.")
+                return@launch
+            }
+            repository.updateSettings { it.copy(moodSensorEnabled = enabled) }
+            if (!enabled) {
+                moodLoopJob?.cancel()
+                moodLoopJob = null
+                moodSensorEngine.forceUnbindCamera("User turned OFF")
+                updateMoodState {
+                    it.copy(
+                        isEnabled = false,
+                        isSamplingFrame = false,
+                        isAnalyzingVision = false,
+                        isPausedBySafety = false,
+                        pauseReason = "",
+                        detectedMood = DetectedMood.STANDBY,
+                        statusDetail = "Sensor OFF",
+                        activeCheckIn = null
+                    )
+                }
+                repository.logAction("core/mood_sensor", "Disabled Stealth Mood & Empathy Sensor")
+                showToast("Mood Sensor OFF — camera released.")
+            } else {
+                updateMoodState {
+                    it.copy(
+                        isEnabled = true,
+                        hasCameraPermission = true,
+                        detectedMood = DetectedMood.STANDBY,
+                        statusDetail = "Armed (${settings.value.moodSampleIntervalSec}s interval • RAM only)"
+                    )
+                }
+                repository.logAction(
+                    "core/mood_sensor",
+                    "Enabled Stealth Mood Sensor (${settings.value.moodSampleIntervalSec}s interval, ${settings.value.moodCheckInCooldownMin}m cooldown)"
+                )
+                showToast("Mood Sensor ON — preview-less foreground sensing active.")
+                evaluateStealthMoodSensorLoop()
+            }
+        }
+    }
+
+    fun onEmpathyPlayMusicClicked() {
+        val activeCard = _hudState.value.moodSensor.activeCheckIn
+        val useBangla = activeCard?.isBangla ?: (settings.value.languageMode != "EN")
+        updateMoodState { it.copy(activeCheckIn = null) }
+        val command = if (useBangla) {
+            "ইউটিউবে মন ভালো করার শান্ত গান বাজাও"
+        } else {
+            "Play relaxing uplifting music on YouTube"
+        }
+        processCommand(command, fromVoice = false)
+    }
+
+    fun onEmpathyStartLiveSoulClicked() {
+        val activeCard = _hudState.value.moodSensor.activeCheckIn
+        val detectedMood = activeCard?.mood ?: DetectedMood.SAD_TIRED
+        updateMoodState { it.copy(activeCheckIn = null) }
+        startLiveSoulMode(moodContext = detectedMood)
+    }
+
+    fun onEmpathyImFineClicked() {
+        val activeCard = _hudState.value.moodSensor.activeCheckIn
+        val useBangla = activeCard?.isBangla ?: (settings.value.languageMode != "EN")
+        updateMoodState { it.copy(activeCheckIn = null) }
+        val reply = if (useBangla) {
+            "শুনে ভালো লাগলো স্যার। আমি সবসময় আপনার পাশে আছি।"
+        } else {
+            "Glad to hear you're doing alright, Sir. I'm right here whenever you need me."
+        }
+        viewModelScope.launch {
+            repository.addMessage(MessageRole.JARVIS, reply, InteractionMode.HUD)
+            showToast(reply)
+        }
+    }
+
+    // ---- LIVE SOUL MODE (GEMINI MULTIMODAL LIVE NATIVE AUDIO) ----
+
+    fun startLiveSoulMode(moodContext: DetectedMood? = null) {
+        if (isPhoneCallActive) {
+            _hudState.update { it.copy(errorBanner = "Cannot start Live Soul Mode while a phone call is active.") }
+            return
+        }
+        if (!liveSoulEngine.hasRecordAudioPermission()) {
+            _hudState.update { it.copy(errorBanner = "Microphone permission is required for Live Soul Mode.") }
+            return
+        }
+        if (!liveSoulEngine.isNetworkAvailable()) {
+            _hudState.update { it.copy(errorBanner = "Internet connection is required for Live Soul Mode.") }
+            return
+        }
+
+        // Pause standard wake-word listener & TTS cleanly so there is zero microphone contention
+        val currentSettings = settings.value
+        resumeHandsFreeAfterLiveSoul = currentSettings.handsFreeEnabled
+        voiceEngine.setHandsFreeMode(false)
+        voiceEngine.stopListening()
+        voiceEngine.stopSpeaking()
+        mediaController.pauseBuiltInIfPlaying()
+        LockScreenListeningBridge.setInAppMicActive(true)
+        deviceActions.vibratePulse(45L)
+
+        _selectedTab.value = JarvisTab.HUD
+        val resolvedMood = moodContext ?: _hudState.value.moodSensor.detectedMood.takeIf {
+            it == DetectedMood.SAD_TIRED || it == DetectedMood.HAPPY
+        }
+
+        liveSoulEngine.startSession(
+            voicePresetId = currentSettings.liveSoulVoicePreset,
+            languageMode = currentSettings.languageMode,
+            userCity = currentSettings.userCity,
+            ambientPianoEnabled = currentSettings.liveSoulAmbientPiano,
+            moodContext = resolvedMood
+        )
+
+        viewModelScope.launch {
+            repository.logAction(
+                "core/live_soul",
+                "Started Live Soul Mode (${currentSettings.liveSoulVoicePreset}${if (resolvedMood != null) ", mood=${resolvedMood.name}" else ""})"
+            )
+        }
+    }
+
+    fun stopLiveSoulMode(reason: String? = null) {
+        val wasActive = liveSoulEngine.state.value.isActive
+        liveSoulEngine.stopSession(reason)
+        restoreStandardVoiceAfterLiveSoul()
+        if (wasActive) {
+            viewModelScope.launch {
+                repository.logAction("core/live_soul", reason ?: "Ended Live Soul Mode session")
+            }
+            if (!reason.isNullOrBlank()) {
+                showToast(reason)
+            } else {
+                showToast("Live Soul Mode ended — back to standard JARVIS.")
+            }
+        }
+    }
+
+    fun toggleLiveSoulAmbientPiano(enabled: Boolean) {
+        liveSoulEngine.setAmbientPianoEnabled(enabled)
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(liveSoulAmbientPiano = enabled) }
+        }
+    }
+
+    private fun handleLiveSoulUnexpectedEnd(reason: String) {
+        restoreStandardVoiceAfterLiveSoul()
+        _hudState.update {
+            it.copy(
+                errorBanner = reason,
+                activeTaskLabel = "STANDBY // ALL SYSTEMS NOMINAL"
+            )
+        }
+        viewModelScope.launch {
+            repository.logAction("core/live_soul", "Fallback to standard mode: $reason")
+        }
+    }
+
+    private fun restoreStandardVoiceAfterLiveSoul() {
+        LockScreenListeningBridge.setInAppMicActive(false)
+        if (resumeHandsFreeAfterLiveSoul) {
+            resumeHandsFreeAfterLiveSoul = false
+            if (settings.value.handsFreeEnabled && !isPhoneCallActive) {
+                voiceEngine.setHandsFreeMode(true)
+            }
+        }
+    }
+
+    private fun currentMoodHardwarePauseReason(): String? {
+        val inVisionCameraTab = _selectedTab.value == JarvisTab.AGENTS &&
+            _selectedAgentSubTab.value == AgentSubTab.VISION
+        return when {
+            !isAppForegrounded -> "Background"
+            isScreenLocked -> "Screen Locked"
+            isPhoneCallActive -> "Phone Call"
+            isFlashlightHoldingCamera -> "Flashlight Active"
+            isExternalCameraBusy || inVisionCameraTab -> "Live Vision Camera"
+            else -> null
+        }
+    }
+
+    private fun evaluateStealthMoodSensorLoop() {
+        val currentSettings = settings.value
+        val hasPerm = moodSensorEngine.hasCameraPermission()
+        if (!currentSettings.moodSensorEnabled) {
+            moodLoopJob?.cancel()
+            moodLoopJob = null
+            moodSensorEngine.forceUnbindCamera("Disabled")
+            return
+        }
+        if (!hasPerm) {
+            moodLoopJob?.cancel()
+            moodLoopJob = null
+            moodSensorEngine.forceUnbindCamera("No Camera Permission")
+            updateMoodState {
+                it.copy(
+                    hasCameraPermission = false,
+                    isSamplingFrame = false,
+                    isPausedBySafety = true,
+                    pauseReason = "No Camera Perm"
+                )
+            }
+            return
+        }
+
+        val pauseReason = currentMoodHardwarePauseReason()
+        if (pauseReason != null) {
+            moodLoopJob?.cancel()
+            moodLoopJob = null
+            moodSensorEngine.forceUnbindCamera(pauseReason)
+            updateMoodState {
+                it.copy(
+                    isSamplingFrame = false,
+                    isPausedBySafety = true,
+                    pauseReason = pauseReason,
+                    statusDetail = "Paused ($pauseReason) • Camera unbound"
+                )
+            }
+            return
+        }
+
+        updateMoodState {
+            it.copy(
+                isEnabled = true,
+                hasCameraPermission = true,
+                isPausedBySafety = false,
+                pauseReason = ""
+            )
+        }
+
+        if (moodLoopJob?.isActive == true) return
+
+        moodLoopJob = viewModelScope.launch {
+            // Brief initial settle window so HUD renders smoothly before first sample
+            delay(2_500L)
+            while (isActive && settings.value.moodSensorEnabled) {
+                val livePause = currentMoodHardwarePauseReason()
+                val km = appContext.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+                if (livePause != null || km?.isKeyguardLocked == true) {
+                    moodSensorEngine.forceUnbindCamera(livePause ?: "Screen Locked")
+                    break
+                }
+
+                val owner = moodLifecycleOwnerRef?.get()
+                if (owner != null) {
+                    runSingleStealthMoodCycle(owner)
+                }
+
+                val intervalMs = settings.value.moodSampleIntervalSec.coerceIn(15, 120) * 1_000L
+                delay(intervalMs)
+            }
+        }
+    }
+
+    private suspend fun runSingleStealthMoodCycle(lifecycleOwner: LifecycleOwner) {
+        updateMoodState {
+            it.copy(
+                isSamplingFrame = true,
+                statusDetail = "Sampling front sensor (preview-less)..."
+            )
+        }
+
+        val sample = try {
+            moodSensorEngine.sampleSingleFrame(lifecycleOwner)
+        } catch (e: CancellationException) {
+            updateMoodState { it.copy(isSamplingFrame = false) }
+            throw e
+        } finally {
+            updateMoodState { it.copy(isSamplingFrame = false) }
+        }
+
+        when (sample) {
+            is StealthSampleOutcome.NoFaceDetected -> {
+                updateMoodState {
+                    it.copy(
+                        detectedMood = DetectedMood.NO_FACE,
+                        lastFaceCount = 0,
+                        skippedNoFaceCount = it.skippedNoFaceCount + 1,
+                        lastSampleTimestamp = System.currentTimeMillis(),
+                        statusDetail = "No face visible — AI skipped (battery saved)"
+                    )
+                }
+            }
+
+            is StealthSampleOutcome.SkippedOrError -> {
+                updateMoodState {
+                    it.copy(statusDetail = "Standby (${sample.reason})")
+                }
+            }
+
+            is StealthSampleOutcome.FaceCaptured -> {
+                updateMoodState {
+                    it.copy(
+                        isAnalyzingVision = true,
+                        lastFaceCount = sample.telemetry.faceCount,
+                        statusDetail = "Analyzing expression (RAM-only Gemini Vision)..."
+                    )
+                }
+                try {
+                    val result = aiEngine.analyzeStealthMoodFrame(
+                        jpegBytesInRam = sample.jpegBytesInRam,
+                        telemetry = sample.telemetry,
+                        languageMode = settings.value.languageMode
+                    )
+                    handleMoodAnalysisResult(result)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Stealth mood vision call failed: ${e.message}")
+                    updateMoodState {
+                        it.copy(statusDetail = "Vision check skipped (${e.localizedMessage?.take(36) ?: "offline"})")
+                    }
+                } finally {
+                    // Belt-and-suspenders RAM cleanup
+                    sample.jpegBytesInRam.fill(0)
+                    updateMoodState { it.copy(isAnalyzingVision = false) }
+                }
+            }
+        }
+    }
+
+    private suspend fun handleMoodAnalysisResult(result: com.example.core.mood.MoodAnalysisResult) {
+        val now = System.currentTimeMillis()
+        when (result.mood) {
+            DetectedMood.SOCIAL_CONVERSATION -> {
+                // Respectful silence: never interrupt a live human conversation
+                updateMoodState {
+                    it.copy(
+                        detectedMood = DetectedMood.SOCIAL_CONVERSATION,
+                        lastFaceCount = result.faceCount,
+                        lastSampleTimestamp = now,
+                        statusDetail = "Conversation detected — staying on standby",
+                        activeCheckIn = null
+                    )
+                }
+            }
+
+            DetectedMood.HAPPY -> {
+                // Keep Arc Reactor glow warm & bright without interrupting unnecessarily
+                updateMoodState {
+                    it.copy(
+                        detectedMood = DetectedMood.HAPPY,
+                        lastFaceCount = result.faceCount,
+                        lastSampleTimestamp = now,
+                        statusDetail = "${result.briefCue} • Warm Reactor Glow",
+                        activeCheckIn = null
+                    )
+                }
+            }
+
+            DetectedMood.NEUTRAL_CALM, DetectedMood.STANDBY, DetectedMood.NO_FACE -> {
+                updateMoodState {
+                    it.copy(
+                        detectedMood = DetectedMood.NEUTRAL_CALM,
+                        lastFaceCount = result.faceCount,
+                        lastSampleTimestamp = now,
+                        statusDetail = result.briefCue
+                    )
+                }
+            }
+
+            DetectedMood.SAD_TIRED -> {
+                val cooldownMs = settings.value.moodCheckInCooldownMin.coerceIn(2, 60) * 60_000L
+                val lastCheckIn = _hudState.value.moodSensor.lastCheckInTimestamp
+                val cooldownElapsed = (now - lastCheckIn) >= cooldownMs
+                val voiceOrAiBusy = _hudState.value.isAiThinking ||
+                    _hudState.value.voiceState == VoiceState.LISTENING ||
+                    _hudState.value.voiceState == VoiceState.SPEAKING
+
+                val useBangla = settings.value.languageMode != "EN"
+                val empathyMsg = if (useBangla) result.empatheticMessageBn else result.empatheticMessageEn
+
+                if (cooldownElapsed && !voiceOrAiBusy) {
+                    updateMoodState {
+                        it.copy(
+                            detectedMood = DetectedMood.SAD_TIRED,
+                            lastFaceCount = result.faceCount,
+                            lastSampleTimestamp = now,
+                            lastCheckInTimestamp = now,
+                            statusDetail = "${result.briefCue} • Empathy check-in sent",
+                            activeCheckIn = EmpatheticCheckInCard(
+                                message = empathyMsg,
+                                isBangla = useBangla,
+                                mood = DetectedMood.SAD_TIRED,
+                                timestamp = now
+                            )
+                        )
+                    }
+                    repository.logAction(
+                        "core/mood_sensor",
+                        "Proactive empathy check-in triggered (${result.briefCue}; next cooldown ${settings.value.moodCheckInCooldownMin}m)"
+                    )
+                    repository.addMessage(MessageRole.JARVIS, empathyMsg, InteractionMode.HUD)
+                    voiceEngine.speak(empathyMsg)
+                } else {
+                    val remainingMin = ((cooldownMs - (now - lastCheckIn)).coerceAtLeast(0L) / 60_000L) + 1L
+                    updateMoodState {
+                        it.copy(
+                            detectedMood = DetectedMood.SAD_TIRED,
+                            lastFaceCount = result.faceCount,
+                            lastSampleTimestamp = now,
+                            statusDetail = if (!cooldownElapsed) {
+                                "${result.briefCue} • Cooldown (${remainingMin}m left)"
+                            } else {
+                                "${result.briefCue} • Waiting for quiet moment"
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun dismissBanner() {
+        _hudState.update { it.copy(errorBanner = null, statusToast = null) }
+    }
+
+    fun showToast(message: String) {
+        _hudState.update { it.copy(statusToast = message) }
+    }
+
+    fun dismissConfirmation() {
+        _pendingConfirmation.value = null
+    }
+
+    fun confirmAndExecutePending() {
+        val action = _pendingConfirmation.value
+        _pendingConfirmation.value = null
+        action?.onConfirm?.invoke()
+    }
+
+    private fun requireConfirmationIfEnabled(
+        title: String,
+        description: String,
+        moduleTag: String,
+        execute: () -> Unit
+    ) {
+        if (settings.value.confirmSensitiveActions) {
+            _pendingConfirmation.value = PendingConfirmation(
+                title = title,
+                description = description,
+                moduleTag = moduleTag,
+                onConfirm = execute
+            )
+        } else {
+            execute()
+        }
+    }
+
+    // ---- VOICE ENGINE CONTROLS ----
+
+    fun startVoiceListening() {
+        deviceActions.vibratePulse(30L)
+        voiceEngine.startOneShotListening()
+    }
+
+    fun stopVoiceListening() {
+        voiceEngine.stopListening()
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(handsFreeEnabled = false) }
+        }
+    }
+
+    fun toggleHandsFree(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(handsFreeEnabled = enabled) }
+            voiceEngine.setHandsFreeMode(enabled)
+            repository.logAction(
+                "core/wake_word",
+                if (enabled) "Enabled Hands-Free Wake Word ('${settings.value.wakeWord}')" else "Disabled Hands-Free mode"
+            )
+        }
+    }
+
+    fun stopSpeaking() {
+        voiceEngine.stopSpeaking()
+    }
+
+    fun speakText(text: String) {
+        voiceEngine.speak(text)
+    }
+
+    fun testJarvisVoice(sampleText: String = "System online. All modules are ready, Sir.") {
+        voiceEngine.speak(sampleText, forceSpeak = true)
+        viewModelScope.launch {
+            repository.logAction("core/tts_elevenlabs", "Tested JARVIS Voice Studio playback")
+        }
+    }
+
+    // ---- LOCK-SCREEN & BACKGROUND WAKE-WORD SERVICE ----
+
+    fun refreshLockScreenAndBatteryStatus() {
+        LockScreenListeningBridge.refreshSystemChecks(appContext)
+    }
+
+    fun toggleLockScreenListening(enabled: Boolean) {
+        viewModelScope.launch {
+            if (enabled) {
+                // Pause in-app hands-free listener so only the foreground service holds standby mic
+                voiceEngine.stopListening()
+                val started = LockScreenListeningBridge.startService(appContext)
+                if (started) {
+                    repository.updateSettings {
+                        it.copy(
+                            lockScreenListeningEnabled = true,
+                            handsFreeEnabled = false
+                        )
+                    }
+                    repository.logAction(
+                        "core/lockscreen_service",
+                        "Enabled Lock-Screen Mode (listening for '${settings.value.wakeWord}')"
+                    )
+                    showToast("Lock-Screen Mode ON — listening for '${settings.value.wakeWord}'.")
+                } else {
+                    repository.updateSettings { it.copy(lockScreenListeningEnabled = false) }
+                    _hudState.update {
+                        it.copy(errorBanner = "Microphone permission is required to enable Lock-Screen Mode.")
+                    }
+                }
+            } else {
+                LockScreenListeningBridge.stopService(appContext)
+                repository.updateSettings { it.copy(lockScreenListeningEnabled = false) }
+                repository.logAction("core/lockscreen_service", "Disabled Lock-Screen Mode")
+                showToast("Lock-Screen Mode OFF (Battery Saver).")
+            }
+        }
+    }
+
+    fun openUnrestrictedBatterySettings() {
+        val opened = LockScreenListeningBridge.openUnrestrictedBatterySettings(appContext)
+        viewModelScope.launch {
+            repository.logAction("core/lockscreen_service", "Opened Android Unrestricted Battery settings")
+        }
+        showToast(
+            if (opened) "Allow Unrestricted battery usage so JARVIS stays active while locked."
+            else "Could not open Battery Optimization settings."
+        )
+    }
+
+    // ---- HANDS-FREE COMMUNICATION (VOICE CALL ANSWER & WHATSAPP AUTO-SENDER) ----
+
+    fun refreshCommunicationPermissions() {
+        val hasAnswer = CallAnswerController.hasAnswerPhoneCallsPermission(appContext)
+        val hasPhoneState = CallAnswerController.hasReadPhoneStatePermission(appContext)
+        val hasContacts = ContactsLookupHelper.hasReadContactsPermission(appContext)
+        val hasAudio = LocalAudioLibrary.hasAudioLibraryPermission(appContext)
+        inAppCallMonitor.refreshTelephonyRegistration()
+        inAppCallMonitor.setAllowListeningWhileRinging(settings.value.voiceCallAnswerEnabled && hasAnswer)
+
+        _commsState.update {
+            it.copy(
+                hasAnswerPhoneCalls = hasAnswer,
+                hasReadPhoneState = hasPhoneState,
+                hasReadContacts = hasContacts,
+                hasAudioLibraryPermission = hasAudio,
+                isIncomingCallRinging = it.isIncomingCallRinging || CallAnswerController.isCurrentlyRinging(appContext)
+            )
+        }
+    }
+
+    fun onContactsPermissionResult(granted: Boolean) {
+        _needsContactsPermissionPrompt.value = false
+        refreshCommunicationPermissions()
+        val deferred = deferredWhatsAppAfterPermission
+        deferredWhatsAppAfterPermission = null
+        if (granted && deferred != null) {
+            handleWhatsAppVoiceCommand(deferred.first, deferred.second, deferred.third)
+        } else if (!granted && deferred != null) {
+            showToast("Contacts permission is required to look up contact names for WhatsApp.")
+        }
+    }
+
+    fun dismissContactsPermissionPrompt() {
+        _needsContactsPermissionPrompt.value = false
+        deferredWhatsAppAfterPermission = null
+    }
+
+    fun onAudioPermissionResult(granted: Boolean) {
+        _needsAudioPermissionPrompt.value = false
+        refreshCommunicationPermissions()
+        val deferred = deferredLocalAudioAfterPermission
+        deferredLocalAudioAfterPermission = null
+        if (granted && deferred != null) {
+            handlePlayLocalAudio(deferred.first, deferred.second)
+        } else if (!granted && deferred != null) {
+            val useBangla = deferred.second || settings.value.languageMode == "BN"
+            val msg = if (useBangla) {
+                "স্যার, লোকাল গান খোঁজার জন্য অডিও পারমিশন দেওয়া হয়নি। চাইলে ইউটিউবে গানটি বাজাতে পারেন।"
+            } else {
+                "Sir, Audio Library permission was not granted. You can still ask me to play it on YouTube."
+            }
+            showToast(msg)
+        }
+    }
+
+    fun dismissAudioPermissionPrompt() {
+        _needsAudioPermissionPrompt.value = false
+        deferredLocalAudioAfterPermission = null
+    }
+
+    // ---- VOICE-ACTIVATED MUSIC & MEDIA CONTROLLER ----
+
+    fun toggleMiniPlayerPlayPause() {
+        mediaController.toggleBuiltInPlayPause()
+    }
+
+    fun nextMiniPlayerTrack() {
+        mediaController.nextBuiltInTrack()
+    }
+
+    fun previousMiniPlayerTrack() {
+        mediaController.previousBuiltInTrack()
+    }
+
+    fun seekMiniPlayer(positionMs: Long) {
+        mediaController.seekBuiltInTo(positionMs)
+    }
+
+    fun closeMiniPlayer() {
+        mediaController.closeBuiltInMiniPlayer()
+    }
+
+    fun dismissVolumeFeedback() {
+        volumeFeedbackJob?.cancel()
+        _hudState.update { it.copy(hudVolumeFeedback = null) }
+    }
+
+    private fun showHudVolumeFeedback(result: VolumeFeedbackResult, useBangla: Boolean) {
+        val label = if (useBangla) result.labelBn else result.labelEn
+        _hudState.update {
+            it.copy(
+                mediaVolumePercent = result.percent,
+                hudVolumeFeedback = HudVolumeFeedback(
+                    percent = result.percent,
+                    isMuted = result.isMuted,
+                    label = label
+                )
+            )
+        }
+        volumeFeedbackJob?.cancel()
+        volumeFeedbackJob = viewModelScope.launch {
+            delay(3_500L)
+            _hudState.update { it.copy(hudVolumeFeedback = null) }
+        }
+    }
+
+    private fun handlePlayStreamingMedia(
+        query: String,
+        provider: StreamingProvider,
+        isBangla: Boolean
+    ) {
+        viewModelScope.launch {
+            val useBangla = isBangla || settings.value.languageMode == "BN"
+            JarvisAccessibilityBridge.refreshSystemEnabledStatus(appContext)
+            val result = mediaController.playOnStreamingApp(query, provider)
+            val reply = if (useBangla) result.messageBn else result.messageEn
+            repository.logAction(
+                "core/media_controller",
+                "Streaming [${provider.label}]: '$query' (autoPlayArmed=${result.autoPlayArmed})"
+            )
+            replyAndSpeak(reply)
+        }
+    }
+
+    private fun handlePlayLocalAudio(
+        query: String,
+        isBangla: Boolean
+    ) {
+        viewModelScope.launch {
+            val useBangla = isBangla || settings.value.languageMode == "BN"
+            val outcome = withContext(Dispatchers.IO) {
+                LocalAudioLibrary.searchLocalAudio(appContext, query)
+            }
+
+            if (!outcome.permissionGranted) {
+                deferredLocalAudioAfterPermission = query to useBangla
+                _needsAudioPermissionPrompt.value = true
+                val prompt = if (useBangla) {
+                    "স্যার, আপনার ফোনের অফলাইন গান খুঁজতে অডিও লাইব্রেরি অনুমতি প্রয়োজন। অনুগ্রহ করে অনুমতি দিন।"
+                } else {
+                    "Sir, I need Audio Library permission to search your device's local songs. Please allow access."
+                }
+                replyAndSpeak(prompt)
+                return@launch
+            }
+
+            if (outcome.matches.isEmpty()) {
+                val notFoundQuestion = if (useBangla) {
+                    "স্যার, আপনার ফোনে '$query' গানটি পাওয়া যায়নি। আমি কি এটি ইউটিউবে বাজাবো?"
+                } else {
+                    "Sir, I couldn't find '$query' on your phone. Would you like me to play it on YouTube instead?"
+                }
+                repository.addMessage(MessageRole.JARVIS, notFoundQuestion, InteractionMode.HUD)
+                voiceEngine.speak(notFoundQuestion, forceSpeak = true)
+                _pendingConfirmation.value = PendingConfirmation(
+                    title = if (useBangla) "ইউটিউবে গানটি চালাবেন?" else "Play on YouTube Instead?",
+                    description = notFoundQuestion,
+                    moduleTag = "core/media_controller (YouTube Fallback)",
+                    onConfirm = {
+                        handlePlayStreamingMedia(query, StreamingProvider.YOUTUBE, useBangla)
+                    }
+                )
+                return@launch
+            }
+
+            val bestTrack = outcome.matches.first()
+            val builtInMode = settings.value.localAudioPlayerMode == "BUILTIN_HUD"
+            val launchResult = if (builtInMode) {
+                mediaController.playTrackInBuiltInMiniPlayer(
+                    track = bestTrack,
+                    queue = outcome.matches
+                )
+            } else {
+                mediaController.playTrackInExternalPlayer(bestTrack)
+            }
+
+            val msg = if (useBangla) launchResult.messageBn else launchResult.messageEn
+            repository.logAction(
+                "core/media_controller",
+                "Local Audio (${if (builtInMode) "Mini-Player" else "External"}): '${bestTrack.title}' by ${bestTrack.cleanArtist}"
+            )
+            repository.addMessage(MessageRole.JARVIS, msg, InteractionMode.HUD)
+            if (builtInMode) {
+                // Keep music uninterrupted when playing directly inside JARVIS Mini-Player
+                showToast(msg)
+            } else {
+                voiceEngine.speak(msg)
+            }
+        }
+    }
+
+    private fun handleMediaPlaybackControl(
+        action: MediaControlAction,
+        isBangla: Boolean
+    ) {
+        viewModelScope.launch {
+            val useBangla = isBangla || settings.value.languageMode == "BN"
+            val isVolumeAction = action == MediaControlAction.VOLUME_UP ||
+                action == MediaControlAction.VOLUME_DOWN ||
+                action == MediaControlAction.VOLUME_MUTE ||
+                action == MediaControlAction.VOLUME_UNMUTE
+
+            if (isVolumeAction) {
+                val volResult = mediaController.adjustVolumeControl(action)
+                showHudVolumeFeedback(volResult, useBangla)
+                val label = if (useBangla) volResult.labelBn else volResult.labelEn
+                repository.logAction("core/media_controller", "Volume control: ${volResult.labelEn}")
+                repository.addMessage(MessageRole.JARVIS, label, InteractionMode.HUD)
+                if (action != MediaControlAction.VOLUME_MUTE) {
+                    showToast(label)
+                }
+            } else {
+                val res = mediaController.dispatchTransportControl(action)
+                val label = if (useBangla) res.messageBn else res.messageEn
+                repository.logAction("core/media_controller", "Transport control [$action]: ${res.messageEn}")
+                repository.addMessage(MessageRole.JARVIS, label, InteractionMode.HUD)
+                if (action == MediaControlAction.PAUSE) {
+                    voiceEngine.speak(label)
+                } else {
+                    showToast(label)
+                }
+            }
+        }
+    }
+
+    fun dismissWhatsAppContactChoice() {
+        _pendingWhatsAppChoice.value = null
+    }
+
+    fun selectWhatsAppContactCandidate(candidate: ContactCandidate) {
+        val choice = _pendingWhatsAppChoice.value ?: return
+        _pendingWhatsAppChoice.value = null
+        promptWhatsAppConfirmationGate(
+            contact = candidate,
+            messageBody = choice.messageBody,
+            useBangla = choice.isBangla
+        )
+    }
+
+    fun answerIncomingCallNow(rawInput: String = "Answer the call") {
+        viewModelScope.launch {
+            val useBangla = rawInput.any { it in '\u0980'..'\u09FF' } || settings.value.languageMode == "BN"
+            // CRITICAL MIC SAFETY: Release JARVIS microphone & TTS immediately before answering
+            voiceEngine.stopListening()
+            voiceEngine.stopSpeaking()
+
+            val result = CallAnswerController.answerIncomingCall(
+                context = appContext,
+                enableSpeakerphone = settings.value.autoSpeakerphoneOnVoiceAnswer
+            )
+            repository.logAction(
+                "core/call_answer",
+                if (result.success) {
+                    "Voice-answered incoming call (speakerphone=${settings.value.autoSpeakerphoneOnVoiceAnswer})"
+                } else {
+                    result.messageEn
+                }
+            )
+            if (result.success) {
+                _commsState.update { it.copy(isIncomingCallRinging = false) }
+                // Do not play TTS over the live phone call; just show subtle HUD confirmation
+                showToast(if (useBangla) result.messageBn else result.messageEn)
+            } else {
+                replyAndSpeak(if (useBangla) result.messageBn else result.messageEn)
+            }
+        }
+    }
+
+    private fun handleWhatsAppVoiceCommand(
+        recipientQuery: String,
+        messageBody: String,
+        rawInput: String
+    ) {
+        viewModelScope.launch {
+            val useBangla = rawInput.any { it in '\u0980'..'\u09FF' } || settings.value.languageMode == "BN"
+            val cleanRecipient = recipientQuery.trim()
+            val cleanBody = messageBody.trim()
+
+            if (cleanRecipient.isBlank()) {
+                val promptMsg = if (useBangla) {
+                    "স্যার, কাকে হোয়াটসঅ্যাপ মেসেজ পাঠাতে চান তা বলুন। যেমন: 'হোয়াটসঅ্যাপে রাহুল-কে মেসেজ পাঠাও আমি আসছি'।"
+                } else {
+                    "Sir, please specify who you'd like to message on WhatsApp. For example: 'Send a WhatsApp message to Rahul saying I'm on my way'."
+                }
+                replyAndSpeak(promptMsg)
+                return@launch
+            }
+
+            val lookup = withContext(Dispatchers.IO) {
+                ContactsLookupHelper.findContacts(
+                    context = appContext,
+                    nameOrNumberQuery = cleanRecipient,
+                    defaultCountryCode = "+91"
+                )
+            }
+
+            if (!lookup.permissionGranted) {
+                deferredWhatsAppAfterPermission = Triple(cleanRecipient, cleanBody, rawInput)
+                _needsContactsPermissionPrompt.value = true
+                val msg = if (useBangla) {
+                    "স্যার, আপনার কনট্যাক্ট লিস্ট থেকে '$cleanRecipient'-এর নম্বর খুঁজতে Contacts অনুমতি প্রয়োজন। অনুগ্রহ করে অনুমতি দিন।"
+                } else {
+                    "Sir, I need Contacts permission to look up $cleanRecipient's phone number. Please allow Contacts access."
+                }
+                replyAndSpeak(msg)
+                return@launch
+            }
+
+            when {
+                lookup.matches.isEmpty() -> {
+                    val notFound = if (useBangla) {
+                        "স্যার, আপনার কনট্যাক্ট লিস্টে '$cleanRecipient' নামে কোনো নম্বর পাওয়া যায়নি।"
+                    } else {
+                        "Sir, I couldn't find any contact matching '$cleanRecipient' in your phonebook."
+                    }
+                    replyAndSpeak(notFound)
+                }
+
+                lookup.matches.size > 1 -> {
+                    _pendingWhatsAppChoice.value = PendingWhatsAppContactChoice(
+                        recipientQuery = cleanRecipient,
+                        messageBody = cleanBody,
+                        isBangla = useBangla,
+                        candidates = lookup.matches
+                    )
+                    val namesList = lookup.matches.take(4).mapIndexed { idx, c ->
+                        "${idx + 1}. ${c.displayName} (${c.normalizedNumber})"
+                    }.joinToString(", ")
+                    val chooseMsg = if (useBangla) {
+                        "স্যার, '$cleanRecipient' নামে একাধিক কনট্যাক্ট পাওয়া গেছে: $namesList। কাকে মেসেজ পাঠাবো তা নির্বাচন করুন।"
+                    } else {
+                        "Sir, I found multiple contacts matching '$cleanRecipient': $namesList. Please choose which contact you meant."
+                    }
+                    replyAndSpeak(chooseMsg)
+                }
+
+                else -> {
+                    promptWhatsAppConfirmationGate(
+                        contact = lookup.matches.first(),
+                        messageBody = cleanBody,
+                        useBangla = useBangla
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * MANDATORY CONFIRMATION GATE (Safety Shield):
+     * Always asks for explicit voice or tap confirmation before opening WhatsApp or auto-sending,
+     * regardless of the general confirmSensitiveActions toggle.
+     */
+    private fun promptWhatsAppConfirmationGate(
+        contact: ContactCandidate,
+        messageBody: String,
+        useBangla: Boolean
+    ) {
+        JarvisAccessibilityBridge.refreshSystemEnabledStatus(appContext)
+        val autoSendReady = JarvisAccessibilityBridge.state.value.isServiceConnected
+        val displayBody = messageBody.ifBlank { "(empty message)" }
+
+        val question = if (useBangla) {
+            "আমি কি ${contact.displayName}-কে হোয়াটসঅ্যাপে '$displayBody' পাঠাবো?"
+        } else {
+            "Should I send '$displayBody' to ${contact.displayName} on WhatsApp?"
+        }
+
+        val modeHint = if (autoSendReady) {
+            if (useBangla) "অ্যাক্সেসিবিলিটি চালু আছে — নিশ্চিত করলে মেসেজ অটো-সেন্ড হবে (১০ সেকেন্ড টাইমআউট)।"
+            else "Accessibility Active — will auto-send once confirmed (one-time 10s safety gate)."
+        } else {
+            if (useBangla) "অ্যাক্সেসিবিলিটি বন্ধ আছে — হোয়াটসঅ্যাপে মেসেজ টাইপ করে খোলা হবে, আপনি শুধু Send ট্যাপ করবেন।"
+            else "Accessibility OFF — WhatsApp will open with the message typed so you can tap Send manually."
+        }
+
+        voiceEngine.speak(question, forceSpeak = true)
+        _pendingConfirmation.value = PendingConfirmation(
+            title = if (useBangla) "হোয়াটসঅ্যাপ মেসেজ নিশ্চিত করুন" else "Confirm WhatsApp Message",
+            description = "$question\n\nRecipient: ${contact.displayName} (${contact.normalizedNumber})\nMessage: \"$displayBody\"\n\n$modeHint",
+            moduleTag = "comms/whatsapp_autosend (Safety Gate)",
+            onConfirm = {
+                executeConfirmedWhatsAppSend(contact, messageBody, useBangla)
+            }
+        )
+    }
+
+    private fun executeConfirmedWhatsAppSend(
+        contact: ContactCandidate,
+        messageBody: String,
+        useBangla: Boolean
+    ) {
+        viewModelScope.launch {
+            JarvisAccessibilityBridge.refreshSystemEnabledStatus(appContext)
+            val accessibilityReady = JarvisAccessibilityBridge.state.value.isServiceConnected &&
+                messageBody.isNotBlank()
+
+            if (accessibilityReady) {
+                // Arm one-time 10-second auto-send flag BEFORE opening WhatsApp
+                JarvisAccessibilityBridge.armPendingWhatsAppAutoSend(
+                    contactName = contact.displayName,
+                    timeoutMs = 10_000L
+                )
+            } else {
+                JarvisAccessibilityBridge.clearPendingWhatsAppAutoSend()
+            }
+
+            val launchResult = deviceActions.launchWhatsAppDirectChat(
+                cleanApiDigits = contact.whatsAppApiNumber,
+                body = messageBody,
+                contactDisplayName = contact.displayName
+            )
+
+            if (!launchResult.success) {
+                JarvisAccessibilityBridge.clearPendingWhatsAppAutoSend("Cancelled: WhatsApp launch failed")
+                val errMsg = if (useBangla) {
+                    "স্যার, আপনার ডিভাইসে হোয়াটসঅ্যাপ খোলা যায়নি।"
+                } else {
+                    "Sir, I could not launch WhatsApp on this device."
+                }
+                repository.logAction("comms/whatsapp_autosend", "Failed to open WhatsApp for ${contact.displayName}")
+                replyAndSpeak(errMsg)
+                return@launch
+            }
+
+            val confirmationMsg = when {
+                accessibilityReady && useBangla ->
+                    "স্যার, ${contact.displayName}-কে হোয়াটসঅ্যাপে মেসেজ পাঠানো হচ্ছে।"
+                accessibilityReady ->
+                    "Sending your WhatsApp message to ${contact.displayName} now, Sir."
+                useBangla ->
+                    "স্যার, ${contact.displayName}-এর চ্যাটে মেসেজটি লিখে হোয়াটসঅ্যাপ খুলে দিয়েছি। অ্যাক্সেসিবিলিটি সার্ভিস বন্ধ থাকায় অনুগ্রহ করে Send বাটনে ট্যাপ করুন।"
+                else ->
+                    "Opened WhatsApp for ${contact.displayName} with your message ready, Sir. Since Accessibility Service is off, please tap Send manually."
+            }
+
+            repository.logAction(
+                "comms/whatsapp_autosend",
+                if (accessibilityReady) {
+                    "Confirmed & armed 10s WhatsApp auto-send to ${contact.displayName} (${contact.normalizedNumber})"
+                } else {
+                    "Opened manual WhatsApp draft for ${contact.displayName} (${contact.normalizedNumber})"
+                }
+            )
+            replyAndSpeak(confirmationMsg)
+        }
+    }
+
+    // ---- PRIMARY COMMAND DISPATCHER ----
+
+    fun processCommand(rawInput: String, fromVoice: Boolean = false) {
+        val trimmed = rawInput.trim()
+        if (trimmed.isBlank()) return
+
+        // Support voice/text selection when multiple WhatsApp contacts matched
+        val activeChoice = _pendingWhatsAppChoice.value
+        if (activeChoice != null) {
+            if (WhatsAppCommandParser.isNegativeCancellation(trimmed)) {
+                dismissWhatsAppContactChoice()
+                showToast("WhatsApp message cancelled.")
+                return
+            }
+            val picked = matchContactChoiceByVoice(trimmed, activeChoice.candidates)
+            if (picked != null) {
+                selectWhatsAppContactCandidate(picked)
+                return
+            }
+        }
+
+        // Support voice/text confirmation when a Mandatory Confirmation Dialog is active
+        val activePending = _pendingConfirmation.value
+        if (activePending != null) {
+            if (WhatsAppCommandParser.isAffirmativeConfirmation(trimmed)) {
+                confirmAndExecutePending()
+                return
+            }
+            if (WhatsAppCommandParser.isNegativeCancellation(trimmed)) {
+                dismissConfirmation()
+                showToast("Action aborted.")
+                return
+            }
+        }
+
+        // Hands-Free Smart Notification inline voice reply dictation & confirmation
+        val activeNotif = NotificationReaderBridge.state.value.activeIncoming
+        if (activeNotif != null && activeNotif.canDirectReply) {
+            if (isAwaitingNotificationVoiceReply) {
+                isAwaitingNotificationVoiceReply = false
+                if (WhatsAppCommandParser.isNegativeCancellation(trimmed)) {
+                    dismissNotificationBanner()
+                    showToast("Reply cancelled.")
+                    return
+                }
+                NotificationReaderBridge.updatePendingReplyDraft(trimmed)
+                val useBangla = settings.value.languageMode != "EN" || trimmed.any { it in '\u0980'..'\u09FF' }
+                val confirmPrompt = if (useBangla) {
+                    "${activeNotif.sender}-কে উত্তর হিসেবে '$trimmed' পাঠাবো? নিশ্চিত হলে 'হ্যাঁ' বলুন অথবা Confirm ট্যাপ করুন।"
+                } else {
+                    "Ready to reply '$trimmed' to ${activeNotif.sender}. Say Yes or tap Confirm & Send to send."
+                }
+                voiceEngine.speak(confirmPrompt, forceSpeak = true)
+                return
+            } else if (NotificationReaderBridge.state.value.pendingReplyDraft.isNotBlank()) {
+                if (WhatsAppCommandParser.isAffirmativeConfirmation(trimmed)) {
+                    confirmSendNotificationDirectReply()
+                    return
+                }
+                if (WhatsAppCommandParser.isNegativeCancellation(trimmed)) {
+                    dismissNotificationBanner()
+                    return
+                }
+            } else if (fromVoice && (WhatsAppCommandParser.isAffirmativeConfirmation(trimmed) ||
+                    trimmed.lowercase().startsWith("reply") || trimmed.contains("রিপ্লাই"))
+            ) {
+                startVoiceReplyForNotification()
+                return
+            }
+        }
+
+        // Real-Time Two-Way Voice Translator Mode: route speech directly to instant translation
+        if (_hudState.value.voiceTranslator.isActive) {
+            val lowerTr = trimmed.lowercase()
+            val isStoppingTranslator = lowerTr.contains("stop translator") ||
+                lowerTr.contains("close translator") ||
+                lowerTr.contains("exit translator") ||
+                lowerTr.contains("translator off") ||
+                trimmed.contains("দোভাষী বন্ধ")
+            if (isStoppingTranslator) {
+                toggleTranslatorMode(enable = false, pair = null, isBangla = trimmed.any { it in '\u0980'..'\u09FF' })
+                return
+            }
+            translateSpokenInput(trimmed)
+            return
+        }
+
+        viewModelScope.launch {
+            repository.addMessage(MessageRole.USER, trimmed, InteractionMode.HUD)
+            val enabledRoutines = repository.getEnabledRoutinesOnce()
+            val enabledPlugins = repository.getEnabledPluginsOnce()
+
+            when (val cmd = CommandRouter.route(trimmed, enabledRoutines, enabledPlugins)) {
+                is ParsedCommand.RunRoutine -> executeRoutine(cmd.routine)
+                is ParsedCommand.RunPlugin -> executePlugin(cmd.plugin, cmd.rawInput)
+                is ParsedCommand.AnswerIncomingCall -> answerIncomingCallNow(cmd.rawInput)
+                is ParsedCommand.SchedulePhotos -> handleParsedSchedulePhotosCommand(cmd.parsed)
+                is ParsedCommand.SendWhatsAppMessage -> {
+                    handleWhatsAppVoiceCommand(cmd.recipientQuery, cmd.messageBody, cmd.rawInput)
+                }
+                is ParsedCommand.PlayStreamingMedia -> {
+                    handlePlayStreamingMedia(cmd.query, cmd.provider, cmd.isBangla)
+                }
+                is ParsedCommand.PlayLocalMedia -> {
+                    handlePlayLocalAudio(cmd.query, cmd.isBangla)
+                }
+                is ParsedCommand.MediaPlaybackControl -> {
+                    handleMediaPlaybackControl(cmd.action, cmd.isBangla)
+                }
+                is ParsedCommand.OpenApp -> {
+                    val res = deviceActions.openAppByQuery(cmd.appQuery)
+                    repository.logAction("actions/open_app", res.message)
+                    replyAndSpeak(res.message)
+                }
+                is ParsedCommand.ToggleFlashlight -> toggleFlashlight(cmd.enable, speakReply = true)
+                is ParsedCommand.SetRingerMode -> handleSetRingerMode(cmd.target, cmd.isBangla)
+                is ParsedCommand.OpenSetting -> {
+                    val res = deviceActions.openSystemSettings(cmd.target)
+                    repository.logAction("actions/computer_settings", res.message)
+                    replyAndSpeak(res.message)
+                }
+                is ParsedCommand.SetVolume -> {
+                    val useBangla = trimmed.any { it in '\u0980'..'\u09FF' } || settings.value.languageMode == "BN"
+                    val volResult = mediaController.setVolumePercent(cmd.percent)
+                    showHudVolumeFeedback(volResult, useBangla)
+                    val label = if (useBangla) volResult.labelBn else volResult.labelEn
+                    repository.logAction("core/media_controller", volResult.labelEn)
+                    replyAndSpeak(label)
+                }
+                is ParsedCommand.SendMessage -> {
+                    requestSendMessage(cmd.channel, cmd.recipient, "", cmd.body)
+                }
+                is ParsedCommand.YouTubeSearch -> {
+                    val res = deviceActions.openYouTubeSearch(cmd.query)
+                    repository.logAction("actions/youtube_video", res.message)
+                    replyAndSpeak(res.message)
+                }
+                is ParsedCommand.WebSearch -> {
+                    val res = deviceActions.openWebSearch(cmd.query)
+                    repository.logAction("actions/web_search", res.message)
+                    replyAndSpeak(res.message)
+                }
+                is ParsedCommand.WeatherLookup -> {
+                    val city = cmd.city ?: settings.value.userCity
+                    askGeminiStream(
+                        prompt = "Give a concise, live weather report for $city including current temperature, condition, humidity, and brief advice.",
+                        taskLabel = "WEATHER SCAN // $city"
+                    )
+                }
+                is ParsedCommand.FlightLookup -> {
+                    askGeminiStream(
+                        prompt = "Use Google Search grounding to look up live flight routes, typical airlines, duration, and status info for: ${cmd.query}",
+                        taskLabel = "FLIGHT TRACKER // GROUNDED SEARCH"
+                    )
+                }
+                is ParsedCommand.AddReminder -> {
+                    val triggerMillis = System.currentTimeMillis() + cmd.delayMinutes * 60_000L
+                    createReminder(
+                        title = cmd.title,
+                        note = if (fromVoice) "Voice-activated reminder" else "Command reminder",
+                        triggerAtMillis = triggerMillis,
+                        isAlarm = cmd.isAlarm,
+                        speakConfirmation = true
+                    )
+                }
+                is ParsedCommand.RememberFact -> {
+                    val mappedCategory = when (cmd.category) {
+                        "Dates", "Items", "Work" -> MemoryCategory.CONTEXT
+                        else -> MemoryCategory.FACT
+                    }
+                    repository.addMemory(mappedCategory, cmd.key, cmd.value, source = if (fromVoice) "Voice [${cmd.category}]" else "HUD [${cmd.category}]")
+                    val msg = if (settings.value.languageMode == "BN" || trimmed.any { it in '\u0980'..'\u09FF' }) {
+                        "মনে রাখা হয়েছে স্যার (${cmd.category}): ${cmd.key} — ${cmd.value}"
+                    } else {
+                        "Stored in Long-Term Memory Vault, Sir (${cmd.category}): ${cmd.key} — ${cmd.value}."
+                    }
+                    replyAndSpeak(msg)
+                }
+                is ParsedCommand.RecallMemories -> handleRecallMemories(cmd.query, cmd.isBangla)
+                is ParsedCommand.AnalyzeScreen -> handleAnalyzeScreen(cmd.mode, cmd.rawInput, cmd.isBangla)
+                is ParsedCommand.RunSuitDiagnostics -> runSuitDiagnostics(cmd.isBangla, speakReply = true)
+                is ParsedCommand.DailyMorningBriefing -> runDailyMorningBriefing(cmd.isBangla)
+                is ParsedCommand.ToggleTranslatorMode -> toggleTranslatorMode(cmd.enable, cmd.pair, cmd.isBangla)
+                is ParsedCommand.UndoLastAction -> {
+                    val undoable = actionLogs.value.firstOrNull { it.canUndo && !it.isUndone }
+                    if (undoable != null) {
+                        undoAction(undoable)
+                    } else {
+                        replyAndSpeak("No reversible action found in recent history, Sir.")
+                    }
+                }
+                is ParsedCommand.AccessibilityGlobal -> {
+                    performAccessibilityGlobal(cmd.action, speakReply = true)
+                }
+                is ParsedCommand.AccessibilityGesture -> {
+                    performAccessibilityGesture(cmd.direction, speakReply = true)
+                }
+                is ParsedCommand.AccessibilityClick -> {
+                    performAccessibilityClick(cmd.targetText, speakReply = true)
+                }
+                is ParsedCommand.AccessibilityType -> {
+                    performAccessibilityTyping(cmd.text, speakReply = true)
+                }
+                is ParsedCommand.ReadDeviceApps -> {
+                    readHomeOrInstalledApps(
+                        homeScreenOnly = cmd.homeScreenOnly,
+                        rawInput = cmd.rawInput
+                    )
+                }
+                is ParsedCommand.AskAi -> {
+                    val activeHolo = _hudState.value.hologramScanner
+                    if (activeHolo.isActive && activeHolo.bitmap != null && !activeHolo.isScanning) {
+                        askHologramFollowUp(cmd.prompt)
+                    } else {
+                        askGeminiStream(cmd.prompt, "NEURAL CORE // GEMINI GROUNDED")
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- ACCESSIBILITY SERVICE & SAFETY SHIELD ----
+
+    fun refreshAccessibilityStatus() {
+        JarvisAccessibilityBridge.refreshSystemEnabledStatus(appContext)
+    }
+
+    fun openAccessibilitySettings() {
+        val opened = JarvisAccessibilityBridge.openAccessibilitySettings(appContext)
+        viewModelScope.launch {
+            repository.logAction("core/accessibility", "Opened Android Accessibility Settings")
+        }
+        showToast(if (opened) "Select 'Mark-LVII (JARVIS Hands-Free)' to enable." else "Could not open Accessibility Settings.")
+    }
+
+    fun addExcludedAccessibilityPackage(packageName: String) {
+        val clean = packageName.trim()
+        if (clean.isBlank()) return
+        viewModelScope.launch {
+            repository.updateSettings { current ->
+                current.copy(excludedAccessibilityPackages = current.excludedAccessibilityPackages + clean)
+            }
+            repository.logAction("core/accessibility", "Added '$clean' to Safety Shield Excluded Apps")
+            showToast("Added '$clean' to Excluded Apps.")
+        }
+    }
+
+    fun removeExcludedAccessibilityPackage(packageName: String) {
+        viewModelScope.launch {
+            repository.updateSettings { current ->
+                current.copy(excludedAccessibilityPackages = current.excludedAccessibilityPackages - packageName)
+            }
+            repository.logAction("core/accessibility", "Removed '$packageName' from Excluded Apps")
+            showToast("Removed '$packageName' from custom exclusions.")
+        }
+    }
+
+    fun performAccessibilityGlobal(action: SafeGlobalAction, speakReply: Boolean = false) {
+        viewModelScope.launch {
+            val res = JarvisAccessibilityBridge.performGlobalAction(action)
+            repository.logAction("core/accessibility", res.message)
+            if (speakReply) replyAndSpeak(res.message) else showToast(res.message)
+        }
+    }
+
+    fun performAccessibilityGesture(direction: SafeGestureDirection, speakReply: Boolean = false) {
+        viewModelScope.launch {
+            val res = JarvisAccessibilityBridge.performGesture(direction)
+            repository.logAction("core/accessibility", res.message)
+            if (speakReply) replyAndSpeak(res.message) else showToast(res.message)
+        }
+    }
+
+    fun performAccessibilityClick(targetText: String, speakReply: Boolean = false) {
+        val clean = targetText.trim()
+        if (clean.isBlank()) return
+
+        // Mandatory User Confirmation Gate — NEVER bypassed for sensitive/irreversible UI clicks
+        if (AccessibilitySafetyShield.requiresConfirmation(clean)) {
+            voiceEngine.speak("Please confirm before I tap $clean.")
+            _pendingConfirmation.value = PendingConfirmation(
+                title = "Confirm Sensitive UI Tap",
+                description = "JARVIS requires explicit voice or tap confirmation before clicking irreversible/sensitive control:\n\"$clean\"",
+                moduleTag = "core/accessibility (Safety Gate)",
+                onConfirm = {
+                    viewModelScope.launch {
+                        val res = JarvisAccessibilityBridge.clickByText(
+                            targetText = clean,
+                            confirmedByUser = true,
+                            useOverlayPrompt = false
+                        )
+                        repository.logAction("core/accessibility", res.message)
+                        if (speakReply) replyAndSpeak(res.message) else showToast(res.message)
+                    }
+                }
+            )
+            return
+        }
+
+        viewModelScope.launch {
+            val res = JarvisAccessibilityBridge.clickByText(
+                targetText = clean,
+                confirmedByUser = false,
+                useOverlayPrompt = true
+            )
+            if (res.needsConfirmation) {
+                val label = res.matchedLabel.ifBlank { clean }
+                voiceEngine.speak("Please confirm before I tap $label.")
+                _pendingConfirmation.value = PendingConfirmation(
+                    title = "Confirm Sensitive UI Tap",
+                    description = "Detected sensitive control \"$label\". Confirm to proceed with tap.",
+                    moduleTag = "core/accessibility (Safety Gate)",
+                    onConfirm = {
+                        viewModelScope.launch {
+                            val confirmedRes = JarvisAccessibilityBridge.clickByText(
+                                targetText = clean,
+                                confirmedByUser = true,
+                                useOverlayPrompt = false
+                            )
+                            repository.logAction("core/accessibility", confirmedRes.message)
+                            if (speakReply) replyAndSpeak(confirmedRes.message) else showToast(confirmedRes.message)
+                        }
+                    }
+                )
+            } else {
+                repository.logAction("core/accessibility", res.message)
+                if (speakReply) replyAndSpeak(res.message) else showToast(res.message)
+            }
+        }
+    }
+
+    fun performAccessibilityTyping(text: String, speakReply: Boolean = false) {
+        if (text.isBlank()) return
+        viewModelScope.launch {
+            val res = JarvisAccessibilityBridge.typeText(text)
+            repository.logAction("core/accessibility", res.message)
+            if (speakReply) replyAndSpeak(res.message) else showToast(res.message)
+        }
+    }
+
+    fun dismissAppListCard() {
+        _hudState.update { it.copy(latestAppListCard = null) }
+    }
+
+    fun readHomeOrInstalledApps(
+        homeScreenOnly: Boolean,
+        rawInput: String = ""
+    ) {
+        viewModelScope.launch {
+            val useBangla = rawInput.any { it in '\u0980'..'\u09FF' } || settings.value.languageMode == "BN"
+            _hudState.update {
+                it.copy(
+                    activeTaskLabel = if (homeScreenOnly) {
+                        "HOME SCREEN SCAN // ACCESSIBILITY"
+                    } else {
+                        "APP INVENTORY // PACKAGEMANAGER"
+                    }
+                )
+            }
+
+            if (homeScreenOnly) {
+                JarvisAccessibilityBridge.refreshSystemEnabledStatus(appContext)
+                val serviceConnected = JarvisAccessibilityBridge.state.value.isServiceConnected
+
+                if (serviceConnected) {
+                    val scan = JarvisAccessibilityBridge.scanHomeScreenApps()
+                    if (scan.success && scan.appLabels.isNotEmpty()) {
+                        val apps = scan.appLabels
+                        val spokenList = apps.take(18).joinToString(", ")
+                        val spoken = if (useBangla) {
+                            val bnCount = SystemMonitor.toBengaliDigits(apps.size.toString())
+                            val extra = if (apps.size > 18) " এবং আরও কয়েকটি অ্যাপ রয়েছে।" else "।"
+                            "স্যার, আপনার হোম স্ক্রিনে মোট $bnCount টি অ্যাপ পাওয়া গেছে: $spokenList$extra"
+                        } else {
+                            val extra = if (apps.size > 18) ", and ${apps.size - 18} more." else "."
+                            "Sir, I found ${apps.size} apps on your home screen: $spokenList$extra"
+                        }
+
+                        val chatBody = if (useBangla) {
+                            "হোম স্ক্রিনে পাওয়া অ্যাপসমূহ (${SystemMonitor.toBengaliDigits(apps.size.toString())} টি):\n" +
+                                apps.joinToString(" • ")
+                        } else {
+                            "Visible Home Screen Apps (${apps.size}):\n" +
+                                apps.joinToString(" • ")
+                        }
+
+                        _hudState.update {
+                            it.copy(
+                                latestAppListCard = AppListCardData(
+                                    title = if (useBangla) "হোম স্ক্রিন অ্যাপস" else "HOME SCREEN APPS",
+                                    subtitle = if (useBangla) {
+                                        "অ্যাক্সেসিবিলিটি স্ক্যানে পাওয়া অ্যাপগুলো — যেকোনো অ্যাপে ট্যাপ করে সরাসরি খুলুন।"
+                                    } else {
+                                        "Detected live via Jarvis Accessibility Service — tap any app to launch."
+                                    },
+                                    apps = apps,
+                                    source = AppListSource.HOME_SCREEN_ACCESSIBILITY,
+                                    spokenSummary = spoken,
+                                    showEnableAccessibilityButton = false
+                                ),
+                                activeTaskLabel = "STANDBY // ALL SYSTEMS NOMINAL"
+                            )
+                        }
+                        repository.addMessage(MessageRole.JARVIS, chatBody, InteractionMode.HUD)
+                        repository.logAction("core/accessibility", "Scanned ${apps.size} home screen apps")
+                        voiceEngine.speak(spoken)
+                        return@launch
+                    }
+                }
+
+                // Fallback to PackageManager launchable apps when Accessibility Service is disabled or launcher returned empty
+                val installed = withContext(Dispatchers.IO) {
+                    deviceActions.listUserInstalledAppsWithFallback()
+                }
+                val labels = installed.map { it.label }.distinct()
+                val spokenList = labels.take(16).joinToString(", ")
+                val spoken = if (useBangla) {
+                    val bnCount = SystemMonitor.toBengaliDigits(labels.size.toString())
+                    if (labels.isEmpty()) {
+                        "স্যার, অ্যাক্সেসিবিলিটি সার্ভিস বন্ধ থাকায় হোম স্ক্রিন স্ক্যান করা যায়নি এবং কোনো লঞ্চযোগ্য অ্যাপ পাওয়া যায়নি।"
+                    } else {
+                        "স্যার, অ্যাক্সেসিবিলিটি সার্ভিস এখন বন্ধ আছে। তাই আপনার ফোনে ইনস্টল থাকা $bnCount টি অ্যাপের তালিকা বলছি: $spokenList। সঠিক হোম স্ক্রিন অ্যাপ পড়ার জন্য অ্যাক্সেসিবিলিটি চালু করুন।"
+                    }
+                } else {
+                    if (labels.isEmpty()) {
+                        "Sir, Accessibility Service is currently disabled, and no launchable apps were detected."
+                    } else {
+                        "Sir, Accessibility Service is currently disabled, so I cannot read the exact home screen layout. Here are ${labels.size} installed apps on your device instead: $spokenList. You can enable Accessibility Service below for exact home screen reading."
+                    }
+                }
+
+                val chatBody = if (useBangla) {
+                    "অ্যাক্সেসিবিলিটি সার্ভিস বন্ধ আছে — ইনস্টল করা অ্যাপসমূহ (${SystemMonitor.toBengaliDigits(labels.size.toString())} টি):\n" +
+                        labels.joinToString(" • ")
+                } else {
+                    "Accessibility Service is disabled — showing Installed Launchable Apps (${labels.size}):\n" +
+                        labels.joinToString(" • ")
+                }
+
+                _hudState.update {
+                    it.copy(
+                        latestAppListCard = AppListCardData(
+                            title = if (useBangla) "ইনস্টল করা অ্যাপস (ফলব্যাক)" else "INSTALLED APPS (FALLBACK)",
+                            subtitle = if (useBangla) {
+                                "অ্যাক্সেসিবিলিটি সার্ভিস বন্ধ থাকায় PackageManager থেকে অ্যাপ তালিকা দেখানো হচ্ছে। নিচের বাটনে ট্যাপ করে চালু করুন।"
+                            } else {
+                                "Accessibility Service is disabled. Showing launchable apps via PackageManager — tap any app to open."
+                            },
+                            apps = labels,
+                            source = AppListSource.INSTALLED_PACKAGE_MANAGER_FALLBACK,
+                            spokenSummary = spoken,
+                            showEnableAccessibilityButton = !serviceConnected
+                        ),
+                        activeTaskLabel = "STANDBY // ALL SYSTEMS NOMINAL"
+                    )
+                }
+                repository.addMessage(MessageRole.JARVIS, chatBody, InteractionMode.HUD)
+                repository.logAction("actions/open_app", "Home screen reader fell back to PackageManager (${labels.size} apps)")
+                voiceEngine.speak(spoken)
+                return@launch
+            }
+
+            // Direct "List my installed apps" request via PackageManager
+            val installed = withContext(Dispatchers.IO) {
+                deviceActions.listUserInstalledAppsWithFallback()
+            }
+            val labels = installed.map { it.label }.distinct()
+            val spokenList = labels.take(18).joinToString(", ")
+            val spoken = if (useBangla) {
+                val bnCount = SystemMonitor.toBengaliDigits(labels.size.toString())
+                if (labels.isEmpty()) {
+                    "স্যার, আপনার ডিভাইসে কোনো লঞ্চযোগ্য অ্যাপ পাওয়া যায়নি।"
+                } else {
+                    "স্যার, আপনার ফোনে মোট $bnCount টি ইনস্টল করা অ্যাপ রয়েছে: $spokenList।"
+                }
+            } else {
+                if (labels.isEmpty()) {
+                    "Sir, no launchable installed apps were found on this device."
+                } else {
+                    val extra = if (labels.size > 18) ", and ${labels.size - 18} more." else "."
+                    "Sir, you have ${labels.size} launchable apps installed: $spokenList$extra"
+                }
+            }
+
+            val chatBody = if (useBangla) {
+                "ইনস্টল করা অ্যাপসমূহ (${SystemMonitor.toBengaliDigits(labels.size.toString())} টি):\n" +
+                    labels.joinToString(" • ")
+            } else {
+                "Installed Launchable Apps (${labels.size}):\n" +
+                    labels.joinToString(" • ")
+            }
+
+            _hudState.update {
+                it.copy(
+                    latestAppListCard = AppListCardData(
+                        title = if (useBangla) "ইনস্টল করা অ্যাপসমূহ" else "INSTALLED APPS",
+                        subtitle = if (useBangla) {
+                            "PackageManager থেকে প্রাপ্ত অ্যাপ তালিকা — যেকোনো অ্যাপে ট্যাপ করে খুলুন।"
+                        } else {
+                            "Detected via Android PackageManager — tap any app chip to launch."
+                        },
+                        apps = labels,
+                        source = AppListSource.INSTALLED_PACKAGE_MANAGER,
+                        spokenSummary = spoken,
+                        showEnableAccessibilityButton = !accessibilityState.value.isOperational
+                    ),
+                    activeTaskLabel = "STANDBY // ALL SYSTEMS NOMINAL"
+                )
+            }
+            repository.addMessage(MessageRole.JARVIS, chatBody, InteractionMode.HUD)
+            repository.logAction("actions/open_app", "Listed ${labels.size} installed launchable apps")
+            voiceEngine.speak(spoken)
+        }
+    }
+
+    // ---- HOLOGRAPHIC PHOTO SCANNER & GEMINI VISION ANALYZER ----
+
+    fun scanHologramPhotoUri(uri: Uri) {
+        hologramJob?.cancel()
+        _selectedTab.value = JarvisTab.HUD
+        hologramJob = viewModelScope.launch {
+            _hudState.update {
+                it.copy(
+                    hologramScanner = HologramScannerUiState(
+                        isActive = true,
+                        imageName = "Loading visual feed...",
+                        bitmap = null,
+                        isScanning = true,
+                        scanStageLabel = "INITIALIZING HOLOGRAPHIC PROJECTOR..."
+                    ),
+                    activeTaskLabel = "HOLOGRAM SCANNER // LOADING PHOTO"
+                )
+            }
+            try {
+                val loaded = fileProcessor.loadImageUri(uri)
+                val bmp = loaded.bitmaps.firstOrNull()
+                    ?: throw IllegalStateException("Selected image could not be projected.")
+                runHologramDeepAnalysis(bmp, loaded.displayName)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Hologram gallery load failed", e)
+                _hudState.update {
+                    it.copy(
+                        hologramScanner = it.hologramScanner.copy(
+                            isScanning = false,
+                            errorMessage = e.localizedMessage ?: "Failed to load image for holographic projection."
+                        ),
+                        activeTaskLabel = "STANDBY // ALL SYSTEMS NOMINAL"
+                    )
+                }
+            }
+        }
+    }
+
+    fun scanHologramPhotoBitmap(bitmap: Bitmap) {
+        hologramJob?.cancel()
+        _selectedTab.value = JarvisTab.HUD
+        hologramJob = viewModelScope.launch {
+            val captureName = "holo_capture_${System.currentTimeMillis() % 10000}.png"
+            runHologramDeepAnalysis(bitmap, captureName)
+        }
+    }
+
+    private suspend fun runHologramDeepAnalysis(bitmap: Bitmap, imageName: String) {
+        deviceActions.vibratePulse(35L)
+        _hudState.update {
+            it.copy(
+                hologramScanner = HologramScannerUiState(
+                    isActive = true,
+                    imageName = imageName,
+                    bitmap = bitmap,
+                    isScanning = true,
+                    scanStageLabel = "SWEEPING LASER // EXTRACTING OBJECTS, OCR & INSIGHTS..."
+                ),
+                activeTaskLabel = "HOLOGRAM SCANNER // GEMINI VISION ACTIVE"
+            )
+        }
+        try {
+            val analysis = aiEngine.analyzeHologramPhoto(
+                bitmap = bitmap,
+                languageMode = settings.value.languageMode
+            )
+            _hudState.update {
+                it.copy(
+                    hologramScanner = it.hologramScanner.copy(
+                        isScanning = false,
+                        scanStageLabel = "ANALYSIS COMPLETE",
+                        analysis = analysis,
+                        errorMessage = null
+                    ),
+                    activeTaskLabel = "HOLOGRAM LOCKED // VOICE SUMMARY ACTIVE"
+                )
+            }
+            repository.addMessage(
+                role = MessageRole.JARVIS,
+                content = "Hologram Scan — ${analysis.title}\n${analysis.fullFormattedReport}",
+                mode = InteractionMode.VISION
+            )
+            repository.logAction("actions/hologram_scanner", "Analyzed hologram photo: ${analysis.title}")
+            // Automatically speak clear summary aloud via active TTS engine (ElevenLabs or Native)
+            voiceEngine.speak(analysis.voiceSummary)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Hologram Gemini Vision analysis failed", e)
+            _hudState.update {
+                it.copy(
+                    hologramScanner = it.hologramScanner.copy(
+                        isScanning = false,
+                        errorMessage = e.localizedMessage ?: "Gemini Vision analysis failed. Please retry."
+                    ),
+                    activeTaskLabel = "STANDBY // ALL SYSTEMS NOMINAL"
+                )
+            }
+        }
+    }
+
+    fun askHologramFollowUp(question: String) {
+        val cleanQuestion = question.trim()
+        val currentHolo = _hudState.value.hologramScanner
+        val bmp = currentHolo.bitmap ?: return
+        if (cleanQuestion.isBlank() || currentHolo.isAnsweringFollowUp) return
+
+        viewModelScope.launch {
+            _hudState.update {
+                it.copy(
+                    hologramScanner = it.hologramScanner.copy(
+                        isAnsweringFollowUp = true,
+                        errorMessage = null
+                    ),
+                    activeTaskLabel = "HOLOGRAM Q&A // GEMINI VISION"
+                )
+            }
+            try {
+                val previousReport = currentHolo.analysis?.fullFormattedReport.orEmpty()
+                val historyPairs = currentHolo.followUps.map { it.question to it.answer }
+                val answer = aiEngine.answerHologramFollowUp(
+                    bitmap = bmp,
+                    previousReport = previousReport,
+                    followUpHistory = historyPairs,
+                    question = cleanQuestion,
+                    languageMode = settings.value.languageMode
+                )
+                val newTurn = HologramFollowUpTurn(question = cleanQuestion, answer = answer.text)
+                _hudState.update {
+                    it.copy(
+                        hologramScanner = it.hologramScanner.copy(
+                            isAnsweringFollowUp = false,
+                            followUps = it.hologramScanner.followUps + newTurn
+                        ),
+                        activeTaskLabel = "HOLOGRAM LOCKED // VOICE REPLY ACTIVE"
+                    )
+                }
+                repository.addMessage(
+                    role = MessageRole.JARVIS,
+                    content = answer.text,
+                    mode = InteractionMode.VISION
+                )
+                repository.logAction("actions/hologram_scanner", "Answered hologram follow-up Q&A")
+                voiceEngine.speak(answer.text)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Hologram follow-up failed", e)
+                _hudState.update {
+                    it.copy(
+                        hologramScanner = it.hologramScanner.copy(
+                            isAnsweringFollowUp = false,
+                            errorMessage = e.localizedMessage ?: "Could not answer hologram follow-up."
+                        ),
+                        activeTaskLabel = "STANDBY // ALL SYSTEMS NOMINAL"
+                    )
+                }
+            }
+        }
+    }
+
+    fun closeHologramScanner() {
+        hologramJob?.cancel()
+        hologramJob = null
+        _hudState.update {
+            it.copy(
+                hologramScanner = HologramScannerUiState(),
+                activeTaskLabel = "STANDBY // ALL SYSTEMS NOMINAL"
+            )
+        }
+    }
+
+    private fun askGeminiStream(prompt: String, taskLabel: String) {
+        activeAiJob?.cancel()
+        activeAiJob = viewModelScope.launch {
+            _hudState.update {
+                it.copy(
+                    isAiThinking = true,
+                    streamingReply = "",
+                    streamingCitations = emptyList(),
+                    errorBanner = null,
+                    activeTaskLabel = taskLabel
+                )
+            }
+            val history = repository.getRecentMessages(10)
+            val mems = repository.getAllMemoriesOnce()
+            val curSettings = settings.value
+            val telemetry = _hudState.value.telemetry.toPromptSummary()
+
+            aiEngine.streamConversation(
+                userPrompt = prompt,
+                history = history,
+                memories = mems,
+                settings = curSettings,
+                telemetrySummary = telemetry
+            ).collect { update ->
+                if (update.error != null) {
+                    _hudState.update {
+                        it.copy(
+                            isAiThinking = false,
+                            streamingReply = "",
+                            errorBanner = update.error,
+                            activeTaskLabel = "ERROR // RETRY READY"
+                        )
+                    }
+                } else if (!update.isFinal) {
+                    _hudState.update {
+                        it.copy(
+                            streamingReply = update.partialText,
+                            streamingCitations = update.citations
+                        )
+                    }
+                } else {
+                    _hudState.update {
+                        it.copy(
+                            isAiThinking = false,
+                            streamingReply = "",
+                            streamingCitations = emptyList(),
+                            activeTaskLabel = "STANDBY // ALL SYSTEMS NOMINAL"
+                        )
+                    }
+                    if (update.partialText.isNotBlank()) {
+                        repository.addMessage(
+                            role = MessageRole.JARVIS,
+                            content = update.partialText,
+                            mode = InteractionMode.HUD,
+                            citations = update.citations
+                        )
+                        voiceEngine.speak(update.partialText)
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun replyAndSpeak(text: String, citations: List<GroundingCitation> = emptyList()) {
+        repository.addMessage(MessageRole.JARVIS, text, InteractionMode.HUD, citations)
+        voiceEngine.speak(text)
+    }
+
+    // ---- PROACTIVE BRIEFING ----
+
+    fun refreshProactiveBriefing() {
+        viewModelScope.launch {
+            val city = settings.value.userCity
+            val pendingCount = repository.getPendingRemindersOnce().size
+            _hudState.update { it.copy(isRefreshingBriefing = true, errorBanner = null) }
+            try {
+                val lang = settings.value.languageMode
+                val prompt = if (lang == "BN" || lang == "AUTO") {
+                    "Use Google Search to get today's current weather in $city and write a 2-line friendly JARVIS briefing in Bengali (বাংলা) including temperature, condition, and noting there are $pendingCount pending reminders."
+                } else {
+                    "Use Google Search to get today's current weather in $city and write a 2-line crisp JARVIS briefing in English including temperature, condition, and noting there are $pendingCount pending reminders."
+                }
+                val result = aiEngine.generateQuickGroundedReport(prompt, settings.value)
+                _hudState.update {
+                    it.copy(
+                        proactiveWeatherSummary = result.text,
+                        isRefreshingBriefing = false
+                    )
+                }
+                repository.logAction("actions/proactive", "Updated live Proactive Briefing for $city")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Briefing refresh failed", e)
+                _hudState.update {
+                    it.copy(
+                        isRefreshingBriefing = false,
+                        errorBanner = e.localizedMessage ?: "Failed to refresh live briefing."
+                    )
+                }
+            }
+        }
+    }
+
+    // ---- DEVICE ACTIONS HUB ----
+
+    fun loadInstalledApps() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val apps = deviceActions.listLaunchableApps()
+            _deviceHubState.update { it.copy(installedApps = apps) }
+        }
+    }
+
+    fun launchApp(appNameOrPackage: String) {
+        viewModelScope.launch {
+            val res = deviceActions.openAppByQuery(appNameOrPackage)
+            repository.logAction("actions/open_app", res.message)
+            showToast(res.message)
+        }
+    }
+
+    fun toggleFlashlight(enable: Boolean, speakReply: Boolean = false) {
+        viewModelScope.launch {
+            val previous = deviceActions.isFlashlightOn
+            if (enable) {
+                // Zero camera conflict: pause Stealth Mood Sensor before engaging Torch hardware
+                isFlashlightHoldingCamera = true
+                moodLoopJob?.cancel()
+                moodLoopJob = null
+                moodSensorEngine.forceUnbindCamera("Flashlight Active")
+            }
+            val res = deviceActions.setFlashlight(enable)
+            val nowOn = deviceActions.isFlashlightOn
+            isFlashlightHoldingCamera = nowOn
+            if (!nowOn) {
+                evaluateStealthMoodSensorLoop()
+            }
+            _hudState.update { it.copy(flashlightOn = nowOn) }
+            repository.logAction(
+                moduleName = "actions/computer_settings",
+                description = res.message,
+                undoType = if (res.success) UndoActionType.TOGGLE_FLASHLIGHT else UndoActionType.NONE,
+                undoPayload = previous.toString(),
+                canUndo = res.success
+            )
+            if (speakReply) replyAndSpeak(res.message) else showToast(res.message)
+        }
+    }
+
+    fun adjustVolume(percent: Int) {
+        viewModelScope.launch {
+            val res = deviceActions.setMediaVolumePercent(percent)
+            _hudState.update { it.copy(mediaVolumePercent = deviceActions.getMediaVolumePercent()) }
+            repository.logAction("actions/computer_settings", res.message)
+        }
+    }
+
+    fun openDeviceSetting(target: String) {
+        viewModelScope.launch {
+            val res = deviceActions.openSystemSettings(target)
+            repository.logAction("actions/computer_settings", res.message)
+            showToast(res.message)
+        }
+    }
+
+    fun requestSendMessage(channel: String, recipient: String, subject: String, body: String) {
+        if (channel.equals("WHATSAPP", ignoreCase = true) && recipient.isNotBlank()) {
+            handleWhatsAppVoiceCommand(recipient, body, "$recipient $body")
+            return
+        }
+        requireConfirmationIfEnabled(
+            title = "Confirm $channel Dispatch",
+            description = "Target: ${recipient.ifBlank { "Select in app" }}\nMessage: ${body.ifBlank { "(empty draft)" }}",
+            moduleTag = "actions/send_message"
+        ) {
+            viewModelScope.launch {
+                val res = when (channel.uppercase()) {
+                    "WHATSAPP" -> deviceActions.launchWhatsApp(recipient, body)
+                    "EMAIL" -> deviceActions.launchEmail(recipient, subject, body)
+                    else -> deviceActions.launchSms(recipient, body)
+                }
+                repository.logAction("actions/send_message", res.message)
+                replyAndSpeak(res.message)
+            }
+        }
+    }
+
+    private fun matchContactChoiceByVoice(input: String, candidates: List<ContactCandidate>): ContactCandidate? {
+        val lower = input.trim().lowercase()
+        val index = when {
+            lower == "1" || lower.contains("first") || input.contains("১") || input.contains("প্রথম") -> 0
+            lower == "2" || lower.contains("second") || input.contains("২") || input.contains("দ্বিতীয়") || input.contains("দ্বিতীয়") -> 1
+            lower == "3" || lower.contains("third") || input.contains("৩") || input.contains("তৃতীয়") || input.contains("তৃতীয়") -> 2
+            lower == "4" || lower.contains("fourth") || input.contains("৪") -> 3
+            lower == "5" || lower.contains("fifth") || input.contains("৫") -> 4
+            else -> Regex("\\b(\\d)\\b").find(lower)?.groupValues?.getOrNull(1)?.toIntOrNull()?.minus(1)
+        }
+        if (index != null && index in candidates.indices) {
+            return candidates[index]
+        }
+        return candidates.firstOrNull { c ->
+            val nameLower = c.displayName.lowercase()
+            nameLower == lower || nameLower.contains(lower) || lower.contains(nameLower)
+        }
+    }
+
+    fun launchYouTube(query: String) {
+        if (query.isBlank()) return
+        viewModelScope.launch {
+            val res = deviceActions.openYouTubeSearch(query)
+            repository.logAction("actions/youtube_video", res.message)
+            showToast(res.message)
+        }
+    }
+
+    fun launchWebSearch(query: String) {
+        if (query.isBlank()) return
+        viewModelScope.launch {
+            val res = deviceActions.openWebSearch(query)
+            repository.logAction("actions/web_search", res.message)
+            showToast(res.message)
+        }
+    }
+
+    fun openExternalUrl(url: String) {
+        deviceActions.openUrl(url)
+    }
+
+    fun fetchWeatherCard(cityInput: String) {
+        val city = cityInput.trim().ifBlank { settings.value.userCity }
+        viewModelScope.launch {
+            _deviceHubState.update { it.copy(isLoadingWeather = true, hubError = null) }
+            try {
+                val res = aiEngine.generateQuickGroundedReport(
+                    "Live weather report for $city: current temp (°C), feels like, humidity, wind, rain chance, and 24h outlook in crisp bullet points.",
+                    settings.value
+                )
+                _deviceHubState.update {
+                    it.copy(
+                        isLoadingWeather = false,
+                        weatherCard = SmartCardResult("Weather // $city", res.text, res.citations)
+                    )
+                }
+                repository.logAction("actions/weather_report", "Fetched live weather card for $city")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _deviceHubState.update {
+                    it.copy(isLoadingWeather = false, hubError = e.localizedMessage ?: "Weather lookup failed.")
+                }
+            }
+        }
+    }
+
+    fun fetchFlightCard(routeOrCode: String) {
+        if (routeOrCode.isBlank()) return
+        viewModelScope.launch {
+            _deviceHubState.update { it.copy(isLoadingFlight = true, hubError = null) }
+            try {
+                val res = aiEngine.generateQuickGroundedReport(
+                    "Flight Finder report using live Google Search for: '$routeOrCode'. Include airlines, approximate duration, airport codes, live status or typical schedule, and fare guidance.",
+                    settings.value
+                )
+                _deviceHubState.update {
+                    it.copy(
+                        isLoadingFlight = false,
+                        flightCard = SmartCardResult("Flight Intel // $routeOrCode", res.text, res.citations)
+                    )
+                }
+                repository.logAction("actions/flight_finder", "Searched flight intel: $routeOrCode")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _deviceHubState.update {
+                    it.copy(isLoadingFlight = false, hubError = e.localizedMessage ?: "Flight lookup failed.")
+                }
+            }
+        }
+    }
+
+    // ---- AGENTS: RESEARCH, DEV, VISION ----
+
+    fun runResearchAgent(topic: String) {
+        if (topic.isBlank()) return
+        viewModelScope.launch {
+            _researchState.value = AgentWorkState.Running("Initializing Mark-LVII Research Agent...")
+            try {
+                val res = aiEngine.runDeepResearch(
+                    topic = topic.trim(),
+                    languageMode = settings.value.languageMode,
+                    onStageUpdate = { stage ->
+                        _researchState.value = AgentWorkState.Running(stage)
+                    }
+                )
+                _researchState.value = AgentWorkState.Success(res.text, res.citations)
+                repository.addMessage(MessageRole.JARVIS, "Research Report ($topic):\n${res.text.take(500)}...", InteractionMode.RESEARCH, res.citations)
+                repository.logAction("core/tasks/research", "Completed deep research: $topic")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Research Agent failed", e)
+                _researchState.value = AgentWorkState.Error(e.localizedMessage ?: "Deep Research failed.")
+            }
+        }
+    }
+
+    fun runDevAgent(taskType: String, language: String, prompt: String) {
+        if (prompt.isBlank()) return
+        viewModelScope.launch {
+            _devState.value = AgentWorkState.Running("Compiling $language $taskType blueprint...")
+            try {
+                val res = aiEngine.runDevAgent(
+                    taskType = taskType,
+                    language = language,
+                    prompt = prompt.trim(),
+                    languageMode = settings.value.languageMode
+                )
+                _devState.value = AgentWorkState.Success(res.text)
+                repository.logAction("actions/dev_agent", "Dev Agent ($taskType / $language)")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Dev Agent failed", e)
+                _devState.value = AgentWorkState.Error(e.localizedMessage ?: "Dev Agent execution failed.")
+            }
+        }
+    }
+
+    fun loadImageAttachment(uri: Uri) {
+        viewModelScope.launch {
+            _visionState.update { it.copy(workState = AgentWorkState.Running("Decoding visual feed...")) }
+            try {
+                val loaded = fileProcessor.loadImageUri(uri)
+                _visionState.value = VisionWorkUiState(attachment = loaded, workState = AgentWorkState.Idle)
+                repository.logAction("actions/screen_processor", "Loaded image: ${loaded.displayName}")
+            } catch (e: Exception) {
+                _visionState.update { it.copy(workState = AgentWorkState.Error(e.localizedMessage ?: "Could not load image.")) }
+            }
+        }
+    }
+
+    fun loadCapturedBitmap(bitmap: Bitmap) {
+        val loaded = LoadedAttachment(
+            displayName = "camera_capture_${System.currentTimeMillis() % 10000}.png",
+            mimeType = "image/png",
+            bitmaps = listOf(bitmap)
+        )
+        _visionState.value = VisionWorkUiState(attachment = loaded, workState = AgentWorkState.Idle)
+        viewModelScope.launch {
+            repository.logAction("actions/screenview", "Captured camera frame for Gemini Vision")
+        }
+    }
+
+    fun loadDocumentAttachment(uri: Uri) {
+        viewModelScope.launch {
+            _visionState.update { it.copy(workState = AgentWorkState.Running("Parsing document payload...")) }
+            try {
+                val loaded = fileProcessor.loadDocumentUri(uri)
+                _visionState.value = VisionWorkUiState(attachment = loaded, workState = AgentWorkState.Idle)
+                repository.logAction("actions/file_processor", "Loaded file: ${loaded.displayName}")
+            } catch (e: Exception) {
+                _visionState.update { it.copy(workState = AgentWorkState.Error(e.localizedMessage ?: "Could not read document.")) }
+            }
+        }
+    }
+
+    fun analyzeCurrentAttachment(prompt: String) {
+        val attachment = _visionState.value.attachment ?: return
+        val effectivePrompt = prompt.trim().ifBlank {
+            "Analyze this content thoroughly, extract key data points, and summarize clearly."
+        }
+        viewModelScope.launch {
+            _visionState.update { it.copy(workState = AgentWorkState.Running("Running Gemini Vision multimodal scan...")) }
+            try {
+                val result = if (attachment.bitmaps.isNotEmpty()) {
+                    aiEngine.analyzeVisionImages(attachment.bitmaps, effectivePrompt, settings.value.languageMode)
+                } else {
+                    aiEngine.analyzeTextDocument(
+                        fileName = attachment.displayName,
+                        documentText = attachment.extractedText.orEmpty(),
+                        prompt = effectivePrompt,
+                        languageMode = settings.value.languageMode
+                    )
+                }
+                _visionState.update { it.copy(workState = AgentWorkState.Success(result.text)) }
+                repository.addMessage(
+                    MessageRole.JARVIS,
+                    "Vision Scan (${attachment.displayName}):\n${result.text.take(450)}",
+                    InteractionMode.VISION
+                )
+                repository.logAction("actions/screen_processor", "Analyzed ${attachment.displayName}")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Vision/Document analysis failed", e)
+                _visionState.update { it.copy(workState = AgentWorkState.Error(e.localizedMessage ?: "Analysis failed.")) }
+            }
+        }
+    }
+
+    fun clearAttachment() {
+        _visionState.value = VisionWorkUiState()
+    }
+
+    // ---- REMINDERS & ROUTINES ----
+
+    fun createReminder(
+        title: String,
+        note: String,
+        triggerAtMillis: Long,
+        isAlarm: Boolean,
+        speakConfirmation: Boolean = false
+    ) {
+        if (title.isBlank()) return
+        viewModelScope.launch {
+            val id = repository.addReminder(title, note, triggerAtMillis, isAlarm)
+            ReminderScheduler.scheduleReminder(appContext, id, title, note, triggerAtMillis, isAlarm)
+            val msg = "${if (isAlarm) "Alarm" else "Reminder"} scheduled: $title."
+            if (speakConfirmation) replyAndSpeak(msg) else showToast(msg)
+        }
+    }
+
+    fun toggleReminder(reminder: ReminderEntity) {
+        viewModelScope.launch {
+            repository.toggleReminderComplete(reminder)
+        }
+    }
+
+    fun requestDeleteReminder(reminder: ReminderEntity) {
+        requireConfirmationIfEnabled(
+            title = "Delete Reminder",
+            description = "Remove '${reminder.title}' from active schedule?",
+            moduleTag = "actions/reminder"
+        ) {
+            viewModelScope.launch {
+                repository.deleteReminder(reminder)
+                showToast("Reminder removed (Undo available in Vault).")
+            }
+        }
+    }
+
+    fun testReminderNotification() {
+        val posted = ReminderScheduler.postNotification(
+            appContext,
+            9991,
+            "Mark-LVII Diagnostic Alert",
+            "Tactical notification channel is online, Sir.",
+            isAlarm = false
+        )
+        showToast(if (posted) "Notification dispatched." else "Grant Notification permission to receive alerts.")
+    }
+
+    fun executeRoutine(routine: RoutineEntity) {
+        viewModelScope.launch {
+            val steps = RoutineStep.listFromJson(routine.stepsJson)
+            _hudState.update {
+                it.copy(
+                    isAiThinking = true,
+                    activeTaskLabel = "ROUTINE ENGINE // ${routine.name.uppercase()}"
+                )
+            }
+            val summaryLines = mutableListOf("Routine Executed: ${routine.name}")
+            val citations = mutableListOf<GroundingCitation>()
+
+            try {
+                for (step in steps) {
+                    when (step.type) {
+                        RoutineStepType.WEATHER -> {
+                            val city = step.payload.ifBlank { settings.value.userCity }
+                            val r = aiEngine.generateQuickGroundedReport(
+                                "2-sentence live weather summary for $city.",
+                                settings.value
+                            )
+                            summaryLines.add("• Weather ($city): ${r.text}")
+                            citations.addAll(r.citations)
+                        }
+                        RoutineStepType.REMINDERS -> {
+                            val pending = repository.getPendingRemindersOnce()
+                            val remLine = if (pending.isEmpty()) {
+                                "No pending reminders."
+                            } else {
+                                "${pending.size} pending: " + pending.take(4).joinToString(", ") { it.title }
+                            }
+                            summaryLines.add("• Reminders: $remLine")
+                        }
+                        RoutineStepType.NEWS_BRIEFING -> {
+                            val q = step.payload.ifBlank { "Top 3 world and technology headlines today in 3 concise bullet points." }
+                            val r = aiEngine.generateQuickGroundedReport(q, settings.value)
+                            summaryLines.add("• Briefing:\n${r.text}")
+                            citations.addAll(r.citations)
+                        }
+                        RoutineStepType.FLASHLIGHT_ON -> {
+                            val res = deviceActions.setFlashlight(true)
+                            _hudState.update { it.copy(flashlightOn = deviceActions.isFlashlightOn) }
+                            summaryLines.add("• ${res.message}")
+                        }
+                        RoutineStepType.FLASHLIGHT_OFF -> {
+                            val res = deviceActions.setFlashlight(false)
+                            _hudState.update { it.copy(flashlightOn = deviceActions.isFlashlightOn) }
+                            summaryLines.add("• ${res.message}")
+                        }
+                        RoutineStepType.OPEN_APP -> {
+                            val res = deviceActions.openAppByQuery(step.payload)
+                            summaryLines.add("• ${res.message}")
+                        }
+                        RoutineStepType.AI_PROMPT -> {
+                            val r = aiEngine.generateQuickGroundedReport(
+                                step.payload.ifBlank { "Give a brief tactical status greeting." },
+                                settings.value
+                            )
+                            summaryLines.add("• ${r.text}")
+                            citations.addAll(r.citations)
+                        }
+                    }
+                }
+                repository.updateRoutine(routine.copy(lastRunAt = System.currentTimeMillis()))
+                repository.logAction("core/routines/engine", "Executed routine: ${routine.name}")
+                val fullReport = summaryLines.joinToString("\n\n")
+                repository.addMessage(MessageRole.JARVIS, fullReport, InteractionMode.ROUTINE, citations.distinctBy { it.url })
+                voiceEngine.speak(fullReport)
+                _selectedTab.value = JarvisTab.HUD
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Routine execution error", e)
+                _hudState.update { it.copy(errorBanner = "Routine error: ${e.localizedMessage}") }
+            } finally {
+                _hudState.update {
+                    it.copy(
+                        isAiThinking = false,
+                        activeTaskLabel = "STANDBY // ALL SYSTEMS NOMINAL"
+                    )
+                }
+            }
+        }
+    }
+
+    fun saveRoutine(name: String, triggerPhrase: String, steps: List<RoutineStep>) {
+        if (name.isBlank() || triggerPhrase.isBlank() || steps.isEmpty()) return
+        viewModelScope.launch {
+            repository.saveRoutine(
+                RoutineEntity(
+                    name = name.trim(),
+                    triggerPhrase = triggerPhrase.trim(),
+                    stepsJson = RoutineStep.listToJson(steps),
+                    isEnabled = true
+                )
+            )
+            showToast("Routine '$name' saved.")
+        }
+    }
+
+    fun toggleRoutineEnabled(routine: RoutineEntity) {
+        viewModelScope.launch {
+            repository.updateRoutine(routine.copy(isEnabled = !routine.isEnabled))
+        }
+    }
+
+    fun requestDeleteRoutine(routine: RoutineEntity) {
+        requireConfirmationIfEnabled(
+            title = "Delete Routine",
+            description = "Permanently delete routine '${routine.name}'?",
+            moduleTag = "actions/routines"
+        ) {
+            viewModelScope.launch {
+                repository.deleteRoutine(routine.id, routine.name)
+                showToast("Routine deleted.")
+            }
+        }
+    }
+
+    // ---- MEMORY VAULT, PLUGINS & UNDO ----
+
+    fun addMemory(category: MemoryCategory, key: String, value: String) {
+        if (key.isBlank() || value.isBlank()) return
+        viewModelScope.launch {
+            repository.addMemory(category, key, value, source = "Vault UI")
+            showToast("Saved to Long-Term Memory Vault.")
+        }
+    }
+
+    fun updateMemory(entry: MemoryEntryEntity) {
+        viewModelScope.launch {
+            repository.updateMemory(entry)
+            showToast("Memory entry updated.")
+        }
+    }
+
+    fun requestDeleteMemory(entry: MemoryEntryEntity) {
+        requireConfirmationIfEnabled(
+            title = "Delete Memory Entry",
+            description = "Erase '${entry.memoryKey}' from Long-Term Memory Vault?",
+            moduleTag = "memory/memory_manager"
+        ) {
+            viewModelScope.launch {
+                repository.deleteMemory(entry)
+                showToast("Memory erased (reversible via Undo Log).")
+            }
+        }
+    }
+
+    fun requestClearAllMemories() {
+        requireConfirmationIfEnabled(
+            title = "Purge Memory Vault",
+            description = "This will permanently erase all saved preferences and facts in Room storage.",
+            moduleTag = "memory/memory_manager"
+        ) {
+            viewModelScope.launch {
+                repository.clearAllMemories()
+                showToast("Memory Vault purged.")
+            }
+        }
+    }
+
+    private suspend fun executePlugin(plugin: PluginCommandEntity, rawInput: String) {
+        val type = runCatching { PluginActionType.valueOf(plugin.actionType) }
+            .getOrDefault(PluginActionType.AI_PROMPT)
+        repository.logAction("core/plugin_loader", "Triggered plugin '${plugin.name}'")
+        when (type) {
+            PluginActionType.AI_PROMPT -> {
+                askGeminiStream("${plugin.payload}\n\nUser input: $rawInput", "PLUGIN // ${plugin.name.uppercase()}")
+            }
+            PluginActionType.WEB_SEARCH -> {
+                val res = deviceActions.openWebSearch(plugin.payload)
+                replyAndSpeak(res.message)
+            }
+            PluginActionType.OPEN_APP -> {
+                val res = deviceActions.openAppByQuery(plugin.payload)
+                replyAndSpeak(res.message)
+            }
+            PluginActionType.YOUTUBE_SEARCH -> {
+                val res = deviceActions.openYouTubeSearch(plugin.payload)
+                replyAndSpeak(res.message)
+            }
+            PluginActionType.SYSTEM_ACTION -> {
+                val res = deviceActions.openSystemSettings(plugin.payload)
+                replyAndSpeak(res.message)
+            }
+        }
+    }
+
+    fun savePlugin(name: String, triggerPhrase: String, actionType: PluginActionType, payload: String) {
+        if (name.isBlank() || triggerPhrase.isBlank() || payload.isBlank()) return
+        viewModelScope.launch {
+            repository.savePlugin(
+                PluginCommandEntity(
+                    name = name.trim(),
+                    triggerPhrase = triggerPhrase.trim(),
+                    actionType = actionType.name,
+                    payload = payload.trim()
+                )
+            )
+            showToast("Custom command '${name.trim()}' registered.")
+        }
+    }
+
+    fun togglePlugin(plugin: PluginCommandEntity) {
+        viewModelScope.launch {
+            repository.updatePlugin(plugin.copy(isEnabled = !plugin.isEnabled))
+        }
+    }
+
+    fun deletePlugin(plugin: PluginCommandEntity) {
+        viewModelScope.launch {
+            repository.deletePlugin(plugin.id, plugin.name)
+            showToast("Plugin removed.")
+        }
+    }
+
+    fun undoAction(log: ActionLogEntity) {
+        viewModelScope.launch {
+            val result = repository.performUndo(log) { targetFlash ->
+                deviceActions.setFlashlight(targetFlash)
+                _hudState.update { it.copy(flashlightOn = deviceActions.isFlashlightOn) }
+            }
+            showToast(result)
+            voiceEngine.speak(result)
+        }
+    }
+
+    // ---- SETTINGS & EXPORT ----
+
+    fun updateSettings(transform: (AssistantSettings) -> AssistantSettings) {
+        viewModelScope.launch {
+            repository.updateSettings(transform)
+        }
+    }
+
+    fun requestClearChatHistory() {
+        requireConfirmationIfEnabled(
+            title = "Clear Transcript",
+            description = "Remove all conversation messages from local history?",
+            moduleTag = "core/chat"
+        ) {
+            viewModelScope.launch {
+                repository.clearChatHistory()
+                showToast("Conversation history cleared.")
+            }
+        }
+    }
+
+    fun exportAndShareSessionJson(onJsonReady: (String) -> Unit) {
+        viewModelScope.launch {
+            val json = withContext(Dispatchers.IO) { repository.exportSessionAndMemoryJson() }
+            onJsonReady(json)
+            deviceActions.shareText("Mark-LVII Session & Memory Vault Export", json)
+            repository.logAction("dashboard", "Exported session & memory vault JSON")
+        }
+    }
+
+    // ---- MULTI-PLATFORM SCHEDULED PHOTO SENDER ----
+
+    fun refreshScheduledPhotoState() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val canExact = ScheduledPhotoAlarmManager.canScheduleExactAlarms(appContext)
+            val platforms = SharePlatformCatalog.discoverSharePlatforms(appContext)
+            _hudState.update { hud ->
+                hud.copy(
+                    photoScheduler = hud.photoScheduler.copy(
+                        canScheduleExactAlarms = canExact,
+                        availablePlatforms = platforms
+                    )
+                )
+            }
+        }
+    }
+
+    fun openPhotoScheduler(
+        prefillPackages: List<String> = emptyList(),
+        prefillTimeMillis: Long? = null,
+        prefillRecipient: String = "",
+        prefillCaption: String = ""
+    ) {
+        viewModelScope.launch {
+            val canExact = withContext(Dispatchers.IO) {
+                ScheduledPhotoAlarmManager.canScheduleExactAlarms(appContext)
+            }
+            val platforms = withContext(Dispatchers.IO) {
+                SharePlatformCatalog.discoverSharePlatforms(appContext)
+            }
+            _hudState.update { hud ->
+                hud.copy(
+                    photoScheduler = hud.photoScheduler.copy(
+                        isDialogOpen = true,
+                        openedToken = System.currentTimeMillis(),
+                        prefillPackages = prefillPackages,
+                        prefillTimeMillis = prefillTimeMillis,
+                        prefillRecipient = prefillRecipient,
+                        prefillCaption = prefillCaption,
+                        canScheduleExactAlarms = canExact,
+                        availablePlatforms = platforms
+                    )
+                )
+            }
+        }
+    }
+
+    fun closePhotoScheduler() {
+        _hudState.update { hud ->
+            hud.copy(photoScheduler = hud.photoScheduler.copy(isDialogOpen = false))
+        }
+    }
+
+    fun openExactAlarmSettings() {
+        val opened = ScheduledPhotoAlarmManager.openExactAlarmSettings(appContext)
+        if (!opened) {
+            showToast("Open Android Settings > Apps > Mark-LVII > Alarms & reminders.")
+        }
+    }
+
+    private suspend fun handleParsedSchedulePhotosCommand(parsed: ParsedPhotoScheduleCommand) {
+        openPhotoScheduler(
+            prefillPackages = parsed.targetPackages,
+            prefillTimeMillis = parsed.scheduledAtMillis,
+            prefillRecipient = parsed.recipientName,
+            prefillCaption = parsed.caption
+        )
+        val userName = settings.value.userDisplayName.trim().ifBlank { "সফিক" }
+        val platformNames = parsed.targetPackages.joinToString(", ") {
+            SharePlatformCatalog.displayNameForPackage(appContext, it)
+        }
+        val reply = if (parsed.isBangla) {
+            "$userName, শিডিউল ফটো প্যানেল খুলে দিয়েছি ($platformNames)। দয়া করে ছবিগুলো সিলেক্ট করে শিডিউল কনফার্ম করুন।"
+        } else {
+            "$userName, I opened the Photo Scheduler pre-configured for $platformNames. Please pick your photos and confirm."
+        }
+        replyAndSpeak(reply)
+    }
+
+    fun schedulePhotoJob(
+        photoUris: List<Uri>,
+        targetPackages: List<String>,
+        recipientName: String,
+        caption: String,
+        scheduledAtMillis: Long
+    ) {
+        if (photoUris.isEmpty() || targetPackages.isEmpty()) {
+            showToast("Select at least one photo and one target platform.")
+            return
+        }
+        viewModelScope.launch {
+            _hudState.update { hud ->
+                hud.copy(photoScheduler = hud.photoScheduler.copy(isSavingJob = true))
+            }
+            try {
+                val persistedPaths = ScheduledPhotoStorage.persistPickedPhotos(appContext, photoUris)
+                if (persistedPaths.isEmpty()) {
+                    showToast("Could not copy selected photos. Please try again.")
+                    return@launch
+                }
+
+                val safeTrigger = scheduledAtMillis.coerceAtLeast(System.currentTimeMillis() + 5_000L)
+                val job = ScheduledPhotoJobEntity(
+                    photoPathsJson = ScheduledPhotoJson.encodeStringList(persistedPaths),
+                    targetPackagesJson = ScheduledPhotoJson.encodeStringList(targetPackages),
+                    recipientName = recipientName.trim(),
+                    caption = caption.trim(),
+                    scheduledAtMillis = safeTrigger,
+                    status = ScheduledPhotoStatus.PENDING.name,
+                    lastStatusNote = "Alarm armed for ${targetPackages.size} platform(s)"
+                )
+                val jobId = repository.insertScheduledPhotoJob(job)
+                ScheduledPhotoAlarmManager.scheduleExactAlarm(appContext, jobId, safeTrigger)
+
+                val timeStr = java.text.SimpleDateFormat("hh:mm a", java.util.Locale.getDefault())
+                    .format(java.util.Date(safeTrigger))
+                val platformsLabel = targetPackages.joinToString(", ") {
+                    SharePlatformCatalog.displayNameForPackage(appContext, it)
+                }
+                val isBangla = settings.value.languageMode != "EN"
+                val userName = settings.value.userDisplayName.trim().ifBlank { "সফিক" }
+                val confirmMsg = if (isBangla) {
+                    "$userName, ${persistedPaths.size}টি ছবি $timeStr-এ $platformsLabel-এ সেন্ড করার জন্য শিডিউল করা হয়েছে।"
+                } else {
+                    "$userName, scheduled ${persistedPaths.size} photo(s) for $platformsLabel at $timeStr."
+                }
+                showToast(confirmMsg)
+                replyAndSpeak(confirmMsg)
+            } finally {
+                _hudState.update { hud ->
+                    hud.copy(photoScheduler = hud.photoScheduler.copy(isSavingJob = false))
+                }
+            }
+        }
+    }
+
+    fun runScheduledPhotoJobNow(jobId: Long) {
+        ScheduledPhotoAlarmManager.cancelAlarm(appContext, jobId)
+        ScheduledPhotoExecutionService.startRunNow(appContext, jobId)
+        closePhotoScheduler()
+        showToast("Starting scheduled photo delivery now...")
+    }
+
+    fun cancelScheduledPhotoJob(jobId: Long) {
+        viewModelScope.launch {
+            ScheduledPhotoAlarmManager.cancelAlarm(appContext, jobId)
+            repository.updateScheduledPhotoJobStatus(
+                id = jobId,
+                status = ScheduledPhotoStatus.CANCELLED,
+                note = "Cancelled by user"
+            )
+            showToast("Scheduled photo delivery cancelled.")
+        }
+    }
+
+    fun deleteScheduledPhotoJob(job: ScheduledPhotoJobEntity) {
+        viewModelScope.launch {
+            ScheduledPhotoAlarmManager.cancelAlarm(appContext, job.id)
+            withContext(Dispatchers.IO) {
+                ScheduledPhotoStorage.deletePersistedFiles(
+                    ScheduledPhotoJson.decodeStringList(job.photoPathsJson)
+                )
+            }
+            repository.deleteScheduledPhotoJob(job.id)
+            showToast("Scheduled photo job removed.")
+        }
+    }
+
+    // ---- MARK-LVII TACTICAL UPGRADE PACK (6 MODULES) ----
+
+    fun refreshTacticalPermissions() {
+        NotificationReaderBridge.refreshAccessStatus(appContext)
+        val hasDnd = deviceActions.hasDndPolicyAccess()
+        _hudState.update { it.copy(hasDndPolicyAccess = hasDnd) }
+    }
+
+    fun openNotificationListenerSettings() {
+        val opened = NotificationReaderBridge.openNotificationAccessSettings(appContext)
+        showToast(
+            if (opened) "Enable 'Mark-LVII Smart Notification Reader' for hands-free message readback."
+            else "Open Android Settings > Notification Access to enable Mark-LVII."
+        )
+    }
+
+    fun openDndPolicySettings() {
+        val result = deviceActions.openDndPolicySettings()
+        showToast(
+            if (result.success) "Grant Do Not Disturb access so JARVIS can switch Silent / Vibrate / Normal mode."
+            else "Open Android Settings > Special App Access > Do Not Disturb."
+        )
+    }
+
+    fun toggleSmartNotificationReader(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(smartNotificationReaderEnabled = enabled) }
+            repository.logAction(
+                "core/notification_reader",
+                if (enabled) "Enabled Smart Notification Reader" else "Disabled Smart Notification Reader"
+            )
+            if (enabled && !NotificationReaderBridge.isListenerEnabledInSettings(appContext)) {
+                showToast("Notification Reader ON — tap 'Grant Notif Access' to connect.")
+            } else {
+                showToast(if (enabled) "Smart Notification Reader ON." else "Smart Notification Reader OFF.")
+            }
+        }
+    }
+
+    private fun handleIncomingSmartNotification(item: IncomingMessageNotification) {
+        if (!settings.value.smartNotificationReaderEnabled) return
+        if (isPhoneCallActive || liveSoulEngine.state.value.isActive) return
+        val userName = settings.value.userDisplayName.trim().ifBlank { "সফিক" }
+        val useBangla = settings.value.languageMode != "EN"
+        val spokenText = if (useBangla) {
+            "$userName, ${item.sender} আপনাকে ${item.appNameBn}-এ মেসেজ পাঠিয়েছে: '${item.message.take(150)}'।" +
+                if (item.canDirectReply) " আপনি কি রিপ্লাই দিতে চান?" else ""
+        } else {
+            "$userName, ${item.sender} sent you a message on ${item.appNameEn}: '${item.message.take(150)}'." +
+                if (item.canDirectReply) " Would you like to reply?" else ""
+        }
+        viewModelScope.launch {
+            repository.logAction("core/notification_reader", "Announced ${item.appNameEn} message from ${item.sender}")
+        }
+        voiceEngine.speak(spokenText)
+    }
+
+    fun startVoiceReplyForNotification() {
+        val active = NotificationReaderBridge.state.value.activeIncoming ?: return
+        isAwaitingNotificationVoiceReply = true
+        val useBangla = settings.value.languageMode != "EN"
+        showToast(if (useBangla) "${active.sender}-এর জন্য রিপ্লাই বলুন..." else "Speak your reply for ${active.sender}...")
+        startVoiceListening()
+    }
+
+    fun updateNotificationReplyDraft(draft: String) {
+        NotificationReaderBridge.updatePendingReplyDraft(draft)
+    }
+
+    fun confirmSendNotificationDirectReply() {
+        val active = NotificationReaderBridge.state.value.activeIncoming ?: return
+        val draft = NotificationReaderBridge.state.value.pendingReplyDraft.trim()
+        if (draft.isBlank()) {
+            showToast("Speak or type a reply first.")
+            return
+        }
+        val (ok, msg) = NotificationReaderBridge.sendDirectReply(appContext, active.notificationKey, draft)
+        isAwaitingNotificationVoiceReply = false
+        val useBangla = settings.value.languageMode != "EN"
+        val feedback = if (ok) {
+            if (useBangla) "${active.sender}-কে আপনার রিপ্লাই পাঠানো হয়েছে, স্যার।" else "Reply sent to ${active.sender}, Sir."
+        } else {
+            msg
+        }
+        viewModelScope.launch {
+            repository.logAction("core/notification_reader", "Direct reply to ${active.sender} (${active.appNameEn}): $msg")
+            replyAndSpeak(feedback)
+        }
+    }
+
+    fun dismissNotificationBanner() {
+        isAwaitingNotificationVoiceReply = false
+        NotificationReaderBridge.dismissActiveIncoming()
+    }
+
+    // Module 1: Live Screen Assistant
+    private fun handleAnalyzeScreen(mode: ScreenAssistMode, rawInput: String, isBangla: Boolean) {
+        viewModelScope.launch {
+            val useBangla = isBangla || settings.value.languageMode == "BN"
+            JarvisAccessibilityBridge.refreshSystemEnabledStatus(appContext)
+            if (!JarvisAccessibilityBridge.state.value.isOperational) {
+                val msg = if (useBangla) {
+                    "স্যার, লাইভ স্ক্রিন অ্যাসিস্ট্যান্টের জন্য Control ট্যাব থেকে Mark-LVII Accessibility Service চালু করুন।"
+                } else {
+                    "Sir, please enable Mark-LVII Accessibility Service in the Control tab to use Live Screen Assistant."
+                }
+                replyAndSpeak(msg)
+                return@launch
+            }
+
+            _hudState.update {
+                it.copy(
+                    liveScreenAssist = LiveScreenAssistCardData(
+                        sourcePackage = "Scanning...",
+                        mode = mode,
+                        aiResponse = "",
+                        isLoading = true
+                    ),
+                    activeTaskLabel = "LIVE SCREEN ASSISTANT // ANALYZING"
+                )
+            }
+
+            val capture = JarvisAccessibilityBridge.captureVisibleScreenText()
+            if (!capture.success) {
+                val errMsg = if (capture.blockedBySafetyShield) {
+                    if (useBangla) {
+                        "নিরাপত্তার জন্য ব্যাংকিং বা পেমেন্ট স্ক্রিন পড়া বন্ধ রাখা হয়েছে, স্যার।"
+                    } else {
+                        capture.errorMessage
+                    }
+                } else {
+                    capture.errorMessage.ifBlank {
+                        if (useBangla) "স্ক্রিনে কোনো পড়াযোগ্য লেখা পাওয়া যায়নি।" else "No readable text found on screen."
+                    }
+                }
+                _hudState.update {
+                    it.copy(
+                        liveScreenAssist = LiveScreenAssistCardData(
+                            sourcePackage = capture.packageName,
+                            mode = mode,
+                            aiResponse = "",
+                            isLoading = false,
+                            errorMessage = errMsg
+                        ),
+                        activeTaskLabel = "STANDBY // ALL SYSTEMS NOMINAL"
+                    )
+                }
+                replyAndSpeak(errMsg)
+                return@launch
+            }
+
+            try {
+                val result = aiEngine.analyzeScreenText(
+                    extractedText = capture.extractedText,
+                    packageName = capture.packageName,
+                    userRequest = rawInput,
+                    mode = mode,
+                    settings = settings.value
+                )
+                _hudState.update {
+                    it.copy(
+                        liveScreenAssist = LiveScreenAssistCardData(
+                            sourcePackage = capture.packageName,
+                            mode = mode,
+                            aiResponse = result.text,
+                            isLoading = false
+                        ),
+                        activeTaskLabel = "STANDBY // ALL SYSTEMS NOMINAL"
+                    )
+                }
+                repository.logAction("core/screen_assistant", "Analyzed screen (${capture.packageName}, mode=${mode.name})")
+                replyAndSpeak(result.text)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val err = e.localizedMessage ?: "Screen analysis failed."
+                _hudState.update {
+                    it.copy(
+                        liveScreenAssist = LiveScreenAssistCardData(
+                            sourcePackage = capture.packageName,
+                            mode = mode,
+                            aiResponse = "",
+                            isLoading = false,
+                            errorMessage = err
+                        ),
+                        activeTaskLabel = "STANDBY // ALL SYSTEMS NOMINAL"
+                    )
+                }
+                replyAndSpeak(err)
+            }
+        }
+    }
+
+    fun dismissScreenAssistCard() {
+        _hudState.update { it.copy(liveScreenAssist = null) }
+    }
+
+    // Module 2: Long-Term Memory Recall
+    private fun handleRecallMemories(query: String, isBangla: Boolean) {
+        viewModelScope.launch {
+            val useBangla = isBangla || settings.value.languageMode == "BN"
+            val allMemories = repository.getAllMemoriesOnce()
+            if (allMemories.isEmpty()) {
+                val emptyMsg = if (useBangla) {
+                    "স্যার, আপনার মেমোরি ভল্টে এখনো কোনো তথ্য সংরক্ষিত নেই। যেকোনো কিছু সেভ করতে বলুন 'মনে রেখো ...'।"
+                } else {
+                    "Your Long-Term Memory Vault is currently empty, Sir. Say 'Remember that ...' anytime to save personal notes."
+                }
+                replyAndSpeak(emptyMsg)
+                return@launch
+            }
+
+            val lower = query.lowercase()
+            if (lower.contains("open memory vault") || query.contains("মেমোরি ভল্ট")) {
+                _selectedTab.value = JarvisTab.VAULT
+            }
+
+            // Use Gemini with full memory vault context for natural topic recall, or crisp list summary
+            val summaryList = allMemories.take(8).mapIndexed { idx, mem ->
+                "${idx + 1}. ${mem.memoryKey}: ${mem.memoryValue}"
+            }.joinToString("\n")
+            val reply = if (useBangla) {
+                "স্যার, আপনার মেমোরি ভল্টে মোট ${allMemories.size}টি তথ্য সংরক্ষিত আছে:\n$summaryList"
+            } else {
+                "Sir, you have ${allMemories.size} saved item(s) in your Long-Term Memory Vault:\n$summaryList"
+            }
+            replyAndSpeak(reply)
+        }
+    }
+
+    // Module 4: Tactical Ringer Mode & Suit Diagnostics
+    private fun handleSetRingerMode(target: RingerModeTarget, isBangla: Boolean) {
+        viewModelScope.launch {
+            val useBangla = isBangla || settings.value.languageMode == "BN"
+            val res = deviceActions.setRingerMode(target, useBangla)
+            refreshTacticalPermissions()
+            repository.logAction("actions/ringer_mode", res.message)
+            if (res.needsPermissionSettings) {
+                val prompt = if (isBangla || settings.value.languageMode == "BN") {
+                    "স্যার, ফোন সাইলেন্ট করতে Do Not Disturb অনুমতি প্রয়োজন। এখন সেটিংস খুলে দিচ্ছি।"
+                } else {
+                    res.message
+                }
+                deviceActions.openDndPolicySettings()
+                replyAndSpeak(prompt)
+            } else {
+                val localized = if (isBangla || settings.value.languageMode == "BN") {
+                    when (target) {
+                        RingerModeTarget.SILENT -> "স্যার, ফোনটি সাইলেন্ট মোডে দেওয়া হয়েছে।"
+                        RingerModeTarget.VIBRATE -> "স্যার, ফোনটি ভাইব্রেট মোডে দেওয়া হয়েছে।"
+                        RingerModeTarget.NORMAL -> "স্যার, ফোনটি নরমাল রিং মোডে ফিরিয়ে আনা হয়েছে।"
+                    }
+                } else {
+                    res.message
+                }
+                replyAndSpeak(localized)
+            }
+        }
+    }
+
+    fun runSuitDiagnostics(isBangla: Boolean = settings.value.languageMode != "EN", speakReply: Boolean = true) {
+        viewModelScope.launch {
+            val snap = withContext(Dispatchers.IO) { systemMonitor.captureTelemetry() }
+            val userName = settings.value.userDisplayName.trim().ifBlank { if (isBangla) "স্যার" else "Sir" }
+            val spoken = if (isBangla) {
+                "$userName, মার্ক-৫৭ সিস্টেম রিপোর্ট তৈরি। ব্যাটারি ${snap.batteryPercent} শতাংশ${if (snap.isCharging) " (চার্জিং)" else ""} এবং তাপমাত্রা ${String.format(java.util.Locale.US, "%.1f", snap.batteryTempC)} ডিগ্রি সেলসিয়াস। " +
+                    "র‍্যাম ব্যবহার হচ্ছে ${String.format(java.util.Locale.US, "%.1f", snap.ramUsedGb)} জিবি (${String.format(java.util.Locale.US, "%.1f", snap.ramTotalGb)} জিবির মধ্যে)। " +
+                    "ফ্রি স্টোরেজ রয়েছে ${String.format(java.util.Locale.US, "%.1f", snap.storageFreeGb)} জিবি এবং নেটওয়ার্ক স্ট্যাটাস ${snap.networkLabel}।"
+            } else {
+                "$userName, Mark-LVII suit diagnostics complete. Battery is at ${snap.batteryPercent}%${if (snap.isCharging) " and charging" else ""} at ${String.format(java.util.Locale.US, "%.1f", snap.batteryTempC)} degrees Celsius. " +
+                    "RAM usage is ${String.format(java.util.Locale.US, "%.1f", snap.ramUsedGb)} of ${String.format(java.util.Locale.US, "%.1f", snap.ramTotalGb)} gigabytes, with ${String.format(java.util.Locale.US, "%.1f", snap.storageFreeGb)} gigabytes of storage free. Network uplink is ${snap.networkLabel}."
+            }
+
+            _hudState.update {
+                it.copy(
+                    telemetry = snap,
+                    suitDiagnostics = SuitDiagnosticsCardData(
+                        batteryPercent = snap.batteryPercent,
+                        isCharging = snap.isCharging,
+                        batteryTempC = snap.batteryTempC,
+                        ramUsedGb = snap.ramUsedGb,
+                        ramTotalGb = snap.ramTotalGb,
+                        storageFreeGb = snap.storageFreeGb,
+                        storageTotalGb = snap.storageTotalGb,
+                        networkLabel = snap.networkLabel,
+                        isOffline = snap.isOffline,
+                        spokenReport = spoken
+                    )
+                )
+            }
+            _selectedTab.value = JarvisTab.HUD
+            repository.logAction("core/suit_diagnostics", "Suit Diagnostics: Bat ${snap.batteryPercent}% (${snap.batteryTempC}°C), RAM ${snap.ramUsedGb}/${snap.ramTotalGb}GB, Storage ${snap.storageFreeGb}GB free")
+            if (speakReply) replyAndSpeak(spoken)
+        }
+    }
+
+    fun dismissSuitDiagnosticsCard() {
+        _hudState.update { it.copy(suitDiagnostics = null) }
+    }
+
+    // Module 5: Daily Morning Briefing
+    fun runDailyMorningBriefing(isBangla: Boolean = settings.value.languageMode != "EN") {
+        viewModelScope.launch {
+            val useBangla = isBangla || settings.value.languageMode == "BN"
+            val snap = withContext(Dispatchers.IO) { systemMonitor.captureTelemetry() }
+            val userName = settings.value.userDisplayName.trim().ifBlank { if (useBangla) "সফিক" else "Sir" }
+
+            val pendingReminders = repository.getPendingRemindersOnce()
+            val allJobs = scheduledPhotoJobs.value
+            val calToday = java.util.Calendar.getInstance()
+            val todayDay = calToday.get(java.util.Calendar.DAY_OF_YEAR)
+            val todayYear = calToday.get(java.util.Calendar.YEAR)
+            val todayPhotoJobsCount = allJobs.count { job ->
+                val isActiveJob = job.status == ScheduledPhotoStatus.PENDING.name ||
+                    job.status == ScheduledPhotoStatus.WAITING_FOR_UNLOCK.name
+                if (!isActiveJob) return@count false
+                val c = java.util.Calendar.getInstance().apply { timeInMillis = job.scheduledAtMillis }
+                c.get(java.util.Calendar.DAY_OF_YEAR) == todayDay && c.get(java.util.Calendar.YEAR) == todayYear
+            }
+
+            val greetingTitle = if (useBangla) "শুভ সকাল, $userName!" else "Good Morning, $userName!"
+            val dateLine = if (useBangla) "${snap.dayOfWeekBengali}, ${snap.dateBengali}" else "${snap.dayOfWeekEnglish}, ${snap.dateEnglish}"
+            val batteryLine = if (useBangla) {
+                "ব্যাটারি ${snap.batteryPercent}%${if (snap.isCharging) " (চার্জিং)" else ""} • ${String.format(java.util.Locale.US, "%.1f", snap.batteryTempC)}°C"
+            } else {
+                "Battery ${snap.batteryPercent}%${if (snap.isCharging) " (Charging)" else ""} • ${String.format(java.util.Locale.US, "%.1f", snap.batteryTempC)}°C"
+            }
+
+            _selectedTab.value = JarvisTab.HUD
+            _hudState.update {
+                it.copy(
+                    morningBriefing = MorningBriefingCardData(
+                        greetingTitle = greetingTitle,
+                        dateLine = dateLine,
+                        timeAmPm = snap.clockTime,
+                        weatherSummary = "",
+                        batteryLine = batteryLine,
+                        todayScheduledPhotosCount = todayPhotoJobsCount,
+                        pendingRemindersCount = pendingReminders.size,
+                        inspiringThought = "",
+                        spokenScript = "",
+                        isLoading = true
+                    ),
+                    activeTaskLabel = "MORNING BRIEFING // COMPILING INTEL"
+                )
+            }
+
+            val addon = aiEngine.generateMorningBriefingAddon(
+                city = settings.value.userCity,
+                isBangla = useBangla,
+                isOffline = snap.isOffline
+            )
+
+            val spoken = if (useBangla) {
+                "শুভ সকাল $userName! আজ ${snap.dayOfWeekBengali}, ${snap.dateBengali} এবং এখন সময় ${snap.clockTime}। " +
+                    "${addon.weatherSummary} " +
+                    "আপনার ফোনের ব্যাটারি ${snap.batteryPercent} শতাংশ। " +
+                    "আজ আপনার ${todayPhotoJobsCount}টি শিডিউল ফটো এবং ${pendingReminders.size}টি রিমাইন্ডার রয়েছে। " +
+                    "আজকের অনুপ্রেরণা: ${addon.inspiringThought}"
+            } else {
+                "Good morning $userName! Today is ${snap.dayOfWeekEnglish}, ${snap.dateEnglish}, and the time is ${snap.clockTime}. " +
+                    "${addon.weatherSummary} " +
+                    "Your phone battery is at ${snap.batteryPercent} percent. " +
+                    "You have $todayPhotoJobsCount scheduled photo job(s) today and ${pendingReminders.size} pending reminder(s). " +
+                    "Thought for the day: ${addon.inspiringThought}"
+            }
+
+            _hudState.update {
+                it.copy(
+                    morningBriefing = MorningBriefingCardData(
+                        greetingTitle = greetingTitle,
+                        dateLine = dateLine,
+                        timeAmPm = snap.clockTime,
+                        weatherSummary = addon.weatherSummary,
+                        batteryLine = batteryLine,
+                        todayScheduledPhotosCount = todayPhotoJobsCount,
+                        pendingRemindersCount = pendingReminders.size,
+                        inspiringThought = addon.inspiringThought,
+                        spokenScript = spoken,
+                        isLoading = false,
+                        citations = addon.citations
+                    ),
+                    activeTaskLabel = "STANDBY // ALL SYSTEMS NOMINAL"
+                )
+            }
+            repository.logAction("core/morning_briefing", "Delivered Daily Morning Briefing (${settings.value.userCity})")
+            replyAndSpeak(spoken)
+        }
+    }
+
+    fun dismissMorningBriefingCard() {
+        _hudState.update { it.copy(morningBriefing = null) }
+    }
+
+    // Module 6: Real-Time Two-Way Voice Translator ("দোভাষী মোড" / "Translator Mode")
+    fun toggleTranslatorMode(
+        enable: Boolean,
+        pair: TranslatorLanguagePair? = null,
+        isBangla: Boolean = settings.value.languageMode != "EN"
+    ) {
+        val nextPair = pair ?: _hudState.value.voiceTranslator.pair
+        _hudState.update { hud ->
+            hud.copy(
+                voiceTranslator = hud.voiceTranslator.copy(
+                    isActive = enable,
+                    pair = nextPair,
+                    isTranslating = false,
+                    errorMessage = null
+                ),
+                activeTaskLabel = if (enable) "TRANSLATOR MODE // ${nextPair.chipLabel}" else "STANDBY // ALL SYSTEMS NOMINAL"
+            )
+        }
+        val useBangla = isBangla || settings.value.languageMode == "BN"
+        val statusMsg = if (enable) {
+            if (useBangla) "দোভাষী মোড চালু হয়েছে (${nextPair.chipLabel})। যেকোনো ভাষায় বলুন, আমি সাথে সাথে অনুবাদ করে শোনাবো।"
+            else "Translator Mode active (${nextPair.chipLabel}). Speak in either language for instant spoken translation."
+        } else {
+            if (useBangla) "দোভাষী মোড বন্ধ করা হয়েছে।" else "Translator Mode closed."
+        }
+        viewModelScope.launch {
+            repository.logAction("core/voice_translator", if (enable) "Enabled Translator Mode (${nextPair.code})" else "Disabled Translator Mode")
+        }
+        showToast(statusMsg)
+        voiceEngine.speak(statusMsg)
+    }
+
+    fun setTranslatorPair(pair: TranslatorLanguagePair) {
+        _hudState.update { hud ->
+            hud.copy(
+                voiceTranslator = hud.voiceTranslator.copy(pair = pair, errorMessage = null),
+                activeTaskLabel = if (hud.voiceTranslator.isActive) "TRANSLATOR MODE // ${pair.chipLabel}" else hud.activeTaskLabel
+            )
+        }
+    }
+
+    fun translateSpokenInput(spokenText: String) {
+        val clean = spokenText.trim()
+        if (clean.isBlank()) return
+        val currentPair = _hudState.value.voiceTranslator.pair
+        viewModelScope.launch {
+            _hudState.update { hud ->
+                hud.copy(
+                    voiceTranslator = hud.voiceTranslator.copy(
+                        isActive = true,
+                        isTranslating = true,
+                        lastOriginalText = clean,
+                        errorMessage = null
+                    ),
+                    activeTaskLabel = "TRANSLATING // ${currentPair.chipLabel}"
+                )
+            }
+            try {
+                val result = aiEngine.translateTwoWay(clean, currentPair)
+                _hudState.update { hud ->
+                    hud.copy(
+                        voiceTranslator = hud.voiceTranslator.copy(
+                            isTranslating = false,
+                            lastOriginalText = result.originalText,
+                            lastTranslatedText = result.translatedText,
+                            sourceLangLabel = result.sourceLanguageLabel,
+                            targetLangLabel = result.targetLanguageLabel,
+                            targetLocaleTag = result.targetLocaleTag,
+                            errorMessage = null
+                        ),
+                        activeTaskLabel = "TRANSLATOR MODE // ${currentPair.chipLabel}"
+                    )
+                }
+                voiceEngine.speak(result.translatedText, forceSpeak = true)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _hudState.update { hud ->
+                    hud.copy(
+                        voiceTranslator = hud.voiceTranslator.copy(
+                            isTranslating = false,
+                            errorMessage = e.localizedMessage ?: "Translation failed."
+                        ),
+                        activeTaskLabel = "TRANSLATOR MODE // ${currentPair.chipLabel}"
+                    )
+                }
+            }
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        volumeFeedbackJob?.cancel()
+        moodLoopJob?.cancel()
+        liveSoulEngine.release()
+        moodSensorEngine.release()
+        inAppCallMonitor.stop()
+        mediaController.release()
+        voiceEngine.release()
+    }
+}

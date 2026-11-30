@@ -1,0 +1,1190 @@
+package com.example.core.accessibility
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.content.Context
+import android.graphics.Color
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
+import java.util.Locale
+
+private const val TAG = "JarvisAccessibilitySvc"
+
+class JarvisAccessibilityService : AccessibilityService() {
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    @Volatile
+    private var currentForegroundPkg: String = ""
+
+    @Volatile
+    private var currentForegroundClass: String = ""
+
+    @Volatile
+    private var safetyShieldPaused: Boolean = false
+
+    @Volatile
+    private var activeShieldReason: String = ""
+
+    private var activeOverlayView: View? = null
+
+    @Volatile
+    private var lastExternalSnapshotAtMs: Long = 0L
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        Log.d(TAG, "JarvisAccessibilityService connected with Safety Shield armed.")
+        JarvisAccessibilityBridge.attachService(this)
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event == null) return
+
+        val pkg = event.packageName?.toString()?.trim().orEmpty()
+        val cls = event.className?.toString()?.trim().orEmpty()
+        if (pkg.isNotEmpty()) {
+            currentForegroundPkg = pkg
+        }
+        if (cls.isNotEmpty() && event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            currentForegroundClass = cls
+        }
+
+        // 1. Strict Hardcoded + User Blocklist check BEFORE touching any screen content
+        val excluded = JarvisAccessibilityBridge.userExcludedPackages.value
+        val safetyCheck = AccessibilitySafetyShield.evaluatePackage(
+            packageName = currentForegroundPkg,
+            className = currentForegroundClass,
+            userExcludedPackages = excluded
+        )
+
+        if (safetyCheck.isBlocked) {
+            engageSafetyShield(safetyCheck.reason)
+            return
+        }
+
+        // 2. Special WhatsApp Payments screen detection (pauses immediately on UPI/Payments UI)
+        if (currentForegroundPkg.lowercase(Locale.ROOT) in AccessibilitySafetyShield.WHATSAPP_PACKAGES) {
+            val eventText = event.text?.joinToString(" ").orEmpty()
+            val contentDesc = event.contentDescription?.toString().orEmpty()
+            if (AccessibilitySafetyShield.isWhatsAppPaymentText(eventText) ||
+                AccessibilitySafetyShield.isWhatsAppPaymentText(contentDesc) ||
+                detectWhatsAppPaymentInHeader()
+            ) {
+                engageSafetyShield(AccessibilitySafetyShield.FINANCIAL_SHIELD_STATUS)
+                return
+            }
+        }
+
+        // Safe non-excluded app in foreground
+        if (safetyShieldPaused) {
+            safetyShieldPaused = false
+            activeShieldReason = ""
+        }
+        JarvisAccessibilityBridge.updateForegroundStatus(
+            packageName = currentForegroundPkg,
+            blocked = false,
+            reason = ""
+        )
+
+        // 3. One-shot confirmed WhatsApp Auto-Send (strictly after passing Financial Safety Shield)
+        if (currentForegroundPkg.lowercase(Locale.ROOT) in AccessibilitySafetyShield.WHATSAPP_PACKAGES &&
+            JarvisAccessibilityBridge.isPendingWhatsAppAutoSendActive()
+        ) {
+            tryPerformPendingWhatsAppAutoSend()
+        }
+
+        // 4. One-shot YouTube First-Video Auto-Play Fallback (8s timeout)
+        if (currentForegroundPkg.equals("com.google.android.youtube", ignoreCase = true) &&
+            JarvisAccessibilityBridge.isPendingYouTubeAutoPlayActive()
+        ) {
+            tryPerformPendingYouTubeAutoPlay()
+        }
+
+        // 5. One-shot Multi-Platform Scheduled Photo Auto-Sender (15s timeout per platform, strictly after Financial Safety Shield)
+        if (JarvisAccessibilityBridge.getActivePendingScheduledAutoSend(currentForegroundPkg) != null) {
+            tryPerformPendingScheduledPhotoAutoSend(currentForegroundPkg)
+        }
+
+        // 6. Rolling privacy-safe external screen text snapshot (strictly after Safety Shield, zero passwords/banking)
+        captureAndCacheExternalSnapshotIfSafe(currentForegroundPkg)
+    }
+
+    override fun onInterrupt() {
+        dismissOverlaySafely()
+        Log.w(TAG, "JarvisAccessibilityService interrupted.")
+    }
+
+    override fun onDestroy() {
+        dismissOverlaySafely()
+        JarvisAccessibilityBridge.clearPendingWhatsAppAutoSend()
+        JarvisAccessibilityBridge.clearPendingYouTubeAutoPlay()
+        JarvisAccessibilityBridge.clearPendingScheduledAutoSend()
+        JarvisAccessibilityBridge.detachService()
+        super.onDestroy()
+    }
+
+    private fun engageSafetyShield(reason: String) {
+        safetyShieldPaused = true
+        activeShieldReason = reason
+        // Immediately cancel any pending auto actions if a financial/payment screen appears
+        JarvisAccessibilityBridge.clearPendingWhatsAppAutoSend("WhatsApp auto-send aborted by Safety Shield")
+        JarvisAccessibilityBridge.clearPendingYouTubeAutoPlay("YouTube auto-play aborted by Safety Shield")
+        JarvisAccessibilityBridge.clearPendingScheduledAutoSend("Scheduled photo auto-send aborted by Safety Shield")
+        JarvisAccessibilityBridge.clearExternalScreenSnapshot()
+        dismissOverlaySafely()
+        JarvisAccessibilityBridge.updateForegroundStatus(
+            packageName = currentForegroundPkg,
+            blocked = true,
+            reason = reason
+        )
+    }
+
+    /**
+     * Locates the WhatsApp Send button (`com.whatsapp:id/send` or contentDescription `"Send"`)
+     * when `pendingWhatsAppAutoSend` is armed (within 10s), performs `ACTION_CLICK` strictly ONCE,
+     * and immediately resets the flag to false so it can never trigger accidentally.
+     */
+    private fun tryPerformPendingWhatsAppAutoSend() {
+        if (!JarvisAccessibilityBridge.isPendingWhatsAppAutoSendActive()) return
+
+        // Re-verify foreground safety & ensure this is NOT a WhatsApp Payments screen
+        val safety = reverifyForegroundSafety()
+        if (safety.isBlocked) {
+            JarvisAccessibilityBridge.clearPendingWhatsAppAutoSend("Aborted: ${safety.reason}")
+            return
+        }
+
+        val root = runCatching { rootInActiveWindow }.getOrNull() ?: return
+        val rootPkg = root.packageName?.toString()?.lowercase(Locale.ROOT).orEmpty()
+        if (rootPkg !in AccessibilitySafetyShield.WHATSAPP_PACKAGES) return
+
+        if (detectWhatsAppPaymentInHeader()) {
+            engageSafetyShield(AccessibilitySafetyShield.FINANCIAL_SHIELD_STATUS)
+            return
+        }
+
+        val sendNode = findWhatsAppSendButton(root) ?: return
+        val clickable = findClickableAncestor(sendNode) ?: return
+        if (!clickable.isEnabled) return
+
+        // Atomically consume the one-time flag BEFORE clicking so duplicate events can never re-trigger
+        val targetContact = JarvisAccessibilityBridge.consumePendingWhatsAppAutoSend() ?: return
+        val clicked = runCatching {
+            clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        }.getOrDefault(false)
+
+        if (clicked) {
+            Log.d(TAG, "Executed one-shot WhatsApp auto-send click for $targetContact.")
+            JarvisAccessibilityBridge.recordStatus("WhatsApp message sent to $targetContact")
+        } else {
+            JarvisAccessibilityBridge.recordStatus("WhatsApp chat ready for $targetContact (tap Send)")
+        }
+    }
+
+    private fun findWhatsAppSendButton(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        // 1. Primary lookup by official WhatsApp Send button resource ID
+        val resourceIds = listOf("com.whatsapp:id/send", "com.whatsapp.w4b:id/send")
+        for (resId in resourceIds) {
+            val found = runCatching { root.findAccessibilityNodeInfosByViewId(resId) }.getOrNull()
+            val ready = found?.firstOrNull { node ->
+                node.isVisibleToUser && node.isEnabled && !node.isPassword
+            }
+            if (ready != null) return ready
+        }
+
+        // 2. Fallback lookup by contentDescription == "Send" (or Bengali locale "পাঠান")
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < 260) {
+            val node = queue.removeFirst()
+            visited++
+            if (node.isVisibleToUser && node.isEnabled && !node.isPassword) {
+                val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                val descLower = desc.lowercase(Locale.ROOT)
+                val isSendDesc = descLower == "send" || desc == "পাঠান"
+                val isVoiceOrPayment = descLower.contains("voice") ||
+                    descLower.contains("audio") ||
+                    descLower.contains("pay") ||
+                    descLower.contains("upi")
+                if (isSendDesc && !isVoiceOrPayment && (node.isClickable || node.parent?.isClickable == true)) {
+                    return node
+                }
+            }
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { queue.addLast(it) }
+            }
+        }
+        return null
+    }
+
+    /**
+     * One-shot YouTube Auto-Play fallback (8s timeout):
+     * If YouTube opened on the search results screen without auto-playing, locates the first
+     * playable video result in `com.google.android.youtube`, performs `ACTION_CLICK` strictly ONCE,
+     * and immediately resets `pendingYouTubeAutoPlay = false`.
+     */
+    private fun tryPerformPendingYouTubeAutoPlay() {
+        if (!JarvisAccessibilityBridge.isPendingYouTubeAutoPlayActive()) return
+
+        val safety = reverifyForegroundSafety()
+        if (safety.isBlocked) {
+            JarvisAccessibilityBridge.clearPendingYouTubeAutoPlay("Aborted: ${safety.reason}")
+            return
+        }
+
+        val root = runCatching { rootInActiveWindow }.getOrNull() ?: return
+        val rootPkg = root.packageName?.toString().orEmpty()
+        if (!rootPkg.equals("com.google.android.youtube", ignoreCase = true)) return
+
+        // If YouTube is ALREADY playing a video directly, consume & clear the flag immediately
+        if (isYouTubePlayerAlreadyOpen(root)) {
+            val query = JarvisAccessibilityBridge.consumePendingYouTubeAutoPlay() ?: return
+            JarvisAccessibilityBridge.recordStatus("YouTube started playing '$query'")
+            return
+        }
+
+        val videoNode = findFirstPlayableYouTubeVideoNode(root) ?: return
+        val clickable = findClickableAncestor(videoNode) ?: return
+        if (!clickable.isEnabled) return
+
+        // Atomically reset pendingYouTubeAutoPlay = false BEFORE clicking so it fires strictly once
+        val query = JarvisAccessibilityBridge.consumePendingYouTubeAutoPlay() ?: return
+        val clicked = runCatching {
+            clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        }.getOrDefault(false)
+
+        if (clicked) {
+            Log.d(TAG, "Auto-clicked first YouTube video result for '$query'.")
+            JarvisAccessibilityBridge.recordStatus("Auto-played first YouTube result for '$query'")
+        }
+    }
+
+    /**
+     * One-shot Multi-Platform Scheduled Photo Auto-Sender:
+     * Strictly gated behind the Financial Safety Shield and a 15-second timeout per platform.
+     * Step A: If a recipient picker screen is shown and `recipientName` is specified, clicks the matching
+     *         recipient row once.
+     * Step B: Locates the platform's Send / Post / Share button (by resource ID or text/contentDescription)
+     *         and performs `ACTION_CLICK` strictly ONCE, immediately resetting the flag.
+     */
+    private fun tryPerformPendingScheduledPhotoAutoSend(foregroundPkg: String) {
+        val activeState = JarvisAccessibilityBridge.getActivePendingScheduledAutoSend(foregroundPkg) ?: return
+
+        // Re-verify Financial / Banking / UPI Safety Shield before touching any node
+        val safety = reverifyForegroundSafety()
+        if (safety.isBlocked) {
+            JarvisAccessibilityBridge.clearPendingScheduledAutoSend("Aborted: ${safety.reason}")
+            return
+        }
+
+        val root = runCatching { rootInActiveWindow }.getOrNull() ?: return
+        val rootPkg = root.packageName?.toString()?.lowercase(Locale.ROOT).orEmpty()
+        if (rootPkg in AccessibilitySafetyShield.WHATSAPP_PACKAGES && detectWhatsAppPaymentInHeader()) {
+            engageSafetyShield(AccessibilitySafetyShield.FINANCIAL_SHIELD_STATUS)
+            return
+        }
+
+        // Step A: On recipient picker screen, select the requested recipient once if visible
+        if (activeState.recipientName.isNotBlank() && !activeState.recipientClicked) {
+            val recipientNode = findRecipientNodeForScheduledSend(root, activeState.recipientName)
+            val clickableRecipient = recipientNode?.let { findClickableAncestor(it) }
+            if (clickableRecipient != null && clickableRecipient.isEnabled) {
+                JarvisAccessibilityBridge.markScheduledRecipientClicked(foregroundPkg)
+                runCatching { clickableRecipient.performAction(AccessibilityNodeInfo.ACTION_CLICK) }
+                JarvisAccessibilityBridge.recordStatus("Selected recipient '${activeState.recipientName}' in $foregroundPkg")
+                return
+            }
+        }
+
+        // Step B: Locate Send / Post / Share button for this platform
+        val sendNode = findScheduledPhotoSendOrPostButton(root, rootPkg) ?: return
+        val clickable = findClickableAncestor(sendNode) ?: return
+        if (!clickable.isEnabled) return
+
+        // Atomically consume the one-shot flag BEFORE clicking so it fires strictly ONCE
+        val consumed = JarvisAccessibilityBridge.consumeScheduledAutoSendClick(foregroundPkg) ?: return
+        val clicked = runCatching {
+            clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        }.getOrDefault(false)
+
+        if (clicked) {
+            Log.d(TAG, "Executed one-shot scheduled photo auto-send in ${consumed.targetPackage}")
+            JarvisAccessibilityBridge.recordStatus("Scheduled photo sent via ${consumed.targetPackage}")
+        }
+    }
+
+    private fun findRecipientNodeForScheduledSend(
+        root: AccessibilityNodeInfo,
+        recipientName: String
+    ): AccessibilityNodeInfo? {
+        val needle = recipientName.trim().lowercase(Locale.ROOT)
+        if (needle.length < 2) return null
+
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < 280) {
+            val node = queue.removeFirst()
+            visited++
+            if (node.isVisibleToUser && !node.isPassword && !node.isEditable) {
+                val txt = node.text?.toString()?.trim().orEmpty()
+                val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                val txtLower = txt.lowercase(Locale.ROOT)
+                val descLower = desc.lowercase(Locale.ROOT)
+                if ((txtLower.contains(needle) || descLower.contains(needle)) &&
+                    !txtLower.contains("search") &&
+                    !descLower.contains("search")
+                ) {
+                    return node
+                }
+            }
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { queue.addLast(it) }
+            }
+        }
+        return null
+    }
+
+    private fun findScheduledPhotoSendOrPostButton(
+        root: AccessibilityNodeInfo,
+        packageNameLower: String
+    ): AccessibilityNodeInfo? {
+        // 1. Platform-specific well-known Send / Post / Share resource IDs
+        val candidateIds = when {
+            packageNameLower in AccessibilitySafetyShield.WHATSAPP_PACKAGES -> listOf(
+                "com.whatsapp:id/send",
+                "com.whatsapp.w4b:id/send"
+            )
+            packageNameLower.startsWith("org.telegram.messenger") -> listOf(
+                "$packageNameLower:id/chat_send_button",
+                "$packageNameLower:id/send_button"
+            )
+            packageNameLower == "com.instagram.android" -> listOf(
+                "com.instagram.android:id/next_button_textview",
+                "com.instagram.android:id/share_footer_button"
+            )
+            packageNameLower == "com.facebook.katana" -> listOf(
+                "com.facebook.katana:id/primary_named_button"
+            )
+            else -> emptyList()
+        }
+
+        for (resId in candidateIds) {
+            val found = runCatching { root.findAccessibilityNodeInfosByViewId(resId) }.getOrNull()
+            val ready = found?.firstOrNull { node ->
+                node.isVisibleToUser && node.isEnabled && !node.isPassword
+            }
+            if (ready != null) return ready
+        }
+
+        // 2. Universal safe BFS lookup by exact Send / Post / Share / পাঠান label or contentDescription
+        val exactTargets = setOf("send", "post", "share", "পাঠান", "পোস্ট", "শেয়ার", "শেয়ার")
+        val forbiddenTerms = listOf("voice", "audio", "record", "pay", "upi", "money", "delete", "cancel", "discard")
+
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < 300) {
+            val node = queue.removeFirst()
+            visited++
+            if (node.isVisibleToUser && node.isEnabled && !node.isPassword && !node.isEditable) {
+                val txt = node.text?.toString()?.trim()?.lowercase(Locale.ROOT).orEmpty()
+                val desc = node.contentDescription?.toString()?.trim()?.lowercase(Locale.ROOT).orEmpty()
+                val combined = "$txt $desc"
+                val hasForbidden = forbiddenTerms.any { combined.contains(it) }
+                val matchesTarget = (txt in exactTargets || desc in exactTargets)
+                if (matchesTarget && !hasForbidden && (node.isClickable || node.parent?.isClickable == true)) {
+                    return node
+                }
+            }
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { queue.addLast(it) }
+            }
+        }
+        return null
+    }
+
+    private fun isYouTubePlayerAlreadyOpen(root: AccessibilityNodeInfo): Boolean {
+        val playerIds = listOf(
+            "com.google.android.youtube:id/player_view",
+            "com.google.android.youtube:id/watch_player",
+            "com.google.android.youtube:id/player_control_play_pause_replay_button",
+            "com.google.android.youtube:id/player_fragment_container"
+        )
+        for (id in playerIds) {
+            val matches = runCatching { root.findAccessibilityNodeInfosByViewId(id) }.getOrNull()
+            val visibleLarge = matches?.firstOrNull { node ->
+                if (!node.isVisibleToUser) return@firstOrNull false
+                val r = android.graphics.Rect()
+                node.getBoundsInScreen(r)
+                r.height() > 260 && r.top < (resources.displayMetrics.heightPixels * 0.45f)
+            }
+            if (visibleLarge != null) return true
+        }
+        return false
+    }
+
+    private fun findFirstPlayableYouTubeVideoNode(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val displayHeight = resources.displayMetrics.heightPixels.coerceAtLeast(640)
+        val displayWidth = resources.displayMetrics.widthPixels.coerceAtLeast(360)
+        val minResultTopPx = (displayHeight * 0.14f).toInt()
+        val maxResultTopPx = (displayHeight * 0.85f).toInt()
+        val durationPattern = Regex("\\b\\d{1,2}:\\d{2}\\b")
+
+        // 1. Primary: Known YouTube result thumbnail / video row view IDs
+        val candidateIds = listOf(
+            "com.google.android.youtube:id/thumbnail",
+            "com.google.android.youtube:id/video_info_view",
+            "com.google.android.youtube:id/title"
+        )
+        for (resId in candidateIds) {
+            val found = runCatching { root.findAccessibilityNodeInfosByViewId(resId) }.getOrNull() ?: continue
+            for (node in found) {
+                if (!node.isVisibleToUser || !node.isEnabled || node.isPassword) continue
+                val clickable = findClickableAncestor(node) ?: continue
+                val rect = android.graphics.Rect()
+                clickable.getBoundsInScreen(rect)
+                if (rect.top < minResultTopPx || rect.top > maxResultTopPx || rect.height() < 90) continue
+                val desc = "${node.text?.toString().orEmpty()} ${node.contentDescription?.toString().orEmpty()} ${clickable.contentDescription?.toString().orEmpty()}"
+                    .lowercase(Locale.ROOT)
+                if (isYouTubeNonVideoOrAd(desc)) continue
+                return clickable
+            }
+        }
+
+        // 2. Fallback: First large clickable video item card in YouTube search results (Litho/Compose UI)
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < 320) {
+            val node = queue.removeFirst()
+            visited++
+            if (node.isVisibleToUser && node.isEnabled && node.isClickable && !node.isPassword) {
+                val rect = android.graphics.Rect()
+                node.getBoundsInScreen(rect)
+                val inResultsRegion = rect.top >= minResultTopPx &&
+                    rect.top <= maxResultTopPx &&
+                    rect.width() >= (displayWidth * 0.45f) &&
+                    rect.height() >= 110
+                if (inResultsRegion) {
+                    val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                    val text = node.text?.toString()?.trim().orEmpty()
+                    val combined = "$desc $text".lowercase(Locale.ROOT)
+                    val looksLikeVideo = !isYouTubeNonVideoOrAd(combined) && (
+                        combined.contains("minute") ||
+                            combined.contains("second") ||
+                            combined.contains("hour") ||
+                            combined.contains("views") ||
+                            combined.contains("ago") ||
+                            combined.contains("play video") ||
+                            combined.contains("মিনিট") ||
+                            combined.contains("সেকেন্ড") ||
+                            durationPattern.containsMatchIn(combined)
+                        )
+                    if (looksLikeVideo) {
+                        return node
+                    }
+                }
+            }
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { queue.addLast(it) }
+            }
+        }
+        return null
+    }
+
+    private fun isYouTubeNonVideoOrAd(lowerDesc: String): Boolean {
+        if (lowerDesc.isBlank()) return false
+        val skipHints = listOf(
+            "sponsored",
+            "ad ·",
+            "visit advertiser",
+            "install",
+            "search youtube",
+            "voice search",
+            "navigate up",
+            "more options",
+            "action menu",
+            "subscribe",
+            "cast. disconnected",
+            "notifications",
+            "account",
+            "filter",
+            "clear query"
+        )
+        return skipHints.any { lowerDesc.contains(it) }
+    }
+
+    private fun reverifyForegroundSafety(): SafetyCheckResult {
+        val excluded = JarvisAccessibilityBridge.userExcludedPackages.value
+        val activeRootPkg = try {
+            rootInActiveWindow?.packageName?.toString()
+        } catch (_: Exception) {
+            null
+        } ?: currentForegroundPkg
+
+        val check = AccessibilitySafetyShield.evaluatePackage(
+            packageName = activeRootPkg,
+            className = currentForegroundClass,
+            userExcludedPackages = excluded
+        )
+        if (check.isBlocked) {
+            engageSafetyShield(check.reason)
+            return check
+        }
+        if (activeRootPkg.lowercase(Locale.ROOT) in AccessibilitySafetyShield.WHATSAPP_PACKAGES &&
+            detectWhatsAppPaymentInHeader()
+        ) {
+            engageSafetyShield(AccessibilitySafetyShield.FINANCIAL_SHIELD_STATUS)
+            return SafetyCheckResult(true, AccessibilitySafetyShield.FINANCIAL_SHIELD_STATUS)
+        }
+        if (safetyShieldPaused) {
+            return SafetyCheckResult(true, activeShieldReason.ifBlank { AccessibilitySafetyShield.FINANCIAL_SHIELD_STATUS })
+        }
+        return SafetyCheckResult(false)
+    }
+
+    private fun detectWhatsAppPaymentInHeader(): Boolean {
+        return try {
+            val root = rootInActiveWindow ?: return false
+            val stack = ArrayDeque<AccessibilityNodeInfo>()
+            stack.add(root)
+            var visited = 0
+            while (stack.isNotEmpty() && visited < 28) {
+                val node = stack.removeFirst()
+                visited++
+                if (node.isPassword) return true
+                val txt = node.text?.toString()
+                val desc = node.contentDescription?.toString()
+                if (AccessibilitySafetyShield.isWhatsAppPaymentText(txt) ||
+                    AccessibilitySafetyShield.isWhatsAppPaymentText(desc)
+                ) {
+                    return true
+                }
+                for (i in 0 until node.childCount) {
+                    node.getChild(i)?.let { stack.addLast(it) }
+                }
+            }
+            false
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun executeSafeGlobalAction(action: SafeGlobalAction): AccessibilityActionResult {
+        // Block screenshots on protected financial/excluded apps; allow safe navigation exits (Back/Home)
+        if (action == SafeGlobalAction.SCREENSHOT) {
+            val check = reverifyForegroundSafety()
+            if (check.isBlocked) {
+                return AccessibilityActionResult(false, "${check.reason} — Screenshot blocked for privacy.")
+            }
+        }
+
+        val actionInt = when (action) {
+            SafeGlobalAction.BACK -> GLOBAL_ACTION_BACK
+            SafeGlobalAction.HOME -> GLOBAL_ACTION_HOME
+            SafeGlobalAction.RECENTS -> GLOBAL_ACTION_RECENTS
+            SafeGlobalAction.NOTIFICATIONS -> GLOBAL_ACTION_NOTIFICATIONS
+            SafeGlobalAction.SCREENSHOT -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    GLOBAL_ACTION_TAKE_SCREENSHOT
+                } else {
+                    return AccessibilityActionResult(false, "Global screenshot requires Android 9 or newer.")
+                }
+            }
+        }
+
+        val ok = performGlobalAction(actionInt)
+        val msg = if (ok) "Executed global action: ${action.label}." else "Could not perform ${action.label}."
+        JarvisAccessibilityBridge.recordStatus(msg)
+        return AccessibilityActionResult(ok, msg)
+    }
+
+    fun executeSafeGesture(direction: SafeGestureDirection): AccessibilityActionResult {
+        val check = reverifyForegroundSafety()
+        if (check.isBlocked) {
+            return AccessibilityActionResult(false, "${check.reason} — Gestures paused.")
+        }
+
+        val metrics = resources.displayMetrics
+        val w = metrics.widthPixels.toFloat().coerceAtLeast(360f)
+        val h = metrics.heightPixels.toFloat().coerceAtLeast(640f)
+
+        val path = Path().apply {
+            when (direction) {
+                SafeGestureDirection.SCROLL_DOWN -> {
+                    moveTo(w * 0.5f, h * 0.72f)
+                    lineTo(w * 0.5f, h * 0.28f)
+                }
+                SafeGestureDirection.SCROLL_UP -> {
+                    moveTo(w * 0.5f, h * 0.28f)
+                    lineTo(w * 0.5f, h * 0.72f)
+                }
+                SafeGestureDirection.SWIPE_LEFT -> {
+                    moveTo(w * 0.82f, h * 0.5f)
+                    lineTo(w * 0.18f, h * 0.5f)
+                }
+                SafeGestureDirection.SWIPE_RIGHT -> {
+                    moveTo(w * 0.18f, h * 0.5f)
+                    lineTo(w * 0.82f, h * 0.5f)
+                }
+            }
+        }
+
+        return try {
+            val gesture = GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(path, 0L, 280L))
+                .build()
+            val dispatched = dispatchGesture(gesture, null, null)
+            val msg = if (dispatched) "Performed ${direction.label}." else "Gesture dispatch failed."
+            JarvisAccessibilityBridge.recordStatus(msg)
+            AccessibilityActionResult(dispatched, msg)
+        } catch (e: Exception) {
+            Log.e(TAG, "Gesture failed", e)
+            AccessibilityActionResult(false, "Gesture error: ${e.localizedMessage ?: "Unsupported"}")
+        }
+    }
+
+    fun executeClickByText(
+        targetText: String,
+        confirmedByUser: Boolean = false,
+        useOverlayPrompt: Boolean = true
+    ): AccessibilityActionResult {
+        val query = targetText.trim()
+        if (query.isBlank()) {
+            return AccessibilityActionResult(false, "Specify a visible button or label to tap.")
+        }
+
+        val check = reverifyForegroundSafety()
+        if (check.isBlocked) {
+            return AccessibilityActionResult(false, "${check.reason} — UI taps paused.")
+        }
+
+        val root = try {
+            rootInActiveWindow
+        } catch (_: Exception) {
+            null
+        } ?: return AccessibilityActionResult(false, "No active window available to inspect.")
+
+        val matched = findMatchingNode(root, query)
+            ?: return AccessibilityActionResult(false, "Could not find UI element matching '$query'.")
+
+        if (matched.node.isPassword) {
+            return AccessibilityActionResult(
+                false,
+                "${AccessibilitySafetyShield.PASSWORD_SHIELD_STATUS} — Password fields are strictly protected."
+            )
+        }
+
+        val label = matched.matchedLabel.ifBlank { query }
+
+        // Mandatory User Confirmation Gate for sensitive / irreversible actions
+        if (!confirmedByUser && AccessibilitySafetyShield.requiresConfirmation(query, label)) {
+            if (useOverlayPrompt && currentForegroundPkg != packageName) {
+                showAccessibilityConfirmationOverlay(label) {
+                    executeClickByText(query, confirmedByUser = true, useOverlayPrompt = false)
+                }
+            }
+            return AccessibilityActionResult(
+                success = false,
+                message = "Confirmation required before clicking sensitive action '$label'.",
+                needsConfirmation = true,
+                matchedLabel = label
+            )
+        }
+
+        val clickableTarget = findClickableAncestor(matched.node)
+            ?: return AccessibilityActionResult(false, "Found '$label', but it is not clickable.")
+
+        val clicked = clickableTarget.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        val msg = if (clicked) "Tapped '$label'." else "Unable to tap '$label'."
+        JarvisAccessibilityBridge.recordStatus(msg)
+        return AccessibilityActionResult(clicked, msg, matchedLabel = label)
+    }
+
+    fun executeAssistTyping(textToType: String): AccessibilityActionResult {
+        if (textToType.isBlank()) {
+            return AccessibilityActionResult(false, "No text provided for typing assist.")
+        }
+        val check = reverifyForegroundSafety()
+        if (check.isBlocked) {
+            return AccessibilityActionResult(false, "${check.reason} — Typing assist paused.")
+        }
+
+        val root = try {
+            rootInActiveWindow
+        } catch (_: Exception) {
+            null
+        } ?: return AccessibilityActionResult(false, "No active window available.")
+
+        val focusedInput = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            ?: findFirstEditableNode(root)
+            ?: return AccessibilityActionResult(false, "No active text field found on screen.")
+
+        if (focusedInput.isPassword) {
+            return AccessibilityActionResult(
+                false,
+                "${AccessibilitySafetyShield.PASSWORD_SHIELD_STATUS} — JARVIS never types into password or PIN fields."
+            )
+        }
+
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, textToType)
+        }
+        val ok = focusedInput.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        val msg = if (ok) "Assisted typing into active field." else "Active field did not accept text input."
+        JarvisAccessibilityBridge.recordStatus(msg)
+        return AccessibilityActionResult(ok, msg)
+    }
+
+    private data class NodeMatch(
+        val node: AccessibilityNodeInfo,
+        val matchedLabel: String
+    )
+
+    private fun findMatchingNode(root: AccessibilityNodeInfo, query: String): NodeMatch? {
+        val qLower = query.lowercase(Locale.ROOT)
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var partialMatch: NodeMatch? = null
+        var visited = 0
+
+        while (queue.isNotEmpty() && visited < 260) {
+            val node = queue.removeFirst()
+            visited++
+            if (!node.isPassword) {
+                val txt = node.text?.toString()?.trim().orEmpty()
+                val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                if (txt.equals(query, ignoreCase = true)) {
+                    return NodeMatch(node, txt)
+                }
+                if (desc.equals(query, ignoreCase = true)) {
+                    return NodeMatch(node, desc)
+                }
+                if (partialMatch == null) {
+                    if (txt.lowercase(Locale.ROOT).contains(qLower)) {
+                        partialMatch = NodeMatch(node, txt)
+                    } else if (desc.lowercase(Locale.ROOT).contains(qLower)) {
+                        partialMatch = NodeMatch(node, desc)
+                    }
+                }
+            }
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { queue.addLast(it) }
+            }
+        }
+        return partialMatch
+    }
+
+    private fun findFirstEditableNode(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < 200) {
+            val node = queue.removeFirst()
+            visited++
+            if (node.isEditable && !node.isPassword) return node
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { queue.addLast(it) }
+            }
+        }
+        return null
+    }
+
+    private fun findClickableAncestor(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        var cur: AccessibilityNodeInfo? = node
+        var depth = 0
+        while (cur != null && depth < 6) {
+            if (cur.isClickable) return cur
+            cur = cur.parent
+            depth++
+        }
+        return if (node.isClickable) node else null
+    }
+
+    /**
+     * Traverses `rootInActiveWindow` (after navigating to the launcher home screen) to collect
+     * visible clickable app icon labels (`text` and `contentDescription`), deduplicated and
+     * stripped of status bar, navigation bar, and widget noise.
+     */
+    fun readVisibleHomeScreenApps(): HomeScreenScanResult {
+        val check = reverifyForegroundSafety()
+        if (check.isBlocked) {
+            return HomeScreenScanResult(
+                success = false,
+                errorMessage = "${check.reason} — Home screen scan paused."
+            )
+        }
+
+        val root = selectHomeScreenRootWindow()
+            ?: return HomeScreenScanResult(
+                success = false,
+                errorMessage = "Could not inspect the active home screen window."
+            )
+
+        val rootPkg = root.packageName?.toString().orEmpty()
+        val displayHeight = resources.displayMetrics.heightPixels.coerceAtLeast(640)
+        val statusBarCutoffPx = (displayHeight * 0.055f).toInt().coerceAtLeast(48)
+        val navBarCutoffPx = (displayHeight * 0.945f).toInt()
+
+        val collected = LinkedHashMap<String, String>()
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+
+        while (queue.isNotEmpty() && visited < 420) {
+            val node = queue.removeFirst()
+            visited++
+
+            val nodePkg = node.packageName?.toString().orEmpty()
+            val className = node.className?.toString().orEmpty().lowercase(Locale.ROOT)
+            val viewId = node.viewIdResourceName.orEmpty().lowercase(Locale.ROOT)
+
+            // Skip system UI bars and known non-app widget containers
+            if (nodePkg == "com.android.systemui" ||
+                HomeScreenLabelFilter.isNoiseContainer(className, viewId)
+            ) {
+                continue
+            }
+
+            if (node.isVisibleToUser && !node.isPassword) {
+                val bounds = android.graphics.Rect()
+                node.getBoundsInScreen(bounds)
+                val outsideSystemBars = bounds.bottom > statusBarCutoffPx && bounds.top < navBarCutoffPx
+
+                val isClickableIconOrLabel = node.isClickable ||
+                    (node.parent?.isClickable == true && !className.contains("edittext"))
+
+                if (outsideSystemBars && isClickableIconOrLabel) {
+                    val rawCandidate = extractBestAppLabel(node)
+                    val cleaned = HomeScreenLabelFilter.cleanAndValidate(rawCandidate)
+                    if (cleaned != null) {
+                        val key = cleaned.lowercase(Locale.ROOT)
+                        if (!collected.containsKey(key)) {
+                            collected[key] = cleaned
+                        }
+                    }
+                }
+            }
+
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { queue.addLast(it) }
+            }
+        }
+
+        val appList = collected.values.toList()
+        return if (appList.isNotEmpty()) {
+            JarvisAccessibilityBridge.recordStatus("Detected ${appList.size} home screen apps")
+            HomeScreenScanResult(
+                success = true,
+                appLabels = appList,
+                launcherPackage = rootPkg
+            )
+        } else {
+            HomeScreenScanResult(
+                success = false,
+                launcherPackage = rootPkg,
+                errorMessage = "No clickable app icons were visible on the current home screen."
+            )
+        }
+    }
+
+    private fun selectHomeScreenRootWindow(): AccessibilityNodeInfo? {
+        val active = runCatching { rootInActiveWindow }.getOrNull()
+        val activePkg = active?.packageName?.toString().orEmpty()
+        if (active != null && activePkg != "com.android.systemui" && activePkg != packageName) {
+            return active
+        }
+        return runCatching {
+            windows?.firstOrNull { win ->
+                val root = win.root
+                val pkg = root?.packageName?.toString().orEmpty()
+                root != null &&
+                    win.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION &&
+                    pkg != "com.android.systemui" &&
+                    pkg != packageName
+            }?.root
+        }.getOrNull() ?: active
+    }
+
+    private fun extractBestAppLabel(node: AccessibilityNodeInfo): String? {
+        val directText = node.text?.toString()?.trim().orEmpty()
+        if (directText.isNotBlank()) return directText
+
+        val directDesc = node.contentDescription?.toString()?.trim().orEmpty()
+        if (directDesc.isNotBlank()) return directDesc
+
+        // Some launchers put the clickable flag on a wrapper ViewGroup with a single child TextView
+        if (node.isClickable && node.childCount in 1..3) {
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                val cText = child.text?.toString()?.trim().orEmpty()
+                if (cText.isNotBlank()) return cText
+                val cDesc = child.contentDescription?.toString()?.trim().orEmpty()
+                if (cDesc.isNotBlank()) return cDesc
+            }
+        }
+        return null
+    }
+
+    /**
+     * Privacy-safe Live Screen Assistant text extractor.
+     * Strictly verifies the Financial/Banking/UPI Safety Shield, skips all password fields (`node.isPassword`),
+     * skips system bars, and extracts visible readable text hierarchy from `rootInActiveWindow`.
+     */
+    fun captureVisibleScreenText(): ScreenTextCaptureResult {
+        val safety = reverifyForegroundSafety()
+        if (safety.isBlocked) {
+            JarvisAccessibilityBridge.clearExternalScreenSnapshot()
+            return ScreenTextCaptureResult(
+                success = false,
+                packageName = currentForegroundPkg,
+                blockedBySafetyShield = true,
+                errorMessage = "${safety.reason} — Screen reading is strictly blocked for your privacy."
+            )
+        }
+
+        val root = runCatching { rootInActiveWindow }.getOrNull()
+            ?: return ScreenTextCaptureResult(
+                success = false,
+                packageName = currentForegroundPkg,
+                errorMessage = "No active window is available to read right now."
+            )
+
+        val rootPkg = root.packageName?.toString().orEmpty().ifBlank { currentForegroundPkg }
+        val rootSafety = AccessibilitySafetyShield.evaluatePackage(
+            packageName = rootPkg,
+            className = currentForegroundClass,
+            userExcludedPackages = JarvisAccessibilityBridge.userExcludedPackages.value
+        )
+        if (rootSafety.isBlocked) {
+            engageSafetyShield(rootSafety.reason)
+            return ScreenTextCaptureResult(
+                success = false,
+                packageName = rootPkg,
+                blockedBySafetyShield = true,
+                errorMessage = "${rootSafety.reason} — Screen reading blocked."
+            )
+        }
+
+        val extracted = extractSafeVisibleTextFromRoot(root)
+        return if (extracted.isNotBlank()) {
+            JarvisAccessibilityBridge.recordStatus("Captured screen context from $rootPkg")
+            ScreenTextCaptureResult(
+                success = true,
+                packageName = rootPkg,
+                extractedText = extracted
+            )
+        } else {
+            ScreenTextCaptureResult(
+                success = false,
+                packageName = rootPkg,
+                errorMessage = "No readable text was found on the current screen."
+            )
+        }
+    }
+
+    private fun captureAndCacheExternalSnapshotIfSafe(foregroundPkg: String) {
+        if (foregroundPkg.isBlank()) return
+        if (foregroundPkg == packageName || foregroundPkg == "com.android.systemui") return
+        val now = System.currentTimeMillis()
+        if (now - lastExternalSnapshotAtMs < 1_800L) return
+
+        val root = runCatching { rootInActiveWindow }.getOrNull() ?: return
+        val rootPkg = root.packageName?.toString().orEmpty()
+        if (rootPkg.isBlank() || rootPkg == packageName || rootPkg == "com.android.systemui") return
+
+        val safety = AccessibilitySafetyShield.evaluatePackage(
+            packageName = rootPkg,
+            className = currentForegroundClass,
+            userExcludedPackages = JarvisAccessibilityBridge.userExcludedPackages.value
+        )
+        if (safety.isBlocked) {
+            JarvisAccessibilityBridge.clearExternalScreenSnapshot()
+            return
+        }
+        if (rootPkg.lowercase(Locale.ROOT) in AccessibilitySafetyShield.WHATSAPP_PACKAGES &&
+            detectWhatsAppPaymentInHeader()
+        ) {
+            JarvisAccessibilityBridge.clearExternalScreenSnapshot()
+            return
+        }
+
+        lastExternalSnapshotAtMs = now
+        val text = extractSafeVisibleTextFromRoot(root, maxNodes = 260, maxChars = 4_500)
+        if (text.length >= 10) {
+            JarvisAccessibilityBridge.recordExternalScreenSnapshot(rootPkg, text)
+        }
+    }
+
+    private fun extractSafeVisibleTextFromRoot(
+        root: AccessibilityNodeInfo,
+        maxNodes: Int = 420,
+        maxChars: Int = 6_000
+    ): String {
+        val lines = LinkedHashSet<String>()
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+        var totalChars = 0
+
+        while (queue.isNotEmpty() && visited < maxNodes && totalChars < maxChars) {
+            val node = queue.removeFirst()
+            visited++
+
+            val nodePkg = node.packageName?.toString().orEmpty()
+            if (nodePkg == "com.android.systemui") continue
+
+            // Strictly skip password/PIN/OTP fields and their subtrees
+            if (node.isPassword) continue
+
+            val viewIdLower = node.viewIdResourceName.orEmpty().lowercase(Locale.ROOT)
+            if (viewIdLower.contains("password") || viewIdLower.contains("pin_input") || viewIdLower.contains("otp")) {
+                continue
+            }
+
+            if (node.isVisibleToUser) {
+                val txt = node.text?.toString()?.trim().orEmpty()
+                val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                val chosen = when {
+                    txt.length >= 2 -> txt
+                    desc.length >= 4 && !desc.equals("Navigate up", ignoreCase = true) &&
+                        !desc.equals("More options", ignoreCase = true) &&
+                        !desc.equals("Back", ignoreCase = true) -> desc
+                    else -> ""
+                }
+                if (chosen.isNotBlank() && !lines.contains(chosen)) {
+                    lines.add(chosen)
+                    totalChars += chosen.length + 1
+                }
+            }
+
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { queue.addLast(it) }
+            }
+        }
+
+        return lines.joinToString("\n").take(maxChars).trim()
+    }
+
+    /**
+     * Native TYPE_ACCESSIBILITY_OVERLAY confirmation gate shown over non-excluded apps
+     * before executing any sensitive/irreversible UI click (Send, Delete, Confirm, Submit, Remove, Uninstall).
+     * Requires zero SYSTEM_ALERT_WINDOW permission.
+     */
+    private fun showAccessibilityConfirmationOverlay(
+        actionLabel: String,
+        onConfirmed: () -> Unit
+    ) {
+        mainHandler.post {
+            dismissOverlaySafely()
+            try {
+                val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return@post
+                val density = resources.displayMetrics.density
+                fun dp(v: Int): Int = (v * density).toInt()
+
+                val container = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(20), dp(18), dp(20), dp(18))
+                    background = GradientDrawable().apply {
+                        setColor(Color.parseColor("#F0081626"))
+                        cornerRadius = dp(16).toFloat()
+                        setStroke(dp(2), Color.parseColor("#E6B84C"))
+                    }
+                }
+
+                val titleView = TextView(this).apply {
+                    text = "MARK-LVII // CONFIRM ACTION"
+                    setTextColor(Color.parseColor("#FFD873"))
+                    textSize = 15f
+                    setPadding(0, 0, 0, dp(6))
+                }
+                val bodyView = TextView(this).apply {
+                    text = "JARVIS requests explicit confirmation before tapping sensitive control:\n\"$actionLabel\""
+                    setTextColor(Color.parseColor("#EAF7FF"))
+                    textSize = 14f
+                    setPadding(0, 0, 0, dp(14))
+                }
+
+                val buttonRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.END
+                }
+
+                val cancelBtn = Button(this).apply {
+                    text = "Abort"
+                    setTextColor(Color.parseColor("#B8F8FF"))
+                    setBackgroundColor(Color.parseColor("#142C44"))
+                    setOnClickListener {
+                        dismissOverlaySafely()
+                        JarvisAccessibilityBridge.recordStatus("Aborted sensitive click: $actionLabel")
+                    }
+                }
+                val confirmBtn = Button(this).apply {
+                    text = "Confirm Click"
+                    setTextColor(Color.parseColor("#040B14"))
+                    setBackgroundColor(Color.parseColor("#E6B84C"))
+                    setOnClickListener {
+                        dismissOverlaySafely()
+                        onConfirmed()
+                    }
+                }
+
+                val btnParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = dp(10) }
+
+                buttonRow.addView(cancelBtn)
+                buttonRow.addView(confirmBtn, btnParams)
+                container.addView(titleView)
+                container.addView(bodyView)
+                container.addView(buttonRow)
+
+                val params = WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                    PixelFormat.TRANSLUCENT
+                ).apply {
+                    gravity = Gravity.CENTER
+                    horizontalMargin = 0.08f
+                }
+
+                wm.addView(container, params)
+                activeOverlayView = container
+            } catch (e: Exception) {
+                Log.w(TAG, "Accessibility overlay could not be displayed; in-app gate handles confirmation", e)
+            }
+        }
+    }
+
+    private fun dismissOverlaySafely() {
+        val view = activeOverlayView ?: return
+        activeOverlayView = null
+        mainHandler.post {
+            try {
+                val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+                wm?.removeViewImmediate(view)
+            } catch (_: Exception) {
+                // Already detached
+            }
+        }
+    }
+}

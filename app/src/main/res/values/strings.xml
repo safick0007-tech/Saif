@@ -1,0 +1,37 @@
+<resources>
+    <string name="app_name">Mark-LVII</string>
+    <string name="hud_title">MARK-LVII</string>
+    <string name="hud_status_active">JARVIS ACTIVE</string>
+    <string name="hud_status_listening">LISTENING</string>
+    <string name="hud_status_thinking">ANALYZING</string>
+    <string name="hud_status_speaking">TRANSMITTING</string>
+    <string name="nav_hud">HUD</string>
+    <string name="nav_agents">Agents</string>
+    <string name="nav_actions">Actions</string>
+    <string name="nav_vault">Vault</string>
+    <string name="nav_control">Control</string>
+    <string name="command_hint">আদেশ লিখুন... (Type Command...)</string>
+    <string name="voice_mic_label">Voice Mic /\nListen</string>
+    <string name="voice_wake_hint">বলুন \'%1$s\'...</string>
+    <string name="proactive_briefing_title">Proactive Briefing</string>
+    <string name="confirm_action_title">Security Confirmation</string>
+    <string name="confirm_proceed">Confirm &amp; Execute</string>
+    <string name="confirm_cancel">Abort</string>
+    <string name="cd_arc_reactor">Mark-LVII Arc Reactor Core</string>
+    <string name="cd_avatar_hologram">3D Wireframe Holographic Avatar</string>
+    <string name="cd_voice_mic">Activate Voice Command Microphone</string>
+    <string name="cd_send_command">Send text command to JARVIS</string>
+    <string name="cd_toggle_avatar">Toggle 3D Holographic Avatar mode</string>
+    <string name="cd_toggle_handsfree">Toggle Hands-Free Wake Word mode</string>
+    <string name="cd_stop_speaking">Stop JARVIS voice playback</string>
+    <string name="cd_attach_media">Analyze image or document</string>
+    <string name="cd_refresh_briefing">Refresh proactive briefing</string>
+    <string name="cd_copy_text">Copy to clipboard</string>
+    <string name="cd_delete_item">Delete item</string>
+    <string name="cd_undo_action">Undo action</string>
+    <string name="cd_speak_response">Read response aloud</string>
+    <string name="accessibility_service_label">Mark-LVII (JARVIS Hands-Free)</string>
+    <string name="accessibility_service_summary">Privacy-first hands-free scrolling, navigation, and UI tap assistance with automatic Financial Safety Shield.</string>
+    <string name="accessibility_service_description">Allows Mark-LVII (JARVIS) to perform hands-free navigation (Back, Home, Recents, Notifications, Screenshot), scrolling, text input assistance, and voice-confirmed taps on allowed apps. Strictly pauses on all banking, UPI, wallet, payment, and password apps.</string>
+    <string name="safety_shield_financial_active">Safety Shield Active (Financial App Excluded)</string>
+</resources>

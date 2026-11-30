@@ -1,0 +1,543 @@
+package com.example
+
+import android.Manifest
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.outlined.Bolt
+import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.Memory
+import androidx.compose.material.icons.outlined.Psychology
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.NavigationRailItemDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.core.ai.configureAppCheck
+import com.example.core.media.LocalAudioLibrary
+import com.example.data.ScheduledPhotoStatus
+import com.example.ui.components.ConfirmActionDialog
+import com.example.ui.components.HudBackgroundContainer
+import com.example.ui.components.PhotoSchedulerDialog
+import com.example.ui.components.WhatsAppContactPickerDialog
+import com.example.ui.screens.ActionsHubScreen
+import com.example.ui.screens.AgentsScreen
+import com.example.ui.screens.ControlDashboardScreen
+import com.example.ui.screens.HudHomeScreen
+import com.example.ui.screens.VaultScreen
+import com.example.ui.theme.JarvisThemeModel
+import com.example.ui.theme.LocalJarvisPalette
+import com.example.ui.theme.MarkLviiTheme
+import com.example.viewmodel.AgentSubTab
+import com.example.viewmodel.JarvisTab
+import com.example.viewmodel.JarvisViewModel
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        // STEP 1: Configure Firebase App Check with launch intent before any UI, ViewModel, or Firebase calls
+        configureAppCheck(this, intent)
+
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        )
+
+        setContent {
+            MarkLviiApp()
+        }
+    }
+}
+
+@Composable
+private fun MarkLviiApp(
+    viewModel: JarvisViewModel = viewModel()
+) {
+    val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
+    val selectedAgentSubTab by viewModel.selectedAgentSubTab.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val hudState by viewModel.hudState.collectAsStateWithLifecycle()
+    val messages by viewModel.messages.collectAsStateWithLifecycle()
+    val memories by viewModel.memories.collectAsStateWithLifecycle()
+    val reminders by viewModel.reminders.collectAsStateWithLifecycle()
+    val routines by viewModel.routines.collectAsStateWithLifecycle()
+    val plugins by viewModel.plugins.collectAsStateWithLifecycle()
+    val actionLogs by viewModel.actionLogs.collectAsStateWithLifecycle()
+    val researchState by viewModel.researchState.collectAsStateWithLifecycle()
+    val devState by viewModel.devState.collectAsStateWithLifecycle()
+    val visionState by viewModel.visionState.collectAsStateWithLifecycle()
+    val deviceHubState by viewModel.deviceHubState.collectAsStateWithLifecycle()
+    val pendingConfirmation by viewModel.pendingConfirmation.collectAsStateWithLifecycle()
+    val pendingWhatsAppChoice by viewModel.pendingWhatsAppChoice.collectAsStateWithLifecycle()
+    val commsState by viewModel.commsState.collectAsStateWithLifecycle()
+    val needsContactsPermissionPrompt by viewModel.needsContactsPermissionPrompt.collectAsStateWithLifecycle()
+    val needsAudioPermissionPrompt by viewModel.needsAudioPermissionPrompt.collectAsStateWithLifecycle()
+    val accessibilityState by viewModel.accessibilityState.collectAsStateWithLifecycle()
+    val ttsEngineStatus by viewModel.ttsEngineStatus.collectAsStateWithLifecycle()
+    val lockScreenState by viewModel.lockScreenState.collectAsStateWithLifecycle()
+    val notificationReaderState by viewModel.notificationReaderState.collectAsStateWithLifecycle()
+    val scheduledPhotoJobs by viewModel.scheduledPhotoJobs.collectAsStateWithLifecycle()
+
+    // Automatic runtime READ_CONTACTS request when user issues a WhatsApp command before granting Contacts
+    val contactsPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        viewModel.onContactsPermissionResult(granted)
+    }
+    LaunchedEffect(needsContactsPermissionPrompt) {
+        if (needsContactsPermissionPrompt) {
+            contactsPermissionLauncher.launch(Manifest.permission.READ_CONTACTS)
+        }
+    }
+
+    // Automatic runtime READ_MEDIA_AUDIO / READ_EXTERNAL_STORAGE request for local offline audio commands
+    val audioLibraryPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        viewModel.onAudioPermissionResult(granted)
+    }
+    LaunchedEffect(needsAudioPermissionPrompt) {
+        if (needsAudioPermissionPrompt) {
+            audioLibraryPermissionLauncher.launch(LocalAudioLibrary.requiredAudioPermission())
+        }
+    }
+
+    // Refresh permissions & bind/unbind Stealth Mood Sensor strictly on ON_RESUME / ON_PAUSE
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val context = LocalContext.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { owner, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    viewModel.refreshAccessibilityStatus()
+                    viewModel.refreshLockScreenAndBatteryStatus()
+                    viewModel.refreshCommunicationPermissions()
+                    viewModel.refreshScheduledPhotoState()
+                    viewModel.refreshTacticalPermissions()
+                    viewModel.attachMoodLifecycleOnResume(owner)
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    viewModel.onAppBackgroundedOnPause()
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            viewModel.onAppBackgroundedOnPause()
+        }
+    }
+
+    // Immediately unbind Stealth Mood front camera if the screen locks
+    DisposableEffect(context) {
+        val lockReceiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                when (intent?.action) {
+                    Intent.ACTION_SCREEN_OFF -> viewModel.onScreenLockStateChanged(true)
+                    Intent.ACTION_USER_PRESENT -> viewModel.onScreenLockStateChanged(false)
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        runCatching { context.registerReceiver(lockReceiver, filter) }
+        onDispose {
+            runCatching { context.unregisterReceiver(lockReceiver) }
+        }
+    }
+
+    // Navigate back to HUD Home from secondary tabs on system back gesture
+    BackHandler(enabled = selectedTab != JarvisTab.HUD) {
+        viewModel.selectTab(JarvisTab.HUD)
+    }
+
+    val activeThemeModel = JarvisThemeModel.fromId(settings.selectedThemeModelId)
+
+    MarkLviiTheme(themeModel = activeThemeModel) {
+        val palette = LocalJarvisPalette.current
+
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val useNavRail = maxWidth >= 680.dp
+
+            HudBackgroundContainer {
+                Scaffold(
+                    containerColor = Color.Transparent,
+                    contentWindowInsets = WindowInsets.safeDrawing,
+                    bottomBar = {
+                        if (!useNavRail) {
+                            NavigationBar(
+                                containerColor = palette.bgMid.copy(alpha = 0.96f),
+                                tonalElevation = 0.dp
+                            ) {
+                                JarvisTab.entries.forEach { tab ->
+                                    val selected = tab == selectedTab
+                                    NavigationBarItem(
+                                        selected = selected,
+                                        onClick = { viewModel.selectTab(tab) },
+                                        icon = {
+                                            Icon(
+                                                imageVector = tabIcon(tab, selected),
+                                                contentDescription = tab.title
+                                            )
+                                        },
+                                        label = {
+                                            Text(
+                                                text = tab.title,
+                                                style = MaterialTheme.typography.labelSmall
+                                            )
+                                        },
+                                        colors = NavigationBarItemDefaults.colors(
+                                            selectedIconColor = palette.primaryBright,
+                                            selectedTextColor = palette.primary,
+                                            indicatorColor = palette.primary.copy(alpha = 0.18f),
+                                            unselectedIconColor = palette.textMuted,
+                                            unselectedTextColor = palette.textMuted
+                                        ),
+                                        modifier = Modifier.testTag("nav_tab_${tab.name.lowercase()}")
+                                    )
+                                }
+                            }
+                        }
+                    }
+                ) { innerPadding ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(innerPadding)
+                            .consumeWindowInsets(innerPadding)
+                            .imePadding()
+                    ) {
+                        if (useNavRail) {
+                            NavigationRail(
+                                containerColor = palette.bgMid.copy(alpha = 0.95f),
+                                modifier = Modifier.fillMaxHeight()
+                            ) {
+                                JarvisTab.entries.forEach { tab ->
+                                    val selected = tab == selectedTab
+                                    NavigationRailItem(
+                                        selected = selected,
+                                        onClick = { viewModel.selectTab(tab) },
+                                        icon = {
+                                            Icon(
+                                                imageVector = tabIcon(tab, selected),
+                                                contentDescription = tab.title
+                                            )
+                                        },
+                                        label = {
+                                            Text(tab.title, style = MaterialTheme.typography.labelSmall)
+                                        },
+                                        colors = NavigationRailItemDefaults.colors(
+                                            selectedIconColor = palette.primaryBright,
+                                            selectedTextColor = palette.primary,
+                                            indicatorColor = palette.primary.copy(alpha = 0.20f),
+                                            unselectedIconColor = palette.textMuted,
+                                            unselectedTextColor = palette.textMuted
+                                        ),
+                                        modifier = Modifier.testTag("rail_tab_${tab.name.lowercase()}")
+                                    )
+                                }
+                            }
+                        }
+
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight(),
+                        contentAlignment = Alignment.TopCenter
+                    ) {
+                        when (selectedTab) {
+                            JarvisTab.HUD -> HudHomeScreen(
+                                hudState = hudState,
+                                accessibilityState = accessibilityState,
+                                lockScreenState = lockScreenState,
+                                notificationReaderState = notificationReaderState,
+                                commsState = commsState,
+                                settings = settings,
+                                messages = messages,
+                                reminders = reminders,
+                                routines = routines,
+                                scheduledPhotoJobs = scheduledPhotoJobs,
+                                onSendCommand = { viewModel.processCommand(it, fromVoice = false) },
+                                onStartVoice = { viewModel.startVoiceListening() },
+                                onStopVoice = { viewModel.stopVoiceListening() },
+                                onToggleHandsFree = { viewModel.toggleHandsFree(it) },
+                                onToggleLockScreenMode = { viewModel.toggleLockScreenListening(it) },
+                                onToggleMoodSensor = { viewModel.toggleMoodSensor(it) },
+                                onStartLiveSoul = { viewModel.startLiveSoulMode() },
+                                onStopLiveSoul = { viewModel.stopLiveSoulMode() },
+                                onToggleLiveSoulPiano = { viewModel.toggleLiveSoulAmbientPiano(it) },
+                                onEmpathyStartLiveSoul = { viewModel.onEmpathyStartLiveSoulClicked() },
+                                onEmpathyPlayMusic = { viewModel.onEmpathyPlayMusicClicked() },
+                                onEmpathyImFine = { viewModel.onEmpathyImFineClicked() },
+                                onExternalCameraBusy = { viewModel.setExternalVisionCameraBusy(it) },
+                                onAnswerIncomingCall = { viewModel.answerIncomingCallNow() },
+                                onStopSpeaking = { viewModel.stopSpeaking() },
+                                onSpeakText = { viewModel.speakText(it) },
+                                onToggleAvatarMode = {
+                                    viewModel.updateSettings { s ->
+                                        when {
+                                            s.avatarMode && !s.avatarFullFocus -> s.copy(avatarFullFocus = true)
+                                            s.avatarFullFocus -> s.copy(avatarMode = false, avatarFullFocus = false)
+                                            else -> s.copy(avatarMode = true, avatarFullFocus = false)
+                                        }
+                                    }
+                                },
+                                onRefreshBriefing = { viewModel.refreshProactiveBriefing() },
+                                onToggleFlashlight = { viewModel.toggleFlashlight(it) },
+                                onRunRoutine = { viewModel.executeRoutine(it) },
+                                onOpenUrl = { viewModel.openExternalUrl(it) },
+                                onLaunchApp = { viewModel.launchApp(it) },
+                                onOpenAccessibilitySettings = { viewModel.openAccessibilitySettings() },
+                                onDismissAppListCard = { viewModel.dismissAppListCard() },
+                                onHologramPickUri = { viewModel.scanHologramPhotoUri(it) },
+                                onHologramCaptureBitmap = { viewModel.scanHologramPhotoBitmap(it) },
+                                onAskHologramFollowUp = { viewModel.askHologramFollowUp(it) },
+                                onCloseHologramScanner = { viewModel.closeHologramScanner() },
+                                onToggleMiniPlayer = { viewModel.toggleMiniPlayerPlayPause() },
+                                onNextMiniPlayer = { viewModel.nextMiniPlayerTrack() },
+                                onPrevMiniPlayer = { viewModel.previousMiniPlayerTrack() },
+                                onSeekMiniPlayer = { viewModel.seekMiniPlayer(it) },
+                                onCloseMiniPlayer = { viewModel.closeMiniPlayer() },
+                                onDismissVolumeFeedback = { viewModel.dismissVolumeFeedback() },
+                                onOpenPhotoScheduler = { viewModel.openPhotoScheduler() },
+                                onToggleTranslatorMode = { viewModel.toggleTranslatorMode(it) },
+                                onSelectTranslatorPair = { viewModel.setTranslatorPair(it) },
+                                onTranslateTypedText = { viewModel.translateSpokenInput(it) },
+                                onRunSuitDiagnostics = { viewModel.runSuitDiagnostics() },
+                                onDismissSuitDiagnostics = { viewModel.dismissSuitDiagnosticsCard() },
+                                onDismissMorningBriefing = { viewModel.dismissMorningBriefingCard() },
+                                onDismissScreenAssist = { viewModel.dismissScreenAssistCard() },
+                                onUpdateNotificationReplyDraft = { viewModel.updateNotificationReplyDraft(it) },
+                                onVoiceReplyNotification = { viewModel.startVoiceReplyForNotification() },
+                                onConfirmSendNotificationReply = { viewModel.confirmSendNotificationDirectReply() },
+                                onDismissNotificationBanner = { viewModel.dismissNotificationBanner() },
+                                onNavigateTab = { viewModel.selectTab(it) },
+                                onOpenVisionTab = {
+                                    viewModel.selectAgentSubTab(AgentSubTab.VISION)
+                                    viewModel.selectTab(JarvisTab.AGENTS)
+                                },
+                                onDismissBanner = { viewModel.dismissBanner() }
+                            )
+
+                            JarvisTab.AGENTS -> AgentsScreen(
+                                selectedSubTab = selectedAgentSubTab,
+                                onSelectSubTab = { viewModel.selectAgentSubTab(it) },
+                                researchState = researchState,
+                                devState = devState,
+                                visionState = visionState,
+                                onRunResearch = { viewModel.runResearchAgent(it) },
+                                onRunDevAgent = { task, lang, prompt ->
+                                    viewModel.runDevAgent(task, lang, prompt)
+                                },
+                                onPickImageUri = { viewModel.loadImageAttachment(it) },
+                                onCaptureBitmap = { viewModel.loadCapturedBitmap(it) },
+                                onPickDocumentUri = { viewModel.loadDocumentAttachment(it) },
+                                onAnalyzeAttachment = { viewModel.analyzeCurrentAttachment(it) },
+                                onClearAttachment = { viewModel.clearAttachment() },
+                                onSpeakText = { viewModel.speakText(it) },
+                                onSaveToMemory = { cat, k, v -> viewModel.addMemory(cat, k, v) },
+                                onOpenUrl = { viewModel.openExternalUrl(it) }
+                            )
+
+                            JarvisTab.ACTIONS -> ActionsHubScreen(
+                                hudState = hudState,
+                                hubState = deviceHubState,
+                                accessibilityState = accessibilityState,
+                                defaultCity = settings.userCity,
+                                routines = routines,
+                                reminders = reminders,
+                                onToggleFlashlight = { viewModel.toggleFlashlight(it) },
+                                onAdjustVolume = { viewModel.adjustVolume(it) },
+                                onOpenSetting = { viewModel.openDeviceSetting(it) },
+                                onLaunchApp = { viewModel.launchApp(it) },
+                                onSendMessage = { ch, rcpt, subj, body ->
+                                    viewModel.requestSendMessage(ch, rcpt, subj, body)
+                                },
+                                onLaunchYouTube = { viewModel.launchYouTube(it) },
+                                onLaunchWebSearch = { viewModel.launchWebSearch(it) },
+                                onFetchWeather = { viewModel.fetchWeatherCard(it) },
+                                onFetchFlight = { viewModel.fetchFlightCard(it) },
+                                onOpenUrl = { viewModel.openExternalUrl(it) },
+                                onAccessibilityGlobal = { viewModel.performAccessibilityGlobal(it) },
+                                onAccessibilityGesture = { viewModel.performAccessibilityGesture(it) },
+                                onAccessibilityClick = { viewModel.performAccessibilityClick(it) },
+                                onAccessibilityType = { viewModel.performAccessibilityTyping(it) },
+                                onOpenAccessibilitySettings = { viewModel.openAccessibilitySettings() },
+                                onRunRoutine = { viewModel.executeRoutine(it) },
+                                onToggleRoutine = { viewModel.toggleRoutineEnabled(it) },
+                                onSaveRoutine = { n, t, s -> viewModel.saveRoutine(n, t, s) },
+                                onDeleteRoutine = { viewModel.requestDeleteRoutine(it) },
+                                onCreateReminder = { t, n, ms, alarm ->
+                                    viewModel.createReminder(t, n, ms, alarm)
+                                },
+                                onToggleReminder = { viewModel.toggleReminder(it) },
+                                onDeleteReminder = { viewModel.requestDeleteReminder(it) },
+                                onTestNotification = { viewModel.testReminderNotification() }
+                            )
+
+                            JarvisTab.VAULT -> VaultScreen(
+                                memories = memories,
+                                plugins = plugins,
+                                logs = actionLogs,
+                                onAddMemory = { cat, k, v -> viewModel.addMemory(cat, k, v) },
+                                onUpdateMemory = { viewModel.updateMemory(it) },
+                                onDeleteMemory = { viewModel.requestDeleteMemory(it) },
+                                onClearAllMemories = { viewModel.requestClearAllMemories() },
+                                onSavePlugin = { n, tr, act, pay -> viewModel.savePlugin(n, tr, act, pay) },
+                                onTogglePlugin = { viewModel.togglePlugin(it) },
+                                onDeletePlugin = { viewModel.deletePlugin(it) },
+                                onTestPluginCommand = { phrase ->
+                                    viewModel.selectTab(JarvisTab.HUD)
+                                    viewModel.processCommand(phrase, fromVoice = false)
+                                },
+                                onUndoAction = { viewModel.undoAction(it) }
+                            )
+
+                            JarvisTab.CONTROL -> ControlDashboardScreen(
+                                settings = settings,
+                                accessibilityState = accessibilityState,
+                                lockScreenState = lockScreenState,
+                                notificationReaderState = notificationReaderState,
+                                hasDndPolicyAccess = hudState.hasDndPolicyAccess,
+                                commsState = commsState,
+                                moodSensorState = hudState.moodSensor,
+                                liveSoulState = hudState.liveSoul,
+                                canScheduleExactAlarms = hudState.photoScheduler.canScheduleExactAlarms,
+                                pendingScheduledPhotoCount = scheduledPhotoJobs.count {
+                                    it.status == ScheduledPhotoStatus.PENDING.name ||
+                                        it.status == ScheduledPhotoStatus.WAITING_FOR_UNLOCK.name
+                                },
+                                ttsEngineStatus = ttsEngineStatus,
+                                installedApps = deviceHubState.installedApps,
+                                memoryCount = memories.size,
+                                routineCount = routines.size,
+                                pluginCount = plugins.size,
+                                logCount = actionLogs.size,
+                                onUpdateSettings = { viewModel.updateSettings(it) },
+                                onToggleLockScreenMode = { viewModel.toggleLockScreenListening(it) },
+                                onToggleMoodSensor = { viewModel.toggleMoodSensor(it) },
+                                onToggleNotificationReader = { viewModel.toggleSmartNotificationReader(it) },
+                                onOpenNotificationAccessSettings = { viewModel.openNotificationListenerSettings() },
+                                onOpenDndPolicySettings = { viewModel.openDndPolicySettings() },
+                                onOpenMemoryVault = { viewModel.selectTab(JarvisTab.VAULT) },
+                                onRunSuitDiagnostics = { viewModel.runSuitDiagnostics() },
+                                onRunMorningBriefing = { viewModel.runDailyMorningBriefing() },
+                                onStartLiveSoul = { viewModel.startLiveSoulMode() },
+                                onStopLiveSoul = { viewModel.stopLiveSoulMode() },
+                                onRefreshMoodCameraPermission = { viewModel.refreshMoodCameraPermission() },
+                                onOpenUnrestrictedBatterySettings = { viewModel.openUnrestrictedBatterySettings() },
+                                onOpenExactAlarmSettings = { viewModel.openExactAlarmSettings() },
+                                onOpenPhotoScheduler = { viewModel.openPhotoScheduler() },
+                                onOpenAccessibilitySettings = { viewModel.openAccessibilitySettings() },
+                                onRefreshCommsPermissions = { viewModel.refreshCommunicationPermissions() },
+                                onAddExcludedApp = { viewModel.addExcludedAccessibilityPackage(it) },
+                                onRemoveExcludedApp = { viewModel.removeExcludedAccessibilityPackage(it) },
+                                onTestVoice = { viewModel.testJarvisVoice(it) },
+                                onPreviewArchCaptions = { sample ->
+                                    viewModel.selectTab(JarvisTab.HUD)
+                                    viewModel.testJarvisVoice(sample)
+                                },
+                                onExportJson = { onReady -> viewModel.exportAndShareSessionJson(onReady) },
+                                onClearChatHistory = { viewModel.requestClearChatHistory() }
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (hudState.photoScheduler.isDialogOpen) {
+                PhotoSchedulerDialog(
+                    state = hudState.photoScheduler,
+                    jobs = scheduledPhotoJobs,
+                    settings = settings,
+                    accessibilityState = accessibilityState,
+                    onScheduleJob = { uris, pkgs, rcpt, cap, triggerAt ->
+                        viewModel.schedulePhotoJob(uris, pkgs, rcpt, cap, triggerAt)
+                    },
+                    onRunJobNow = { viewModel.runScheduledPhotoJobNow(it) },
+                    onCancelJob = { viewModel.cancelScheduledPhotoJob(it) },
+                    onDeleteJob = { viewModel.deleteScheduledPhotoJob(it) },
+                    onOpenExactAlarmSettings = { viewModel.openExactAlarmSettings() },
+                    onOpenAccessibilitySettings = { viewModel.openAccessibilitySettings() },
+                    onDismiss = { viewModel.closePhotoScheduler() }
+                )
+            }
+
+            pendingWhatsAppChoice?.let { choice ->
+                WhatsAppContactPickerDialog(
+                    choice = choice,
+                    onSelect = { viewModel.selectWhatsAppContactCandidate(it) },
+                    onDismiss = { viewModel.dismissWhatsAppContactChoice() }
+                )
+            }
+
+            pendingConfirmation?.let { pending ->
+                ConfirmActionDialog(
+                    pending = pending,
+                    onDismiss = { viewModel.dismissConfirmation() },
+                    onConfirm = { viewModel.confirmAndExecutePending() }
+                )
+            }
+            }
+        }
+    }
+}
+
+private fun tabIcon(tab: JarvisTab, selected: Boolean): ImageVector = when (tab) {
+    JarvisTab.HUD -> if (selected) Icons.Filled.Home else Icons.Outlined.Home
+    JarvisTab.AGENTS -> if (selected) Icons.Filled.Psychology else Icons.Outlined.Psychology
+    JarvisTab.ACTIONS -> if (selected) Icons.Filled.Bolt else Icons.Outlined.Bolt
+    JarvisTab.VAULT -> if (selected) Icons.Filled.Memory else Icons.Outlined.Memory
+    JarvisTab.CONTROL -> if (selected) Icons.Filled.Settings else Icons.Outlined.Settings
+}

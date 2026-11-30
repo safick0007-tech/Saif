@@ -1,0 +1,6 @@
+{
+  "name": "Mark-LVII",
+  "description": "JARVIS AI Voice Assistant with dark cyan-and-gold HUD, bilingual Bangla and English voice engine, Gemini AI with Google Search Grounding, Vision analysis, Dev and Research agents, routines, and local Room memory vault.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

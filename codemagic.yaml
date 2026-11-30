@@ -2,7 +2,7 @@ workflows:
   android-apk-download:
     name: Mark-LVII JARVIS — Instant APK Download
     max_build_duration: 60
-    instance_type: linux_x2
+    instance_type: mac_mini_m2
     environment:
       java: 21
       vars:
@@ -21,7 +21,7 @@ workflows:
       - name: Prepare Android SDK, Keystore & Environment
         script: |
           set -e
-          # Configure Android SDK path for Codemagic CI runner
+          # Configure Android SDK path for Codemagic CI runner (macOS & Linux safe)
           SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
           echo "sdk.dir=$SDK_ROOT" > "$CM_BUILD_DIR/local.properties"
 
@@ -30,10 +30,11 @@ workflows:
             cp "$CM_BUILD_DIR/.env.example" "$CM_BUILD_DIR/.env"
           fi
 
-          # Restore project debug.keystore from debug.keystore.base64 so debugConfig signs cleanly
+          # Restore project debug.keystore from debug.keystore.base64 (macOS & Linux compatible)
           if [ ! -f "$CM_BUILD_DIR/debug.keystore" ]; then
             if [ -f "$CM_BUILD_DIR/debug.keystore.base64" ]; then
-              base64 -d "$CM_BUILD_DIR/debug.keystore.base64" > "$CM_BUILD_DIR/debug.keystore"
+              (base64 --decode < "$CM_BUILD_DIR/debug.keystore.base64" > "$CM_BUILD_DIR/debug.keystore") || \
+              (base64 -D < "$CM_BUILD_DIR/debug.keystore.base64" > "$CM_BUILD_DIR/debug.keystore")
             else
               keytool -genkeypair -v \
                 -keystore "$CM_BUILD_DIR/debug.keystore" \
@@ -45,9 +46,12 @@ workflows:
             fi
           fi
 
-          # Accept Android SDK licenses and install SDK 36.1 / 36 required by AGP 9.1.1
-          yes | sdkmanager --licenses > /dev/null 2>&1 || true
-          sdkmanager "platform-tools" "platforms;android-36" "platforms;android-36.1" "build-tools;36.0.0" || true
+          # Locate sdkmanager on macOS runner and install Android SDK 36 / 36.1 required by AGP 9.1.1
+          SDKMANAGER_BIN="$(command -v sdkmanager || echo "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager")"
+          if [ -x "$SDKMANAGER_BIN" ]; then
+            yes | "$SDKMANAGER_BIN" --licenses > /dev/null 2>&1 || true
+            "$SDKMANAGER_BIN" "platform-tools" "platforms;android-36" "platforms;android-36.1" "build-tools;36.0.0" || true
+          fi
 
       - name: Install Gradle 9.3.1 & Build Installable APK
         script: |
@@ -85,7 +89,7 @@ workflows:
   android-release-aab-apk:
     name: Mark-LVII JARVIS — Signed Release APK & AAB
     max_build_duration: 60
-    instance_type: linux_x2
+    instance_type: mac_mini_m2
     environment:
       java: 21
       android_signing:
@@ -103,13 +107,11 @@ workflows:
             cp "$CM_BUILD_DIR/.env.example" "$CM_BUILD_DIR/.env"
           fi
 
-          # Map Codemagic keystore environment variables to app/build.gradle.kts release signingConfig
-          export KEYSTORE_PATH="${CM_KEYSTORE_PATH:-$CM_BUILD_DIR/my-upload-key.jks}"
-          export STORE_PASSWORD="${CM_KEYSTORE_PASSWORD:-}"
-          export KEY_PASSWORD="${CM_KEY_PASSWORD:-}"
-
-          yes | sdkmanager --licenses > /dev/null 2>&1 || true
-          sdkmanager "platform-tools" "platforms;android-36" "platforms;android-36.1" "build-tools;36.0.0" || true
+          SDKMANAGER_BIN="$(command -v sdkmanager || echo "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager")"
+          if [ -x "$SDKMANAGER_BIN" ]; then
+            yes | "$SDKMANAGER_BIN" --licenses > /dev/null 2>&1 || true
+            "$SDKMANAGER_BIN" "platform-tools" "platforms;android-36" "platforms;android-36.1" "build-tools;36.0.0" || true
+          fi
 
       - name: Install Gradle 9.3.1 & Build Release APK + AAB
         script: |

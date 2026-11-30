@@ -294,9 +294,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
 
-        // Sync DataStore settings into VoiceEngine, Accessibility Safety Shield, Call Monitor, and Mood Sensor
+        // Sync DataStore settings into AI Engine, VoiceEngine, Accessibility Safety Shield, Call Monitor, and Mood Sensor
         viewModelScope.launch {
             settings.collect { current ->
+                aiEngine.updateRuntimeConfig(current)
                 voiceEngine.updateSettings(current)
                 JarvisAccessibilityBridge.updateUserExcludedPackages(current.excludedAccessibilityPackages)
                 inAppCallMonitor.setAllowListeningWhileRinging(
@@ -609,7 +610,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             languageMode = currentSettings.languageMode,
             userCity = currentSettings.userCity,
             ambientPianoEnabled = currentSettings.liveSoulAmbientPiano,
-            moodContext = resolvedMood
+            moodContext = resolvedMood,
+            directGeminiApiKey = currentSettings.geminiApiKey
         )
 
         viewModelScope.launch {
@@ -643,11 +645,21 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private fun sanitizeHudError(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        if (raw.contains("FirebaseApp", ignoreCase = true) ||
+            raw.contains("google-services", ignoreCase = true)
+        ) {
+            return null
+        }
+        return raw
+    }
+
     private fun handleLiveSoulUnexpectedEnd(reason: String) {
         restoreStandardVoiceAfterLiveSoul()
         _hudState.update {
             it.copy(
-                errorBanner = reason,
+                errorBanner = sanitizeHudError(reason),
                 activeTaskLabel = "STANDBY // ALL SYSTEMS NOMINAL"
             )
         }
@@ -2199,12 +2211,13 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 telemetrySummary = telemetry
             ).collect { update ->
                 if (update.error != null) {
+                    val safeErr = sanitizeHudError(update.error)
                     _hudState.update {
                         it.copy(
                             isAiThinking = false,
                             streamingReply = "",
-                            errorBanner = update.error,
-                            activeTaskLabel = "ERROR // RETRY READY"
+                            errorBanner = safeErr,
+                            activeTaskLabel = if (safeErr != null) "ERROR // RETRY READY" else "STANDBY // ALL SYSTEMS NOMINAL"
                         )
                     }
                 } else if (!update.isFinal) {
@@ -2268,10 +2281,11 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Briefing refresh failed", e)
+                val safeErr = sanitizeHudError(e.localizedMessage ?: "Failed to refresh live briefing.")
                 _hudState.update {
                     it.copy(
                         isRefreshingBriefing = false,
-                        errorBanner = e.localizedMessage ?: "Failed to refresh live briefing."
+                        errorBanner = safeErr
                     )
                 }
             }

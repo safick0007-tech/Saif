@@ -17,6 +17,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.example.core.ai.FirebaseSafeGuard
 import com.example.core.mood.DetectedMood
 import com.google.firebase.Firebase
 import com.google.firebase.ai.ai
@@ -92,6 +93,7 @@ class LiveSoulEngine(
     private var playbackJob: Job? = null
 
     private var activeSession: LiveSession? = null
+    private var activeDirectSession: DirectGeminiLiveSession? = null
     private var audioRecord: AudioRecord? = null
     private var audioTrack: AudioTrack? = null
     private var echoCanceler: AcousticEchoCanceler? = null
@@ -133,7 +135,8 @@ class LiveSoulEngine(
         languageMode: String,
         userCity: String,
         ambientPianoEnabled: Boolean,
-        moodContext: DetectedMood? = null
+        moodContext: DetectedMood? = null,
+        directGeminiApiKey: String = ""
     ) {
         if (!hasRecordAudioPermission()) {
             _state.update {
@@ -153,6 +156,25 @@ class LiveSoulEngine(
                     errorMessage = "No internet connection. Live Soul Mode requires an active network."
                 )
             }
+            return
+        }
+
+        val resolvedApiKey = FirebaseSafeGuard.resolveDirectGeminiApiKey(directGeminiApiKey)
+        val canUseFirebase = FirebaseSafeGuard.isFirebaseAvailable(context)
+        if (resolvedApiKey.isBlank() && !canUseFirebase) {
+            val hint = if (languageMode == "BN" || languageMode == "AUTO") {
+                "Live Soul চালু করতে Control ট্যাবে গিয়ে Direct Gemini API Key যুক্ত করুন।"
+            } else {
+                "Add your Direct Gemini API Key in Control → LLM Brain to activate Live Soul Mode."
+            }
+            _state.update {
+                it.copy(
+                    isActive = false,
+                    status = LiveSoulStatus.ERROR,
+                    errorMessage = hint
+                )
+            }
+            onSessionEndedUnexpectedly(hint)
             return
         }
 
@@ -188,17 +210,32 @@ class LiveSoulEngine(
                     moodContext = moodContext
                 )
 
-                val session = connectWithModelFallback(
-                    voiceName = resolvedVoice,
-                    systemPrompt = systemPrompt
-                )
+                val directSession: DirectGeminiLiveSession?
+                val firebaseSession: LiveSession?
+
+                if (resolvedApiKey.isNotBlank()) {
+                    directSession = connectDirectLiveWithFallback(
+                        apiKey = resolvedApiKey,
+                        voiceName = resolvedVoice,
+                        systemPrompt = systemPrompt
+                    )
+                    firebaseSession = null
+                } else {
+                    directSession = null
+                    firebaseSession = connectWithModelFallback(
+                        voiceName = resolvedVoice,
+                        systemPrompt = systemPrompt
+                    )
+                }
 
                 if (!isRunning.get() || !isActive) {
-                    runCatching { session.close() }
+                    runCatching { directSession?.close() }
+                    runCatching { firebaseSession?.close() }
                     return@launch
                 }
 
-                activeSession = session
+                activeDirectSession = directSession
+                activeSession = firebaseSession
                 configureCommunicationAudioRouting()
                 initAudioHardware()
 
@@ -220,8 +257,13 @@ class LiveSoulEngine(
                 playbackChannel = outChannel
 
                 playbackJob = launch(Dispatchers.IO) { runAudioPlaybackLoop(outChannel) }
-                receiveJob = launch(Dispatchers.IO) { runServerReceiveLoop(session, outChannel) }
-                micJob = launch(Dispatchers.IO) { runMicrophoneCaptureLoop(session) }
+                if (directSession != null) {
+                    receiveJob = launch(Dispatchers.IO) { runDirectServerReceiveLoop(directSession, outChannel) }
+                    micJob = launch(Dispatchers.IO) { runMicrophoneCaptureLoop(firebaseSession = null, directSession = directSession) }
+                } else if (firebaseSession != null) {
+                    receiveJob = launch(Dispatchers.IO) { runServerReceiveLoop(firebaseSession, outChannel) }
+                    micJob = launch(Dispatchers.IO) { runMicrophoneCaptureLoop(firebaseSession = firebaseSession, directSession = null) }
+                }
 
                 // Gentle opening greeting tailored to Stealth Mood Sensor context (or standard warm greeting)
                 launch(Dispatchers.IO) {
@@ -239,13 +281,21 @@ class LiveSoulEngine(
                             "Live Soul Mode just connected. Give a brief, warm, natural 1-sentence greeting in English as JARVIS ('Sir'), letting them know you are listening live."
                         }
                     }
-                    runCatching { session.send(openingNudge, turnComplete = true) }
+                    runCatching {
+                        directSession?.sendTextTurn(openingNudge)
+                            ?: firebaseSession?.send(openingNudge, turnComplete = true)
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Live Soul session connection failed", e)
-                val userMsg = "Live Soul connection failed: ${e.localizedMessage ?: "Check network or Firebase AI Logic."}"
+                val rawMsg = e.localizedMessage.orEmpty()
+                val userMsg = if (rawMsg.contains("FirebaseApp", ignoreCase = true)) {
+                    "Add your Direct Gemini API Key in Control → LLM Brain to activate Live Soul Mode."
+                } else {
+                    "Live Soul connection failed: ${rawMsg.ifBlank { "Check your Gemini API key or internet connection." }}"
+                }
                 stopSessionInternal(notifyUnexpected = true, reason = userMsg)
             }
         }
@@ -255,10 +305,42 @@ class LiveSoulEngine(
         stopSessionInternal(notifyUnexpected = false, reason = reason)
     }
 
+    private suspend fun connectDirectLiveWithFallback(
+        apiKey: String,
+        voiceName: String,
+        systemPrompt: String
+    ): DirectGeminiLiveSession {
+        return try {
+            DirectGeminiLiveSession.connect(
+                apiKey = apiKey,
+                modelName = FALLBACK_LIVE_MODEL,
+                voiceName = voiceName,
+                systemPrompt = systemPrompt,
+                timeoutMs = CONNECT_TIMEOUT_MS
+            )
+        } catch (primaryErr: Exception) {
+            if (primaryErr is CancellationException) throw primaryErr
+            Log.w(TAG, "Direct Live primary ($FALLBACK_LIVE_MODEL) failed, retrying with $PRIMARY_LIVE_MODEL", primaryErr)
+            _state.update {
+                it.copy(statusDetail = "Switching to alternate Direct Live audio model...")
+            }
+            DirectGeminiLiveSession.connect(
+                apiKey = apiKey,
+                modelName = PRIMARY_LIVE_MODEL,
+                voiceName = voiceName,
+                systemPrompt = systemPrompt,
+                timeoutMs = CONNECT_TIMEOUT_MS
+            )
+        }
+    }
+
     private suspend fun connectWithModelFallback(
         voiceName: String,
         systemPrompt: String
     ): LiveSession {
+        if (!FirebaseSafeGuard.isFirebaseAvailable(context)) {
+            throw IllegalStateException("Add your Direct Gemini API Key in Control → LLM Brain to activate Live Soul Mode.")
+        }
         val config = liveGenerationConfig {
             temperature = 0.85f
             responseModality = ResponseModality.AUDIO
@@ -356,7 +438,10 @@ class LiveSoulEngine(
         record.startRecording()
     }
 
-    private suspend fun runMicrophoneCaptureLoop(session: LiveSession) {
+    private suspend fun runMicrophoneCaptureLoop(
+        firebaseSession: LiveSession?,
+        directSession: DirectGeminiLiveSession?
+    ) {
         val record = audioRecord ?: return
         // 80ms frame at 16kHz 16-bit mono = 1280 samples = 2560 bytes (sweet spot for low latency & smooth streaming)
         val frameBytes = ByteArray(2560)
@@ -395,7 +480,11 @@ class LiveSoulEngine(
                 }
 
                 try {
-                    session.sendAudioRealtime(InlineData(chunk, "audio/pcm;rate=16000"))
+                    if (directSession != null) {
+                        directSession.sendAudioPcm16k(chunk)
+                    } else {
+                        firebaseSession?.sendAudioRealtime(InlineData(chunk, "audio/pcm;rate=16000"))
+                    }
                 } catch (sendErr: Exception) {
                     if (sendErr is CancellationException) throw sendErr
                     if (isRunning.get()) {
@@ -416,6 +505,80 @@ class LiveSoulEngine(
                 stopSessionInternal(
                     notifyUnexpected = true,
                     reason = "Microphone stream error: ${e.localizedMessage ?: "Session closed."}"
+                )
+            }
+        }
+    }
+
+    private suspend fun runDirectServerReceiveLoop(
+        directSession: DirectGeminiLiveSession,
+        outChannel: Channel<ByteArray>
+    ) {
+        val userTranscriptBuilder = StringBuilder()
+        val jarvisTranscriptBuilder = StringBuilder()
+
+        try {
+            for (event in directSession.events) {
+                if (!isRunning.get()) break
+                when (event) {
+                    is LiveTransportEvent.ServerTurn -> {
+                        if (event.interrupted) {
+                            flushPlaybackImmediately("Barge-in detected")
+                            jarvisTranscriptBuilder.clear()
+                        }
+                        event.inputTranscript?.let { inText ->
+                            if (userTranscriptBuilder.length > 220) userTranscriptBuilder.clear()
+                            userTranscriptBuilder.append(inText)
+                            _state.update {
+                                it.copy(liveUserTranscript = userTranscriptBuilder.toString().trim())
+                            }
+                        }
+                        event.outputTranscript?.let { outText ->
+                            if (jarvisTranscriptBuilder.length > 320) jarvisTranscriptBuilder.clear()
+                            jarvisTranscriptBuilder.append(outText)
+                            _state.update {
+                                it.copy(liveJarvisTranscript = jarvisTranscriptBuilder.toString().trim())
+                            }
+                        }
+                        for (pcm in event.pcmAudioChunks) {
+                            if (pcm.isNotEmpty()) {
+                                bargeInFlushed.set(false)
+                                outChannel.trySend(pcm)
+                            }
+                        }
+                        if (event.turnComplete) {
+                            userTranscriptBuilder.clear()
+                            outChannel.trySend(END_OF_TURN_MARKER)
+                        }
+                    }
+
+                    is LiveTransportEvent.GoAway -> {
+                        stopSessionInternal(
+                            notifyUnexpected = true,
+                            reason = "Live Soul session time limit reached. Returned cleanly to standard JARVIS mode."
+                        )
+                        break
+                    }
+
+                    is LiveTransportEvent.Disconnected -> {
+                        if (isRunning.get()) {
+                            stopSessionInternal(
+                                notifyUnexpected = true,
+                                reason = "Live Soul stream disconnected (${event.error ?: "connection closed"})."
+                            )
+                        }
+                        break
+                    }
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Direct Live receive loop error", e)
+            if (isRunning.get()) {
+                stopSessionInternal(
+                    notifyUnexpected = true,
+                    reason = "Live Soul stream disconnected (${e.localizedMessage ?: "network lost"})."
                 )
             }
         }
@@ -674,6 +837,14 @@ class LiveSoulEngine(
 
         playbackChannel?.close()
         playbackChannel = null
+
+        val directToClose = activeDirectSession
+        activeDirectSession = null
+        if (directToClose != null) {
+            engineScope.launch(Dispatchers.IO) {
+                runCatching { directToClose.close() }
+            }
+        }
 
         val sessionToClose = activeSession
         activeSession = null

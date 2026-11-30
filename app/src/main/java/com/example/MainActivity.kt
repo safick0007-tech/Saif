@@ -83,8 +83,17 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // STEP 1: Configure Firebase App Check with launch intent before any UI, ViewModel, or Firebase calls
-        configureAppCheck(this, intent)
+        // STEP 1: Safely check & initialize optional FirebaseApp + App Check (silently skipped if google-services.json is missing)
+        try {
+            if (com.google.firebase.FirebaseApp.getApps(this).isEmpty()) {
+                com.example.core.ai.FirebaseSafeGuard.safeInitialize(this)
+            }
+            if (com.example.core.ai.FirebaseSafeGuard.isFirebaseAvailable(this)) {
+                configureAppCheck(this, intent)
+            }
+        } catch (_: Throwable) {
+            // Silently continue in Direct REST mode without crashing or showing any Firebase error
+        }
 
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),

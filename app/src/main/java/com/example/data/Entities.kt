@@ -217,8 +217,10 @@ data class AssistantSettings(
     val overrideSilentForScheduledAlerts: Boolean = true, // Route lock-screen unlock alert via USAGE_ALARM
     val smartNotificationReaderEnabled: Boolean = false, // Hands-free notification reader defaults OFF
     val userCity: String = "Bongaon",
-    val llmProvider: String = "GEMINI_FIREBASE", // GEMINI_FIREBASE or OPENAI_CUSTOM
+    val llmProvider: String = "GEMINI_DIRECT", // GEMINI_DIRECT (Direct REST / Auto), GEMINI_FIREBASE, or OPENAI_CUSTOM
     val ttsProvider: String = "ELEVENLABS_CUSTOM", // ELEVENLABS_CUSTOM (auto-fallback) or ANDROID_NATIVE
+    val geminiApiKey: String = "", // Direct Gemini API key (works with zero Firebase dependency)
+    val directGeminiModel: String = "gemini-2.5-flash", // Direct Gemini REST model
     val openAiApiKey: String = "",
     val openAiModel: String = "gpt-4o-mini",
     val elevenLabsApiKey: String = "",

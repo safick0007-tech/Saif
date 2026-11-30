@@ -25,9 +25,12 @@ workflows:
           SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
           echo "sdk.dir=$SDK_ROOT" > "$CM_BUILD_DIR/local.properties"
 
-          # Ensure .env exists for Secrets Gradle Plugin
+          # Ensure .env exists for Secrets Gradle Plugin and pass through optional GEMINI_API_KEY
           if [ ! -f "$CM_BUILD_DIR/.env" ] && [ -f "$CM_BUILD_DIR/.env.example" ]; then
             cp "$CM_BUILD_DIR/.env.example" "$CM_BUILD_DIR/.env"
+          fi
+          if [ -n "${GEMINI_API_KEY:-}" ]; then
+            printf "\nGEMINI_API_KEY=%s\n" "$GEMINI_API_KEY" >> "$CM_BUILD_DIR/.env"
           fi
 
           # Restore project debug.keystore from debug.keystore.base64 (macOS & Linux compatible)
@@ -105,6 +108,9 @@ workflows:
 
           if [ ! -f "$CM_BUILD_DIR/.env" ] && [ -f "$CM_BUILD_DIR/.env.example" ]; then
             cp "$CM_BUILD_DIR/.env.example" "$CM_BUILD_DIR/.env"
+          fi
+          if [ -n "${GEMINI_API_KEY:-}" ]; then
+            printf "\nGEMINI_API_KEY=%s\n" "$GEMINI_API_KEY" >> "$CM_BUILD_DIR/.env"
           fi
 
           SDKMANAGER_BIN="$(command -v sdkmanager || echo "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager")"

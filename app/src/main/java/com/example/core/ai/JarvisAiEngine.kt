@@ -30,9 +30,11 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 private const val TAG = "JarvisAiEngine"
 private const val DEFAULT_MODEL = "gemini-3.8-flash"
+private const val DEFAULT_DIRECT_MODEL = "gemini-2.5-flash"
 private const val AI_TIMEOUT_MS = 60_000L
 
 data class AiStreamUpdate(
@@ -89,6 +91,9 @@ data class MorningBriefingAddon(
 
 class JarvisAiEngine {
 
+    private val runtimeGeminiApiKey = AtomicReference("")
+    private val runtimeDirectModel = AtomicReference(DEFAULT_DIRECT_MODEL)
+
     private val httpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)
@@ -96,23 +101,59 @@ class JarvisAiEngine {
             .build()
     }
 
-    private val groundedModel by lazy {
-        Firebase.ai.generativeModel(
+    private val directGeminiClient by lazy {
+        DirectGeminiRestClient(httpClient)
+    }
+
+    fun updateRuntimeConfig(settings: AssistantSettings) {
+        runtimeGeminiApiKey.set(settings.geminiApiKey.trim())
+        runtimeDirectModel.set(settings.directGeminiModel.trim().ifBlank { DEFAULT_DIRECT_MODEL })
+    }
+
+    private fun resolveDirectGeminiKey(settings: AssistantSettings? = null): String {
+        val candidate = settings?.geminiApiKey?.trim()?.takeIf { it.isNotBlank() }
+            ?: runtimeGeminiApiKey.get()
+        return FirebaseSafeGuard.resolveDirectGeminiApiKey(candidate)
+    }
+
+    private fun resolveDirectModel(settings: AssistantSettings? = null): String {
+        return settings?.directGeminiModel?.trim()?.takeIf { it.isNotBlank() }
+            ?: runtimeDirectModel.get().ifBlank { DEFAULT_DIRECT_MODEL }
+    }
+
+    private fun missingKeyGuidance(languageMode: String): String {
+        return if (languageMode == "BN" || languageMode == "AUTO") {
+            "স্যার, Direct Gemini AI চালু করতে Control ট্যাবে গিয়ে 'Direct Gemini API Key' সেকশনে আপনার ফ্রি Gemini API Key পেস্ট করে Save করুন। Firebase ছাড়াই সরাসরি সব ভয়েস ও AI ফিচার কাজ করবে।"
+        } else {
+            "Sir, please paste your Gemini API Key in the Control tab → Direct Gemini API Key section and tap Save. All AI, Voice, and Live Soul features run directly via REST without Firebase."
+        }
+    }
+
+    private fun getGroundedFirebaseModelOrNull() = try {
+        if (!FirebaseSafeGuard.isFirebaseAvailable()) null
+        else Firebase.ai.generativeModel(
             modelName = DEFAULT_MODEL,
             tools = listOf(Tool.googleSearch()),
             generationConfig = generationConfig {
                 temperature = 0.65f
             }
         )
+    } catch (t: Throwable) {
+        Log.i(TAG, "Optional Firebase grounded model unavailable: ${t.message}")
+        null
     }
 
-    private val visionAndCodeModel by lazy {
-        Firebase.ai.generativeModel(
+    private fun getVisionAndCodeFirebaseModelOrNull() = try {
+        if (!FirebaseSafeGuard.isFirebaseAvailable()) null
+        else Firebase.ai.generativeModel(
             modelName = DEFAULT_MODEL,
             generationConfig = generationConfig {
                 temperature = 0.4f
             }
         )
+    } catch (t: Throwable) {
+        Log.i(TAG, "Optional Firebase vision model unavailable: ${t.message}")
+        null
     }
 
     private val moodVisionSchema = Schema.obj(
@@ -136,8 +177,9 @@ class JarvisAiEngine {
         )
     )
 
-    private val moodVisionModel by lazy {
-        Firebase.ai.generativeModel(
+    private fun getMoodVisionFirebaseModelOrNull() = try {
+        if (!FirebaseSafeGuard.isFirebaseAvailable()) null
+        else Firebase.ai.generativeModel(
             modelName = DEFAULT_MODEL,
             generationConfig = generationConfig {
                 temperature = 0.25f
@@ -145,6 +187,68 @@ class JarvisAiEngine {
                 responseSchema = moodVisionSchema
             }
         )
+    } catch (t: Throwable) {
+        Log.i(TAG, "Optional Firebase mood model unavailable: ${t.message}")
+        null
+    }
+
+    /**
+     * Unified non-streaming Gemini execution helper:
+     * 1) Uses Direct Gemini REST API whenever a direct key is configured (ZERO Firebase dependency)
+     * 2) Falls back to optional Firebase AI Logic ONLY if FirebaseApp is safely initialized
+     * 3) Never throws raw "Default FirebaseApp is not initialized" errors
+     */
+    private suspend fun executeGeminiUnified(
+        prompt: String,
+        bitmaps: List<Bitmap> = emptyList(),
+        enableGoogleSearch: Boolean = false,
+        responseMimeType: String? = null,
+        temperature: Float = 0.5f,
+        timeoutMs: Long = AI_TIMEOUT_MS,
+        settings: AssistantSettings? = null,
+        languageMode: String = settings?.languageMode ?: "AUTO",
+        useMoodSchemaOnFirebase: Boolean = false
+    ): AiResult {
+        val directKey = resolveDirectGeminiKey(settings)
+        if (directKey.isNotBlank()) {
+            return withTimeout(timeoutMs) {
+                directGeminiClient.generateContent(
+                    apiKey = directKey,
+                    model = resolveDirectModel(settings),
+                    prompt = prompt,
+                    bitmaps = bitmaps,
+                    enableGoogleSearch = enableGoogleSearch,
+                    responseMimeType = responseMimeType,
+                    temperature = temperature
+                )
+            }
+        }
+
+        val firebaseModel = when {
+            useMoodSchemaOnFirebase -> getMoodVisionFirebaseModelOrNull()
+            enableGoogleSearch -> getGroundedFirebaseModelOrNull()
+            else -> getVisionAndCodeFirebaseModelOrNull()
+        }
+
+        if (firebaseModel != null) {
+            val response = withTimeout(timeoutMs) {
+                if (bitmaps.isEmpty()) {
+                    firebaseModel.generateContent(prompt)
+                } else {
+                    firebaseModel.generateContent(
+                        content {
+                            text(prompt)
+                            bitmaps.take(4).forEach { bmp -> image(bmp) }
+                        }
+                    )
+                }
+            }
+            val text = response.text?.trim()
+                ?: throw IllegalStateException("Gemini returned an empty response.")
+            return AiResult(text = text, citations = extractCitations(response))
+        }
+
+        throw IllegalStateException(missingKeyGuidance(languageMode))
     }
 
     private fun buildSystemPrompt(
@@ -242,7 +346,7 @@ class JarvisAiEngine {
             return@flow
         }
 
-        // Primary zero-config engine: Firebase AI Logic (Gemini with Google Search Grounding)
+        // Primary Gemini path: Direct Gemini REST API (zero Firebase dependency)
         val recentContext = history.takeLast(8).joinToString("\n") {
             "${it.role}: ${it.content.take(400)}"
         }
@@ -258,12 +362,68 @@ class JarvisAiEngine {
             append(userPrompt)
         }
 
+        val directKey = resolveDirectGeminiKey(settings)
+        if (directKey.isNotBlank()) {
+            try {
+                val res = withTimeout(AI_TIMEOUT_MS) {
+                    directGeminiClient.generateContent(
+                        apiKey = directKey,
+                        model = resolveDirectModel(settings),
+                        prompt = fullPrompt,
+                        enableGoogleSearch = true,
+                        temperature = 0.65f
+                    )
+                }
+                emit(
+                    AiStreamUpdate(
+                        partialText = res.text,
+                        isFinal = true,
+                        citations = res.citations
+                    )
+                )
+            } catch (e: TimeoutCancellationException) {
+                Log.e(TAG, "Direct Gemini REST timed out", e)
+                emit(
+                    AiStreamUpdate(
+                        partialText = "",
+                        isFinal = true,
+                        error = "Request timed out after 60 seconds. Check your connection and retry."
+                    )
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Direct Gemini REST failed", e)
+                emit(
+                    AiStreamUpdate(
+                        partialText = "",
+                        isFinal = true,
+                        error = e.localizedMessage ?: "Direct Gemini REST request failed."
+                    )
+                )
+            }
+            return@flow
+        }
+
+        // Optional Firebase AI Logic path ONLY when FirebaseApp is safely initialized
+        val fbModel = getGroundedFirebaseModelOrNull()
+        if (fbModel == null) {
+            // Silently avoid any Firebase error banner — reply politely as JARVIS with setup guidance
+            emit(
+                AiStreamUpdate(
+                    partialText = missingKeyGuidance(settings.languageMode),
+                    isFinal = true
+                )
+            )
+            return@flow
+        }
+
         val accumulated = StringBuilder()
         val citationsMap = LinkedHashMap<String, GroundingCitation>()
 
         try {
             withTimeout(AI_TIMEOUT_MS) {
-                groundedModel.generateContentStream(fullPrompt).collect { chunk ->
+                fbModel.generateContentStream(fullPrompt).collect { chunk ->
                     val chunkText = chunk.text.orEmpty()
                     if (chunkText.isNotEmpty()) {
                         accumulated.append(chunkText)
@@ -311,14 +471,24 @@ class JarvisAiEngine {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Firebase AI Logic streaming failed", e)
-            emit(
-                AiStreamUpdate(
-                    partialText = accumulated.toString(),
-                    isFinal = true,
-                    error = e.localizedMessage ?: "Firebase AI Logic request failed."
+            Log.e(TAG, "Optional Firebase AI streaming failed", e)
+            val rawMsg = e.localizedMessage.orEmpty()
+            if (rawMsg.contains("FirebaseApp", ignoreCase = true)) {
+                emit(
+                    AiStreamUpdate(
+                        partialText = missingKeyGuidance(settings.languageMode),
+                        isFinal = true
+                    )
                 )
-            )
+            } else {
+                emit(
+                    AiStreamUpdate(
+                        partialText = accumulated.toString(),
+                        isFinal = true,
+                        error = rawMsg.ifBlank { "AI request failed. Please retry." }
+                    )
+                )
+            }
         }
     }
 
@@ -332,12 +502,12 @@ class JarvisAiEngine {
             else -> "Respond concisely in the same language as the prompt (English or Bengali)."
         }
         return try {
-            val response = withTimeout(AI_TIMEOUT_MS) {
-                groundedModel.generateContent("$langNote\n\n$prompt")
-            }
-            val text = response.text?.trim()
-                ?: throw IllegalStateException("Model returned an empty response.")
-            AiResult(text = text, citations = extractCitations(response))
+            executeGeminiUnified(
+                prompt = "$langNote\n\n$prompt",
+                enableGoogleSearch = true,
+                temperature = 0.65f,
+                settings = settings
+            )
         } catch (e: TimeoutCancellationException) {
             Log.e(TAG, "Quick grounded report timed out", e)
             throw IllegalStateException("AI request timed out after 60 seconds.")
@@ -366,10 +536,13 @@ class JarvisAiEngine {
                 You are Mark-LVII Research Agent. Break down the following research topic into 3 focused investigative questions covering current facts, technical/practical insights, and future outlook. Keep output under 80 words.
                 Topic: $topic
             """.trimIndent()
-            val planResponse = withTimeout(AI_TIMEOUT_MS) {
-                visionAndCodeModel.generateContent(planPrompt)
-            }
-            val researchAngles = planResponse.text.orEmpty()
+            val planResult = executeGeminiUnified(
+                prompt = planPrompt,
+                enableGoogleSearch = false,
+                temperature = 0.4f,
+                languageMode = languageMode
+            )
+            val researchAngles = planResult.text
 
             onStageUpdate("Phase 2/3: Running live Google Search grounded analysis...")
             val synthesisPrompt = """
@@ -388,14 +561,11 @@ class JarvisAiEngine {
             """.trimIndent()
 
             onStageUpdate("Phase 3/3: Synthesizing structured Markdown report & citations...")
-            val finalResponse = withTimeout(AI_TIMEOUT_MS) {
-                groundedModel.generateContent(synthesisPrompt)
-            }
-            val reportText = finalResponse.text?.trim()
-                ?: throw IllegalStateException("Research agent returned an empty report.")
-            AiResult(
-                text = reportText,
-                citations = extractCitations(finalResponse)
+            executeGeminiUnified(
+                prompt = synthesisPrompt,
+                enableGoogleSearch = true,
+                temperature = 0.6f,
+                languageMode = languageMode
             )
         } catch (e: TimeoutCancellationException) {
             Log.e(TAG, "Deep research timed out", e)
@@ -431,12 +601,12 @@ class JarvisAiEngine {
         """.trimIndent()
 
         return try {
-            val response = withTimeout(AI_TIMEOUT_MS) {
-                visionAndCodeModel.generateContent(devPrompt)
-            }
-            val text = response.text?.trim()
-                ?: throw IllegalStateException("Dev Agent returned an empty response.")
-            AiResult(text = text)
+            executeGeminiUnified(
+                prompt = devPrompt,
+                enableGoogleSearch = false,
+                temperature = 0.4f,
+                languageMode = languageMode
+            )
         } catch (e: TimeoutCancellationException) {
             Log.e(TAG, "Dev Agent timed out", e)
             throw IllegalStateException("Dev Agent timed out after 60 seconds.")
@@ -459,17 +629,13 @@ class JarvisAiEngine {
             else -> "Match the prompt's language (Bengali or English)."
         }
         return try {
-            val response = withTimeout(AI_TIMEOUT_MS) {
-                visionAndCodeModel.generateContent(
-                    content {
-                        text("You are Mark-LVII Vision & Document Analyzer. $langNote\nTask: $prompt")
-                        bitmaps.take(4).forEach { bmp -> image(bmp) }
-                    }
-                )
-            }
-            val text = response.text?.trim()
-                ?: throw IllegalStateException("Vision Analyzer returned an empty response.")
-            AiResult(text = text)
+            executeGeminiUnified(
+                prompt = "You are Mark-LVII Vision & Document Analyzer. $langNote\nTask: $prompt",
+                bitmaps = bitmaps.take(4),
+                enableGoogleSearch = false,
+                temperature = 0.4f,
+                languageMode = languageMode
+            )
         } catch (e: TimeoutCancellationException) {
             Log.e(TAG, "Vision analysis timed out", e)
             throw IllegalStateException("Vision analysis timed out after 60 seconds.")
@@ -511,17 +677,14 @@ class JarvisAiEngine {
         """.trimIndent()
 
         return try {
-            val response = withTimeout(AI_TIMEOUT_MS) {
-                visionAndCodeModel.generateContent(
-                    content {
-                        text(prompt)
-                        image(bitmap)
-                    }
-                )
-            }
-            val raw = response.text?.trim()
-                ?: throw IllegalStateException("Gemini Vision returned an empty hologram analysis.")
-            parseHologramScanJson(raw)
+            val result = executeGeminiUnified(
+                prompt = prompt,
+                bitmaps = listOf(bitmap),
+                enableGoogleSearch = false,
+                temperature = 0.4f,
+                languageMode = languageMode
+            )
+            parseHologramScanJson(result.text)
         } catch (e: TimeoutCancellationException) {
             Log.e(TAG, "Hologram vision scan timed out", e)
             throw IllegalStateException("Hologram scan timed out after 60 seconds.")
@@ -569,17 +732,13 @@ class JarvisAiEngine {
         """.trimIndent()
 
         return try {
-            val response = withTimeout(AI_TIMEOUT_MS) {
-                visionAndCodeModel.generateContent(
-                    content {
-                        text(prompt)
-                        image(bitmap)
-                    }
-                )
-            }
-            val text = response.text?.trim()
-                ?: throw IllegalStateException("Gemini Vision returned an empty follow-up response.")
-            AiResult(text = text)
+            executeGeminiUnified(
+                prompt = prompt,
+                bitmaps = listOf(bitmap),
+                enableGoogleSearch = false,
+                temperature = 0.45f,
+                languageMode = languageMode
+            )
         } catch (e: TimeoutCancellationException) {
             Log.e(TAG, "Hologram follow-up timed out", e)
             throw IllegalStateException("Follow-up analysis timed out after 60 seconds.")
@@ -691,12 +850,12 @@ class JarvisAiEngine {
             $safeDoc
         """.trimIndent()
         return try {
-            val response = withTimeout(AI_TIMEOUT_MS) {
-                visionAndCodeModel.generateContent(fullPrompt)
-            }
-            val text = response.text?.trim()
-                ?: throw IllegalStateException("Document analysis returned an empty response.")
-            AiResult(text = text)
+            executeGeminiUnified(
+                prompt = fullPrompt,
+                enableGoogleSearch = false,
+                temperature = 0.4f,
+                languageMode = languageMode
+            )
         } catch (e: TimeoutCancellationException) {
             Log.e(TAG, "Document analysis timed out", e)
             throw IllegalStateException("Document analysis timed out after 60 seconds.")
@@ -709,9 +868,9 @@ class JarvisAiEngine {
     }
 
     /**
-     * Privacy-safe in-memory Gemini Vision mood & social context classifier (via Firebase AI Logic).
-     * Decodes temporary RAM JPEG bytes, runs structured JSON classification, and immediately
-     * recycles the temporary Bitmap and zero-fills the RAM byte array in `finally`.
+     * Privacy-safe in-memory Gemini Vision mood & social context classifier.
+     * Uses Direct Gemini REST API when a direct key is configured, optional Firebase AI Logic
+     * if initialized, or silently falls back to on-device ML Kit telemetry with zero error banners.
      */
     suspend fun analyzeStealthMoodFrame(
         jpegBytesInRam: ByteArray,
@@ -720,6 +879,23 @@ class JarvisAiEngine {
     ): MoodAnalysisResult {
         var tempBitmap: Bitmap? = null
         try {
+            // If neither Direct Gemini key nor optional Firebase is ready, fall back quietly to local ML Kit telemetry
+            if (resolveDirectGeminiKey().isBlank() && !FirebaseSafeGuard.isFirebaseAvailable()) {
+                val localMood = when {
+                    telemetry.faceCount >= 2 -> DetectedMood.SOCIAL_CONVERSATION
+                    (telemetry.primarySmileProb ?: 0f) >= 0.65f -> DetectedMood.HAPPY
+                    else -> DetectedMood.NEUTRAL_CALM
+                }
+                return MoodAnalysisResult(
+                    mood = localMood,
+                    faceCount = telemetry.faceCount,
+                    confidence = 0.7f,
+                    briefCue = "On-device ML Kit telemetry",
+                    empatheticMessageBn = "",
+                    empatheticMessageEn = ""
+                )
+            }
+
             tempBitmap = BitmapFactory.decodeByteArray(jpegBytesInRam, 0, jpegBytesInRam.size)
                 ?: throw IllegalStateException("Could not decode temporary in-memory camera frame.")
 
@@ -729,6 +905,7 @@ class JarvisAiEngine {
 
             val prompt = """
                 You are Mark-LVII (JARVIS) Stealth Mood & Empathy Vision Sensor.
+                Return ONLY a valid JSON object with keys: "mood", "confidence", "brief_cue", "empathy_bn", "empathy_en".
                 Analyze the front-camera frame to classify the user's emotional state and social context into EXACTLY ONE of:
                 1. SOCIAL_CONVERSATION — if 2+ people are visible OR the user appears to be talking/looking sideways toward another person in a real-life conversation. (Highest priority so JARVIS stays respectfully silent.)
                 2. SAD_TIRED — if the user looks visibly sad, upset, stressed, worried, exhausted, or very tired/sleepy.
@@ -748,19 +925,27 @@ class JarvisAiEngine {
                 - For SOCIAL_CONVERSATION, NEUTRAL_CALM, or HAPPY, keep empathy_bn and empathy_en empty.
             """.trimIndent()
 
-            val response = withTimeout(30_000L) {
-                moodVisionModel.generateContent(
-                    content {
-                        text(prompt)
-                        image(tempBitmap)
-                    }
-                )
-            }
+            val result = executeGeminiUnified(
+                prompt = prompt,
+                bitmaps = listOf(tempBitmap),
+                enableGoogleSearch = false,
+                responseMimeType = "application/json",
+                temperature = 0.25f,
+                timeoutMs = 30_000L,
+                languageMode = languageMode,
+                useMoodSchemaOnFirebase = true
+            )
 
-            val rawJson = response.text?.trim()
-                ?: throw IllegalStateException("Mood vision model returned empty output.")
+            val rawJson = result.text
+                .removePrefix("```json")
+                .removePrefix("```")
+                .removeSuffix("```")
+                .trim()
+            val startIdx = rawJson.indexOf('{')
+            val endIdx = rawJson.lastIndexOf('}')
+            val cleanJson = if (startIdx >= 0 && endIdx > startIdx) rawJson.substring(startIdx, endIdx + 1) else rawJson
 
-            val obj = JSONObject(rawJson)
+            val obj = JSONObject(cleanJson)
             val moodRaw = obj.optString("mood", "NEUTRAL_CALM").uppercase()
             val detectedMood = when (moodRaw) {
                 "SAD_TIRED" -> DetectedMood.SAD_TIRED
@@ -840,12 +1025,12 @@ class JarvisAiEngine {
         """.trimIndent()
 
         return try {
-            val response = withTimeout(AI_TIMEOUT_MS) {
-                visionAndCodeModel.generateContent(prompt)
-            }
-            val text = response.text?.trim()
-                ?: throw IllegalStateException("Live Screen Assistant returned an empty response.")
-            AiResult(text = text)
+            executeGeminiUnified(
+                prompt = prompt,
+                enableGoogleSearch = false,
+                temperature = 0.4f,
+                settings = settings
+            )
         } catch (e: TimeoutCancellationException) {
             Log.e(TAG, "Screen text analysis timed out", e)
             throw IllegalStateException("Screen analysis timed out. Please try again.")
@@ -883,10 +1068,14 @@ class JarvisAiEngine {
         """.trimIndent()
 
         return try {
-            val response = withTimeout(30_000L) {
-                visionAndCodeModel.generateContent(prompt)
-            }
-            val raw = response.text?.trim().orEmpty()
+            val result = executeGeminiUnified(
+                prompt = prompt,
+                enableGoogleSearch = false,
+                responseMimeType = "application/json",
+                temperature = 0.25f,
+                timeoutMs = 30_000L
+            )
+            val raw = result.text
                 .removePrefix("```json")
                 .removePrefix("```")
                 .removeSuffix("```")
@@ -946,12 +1135,20 @@ class JarvisAiEngine {
         val fallbackQuoteEn = "Small consistent steps build extraordinary momentum—make today count, Sir."
         val safeCity = city.ifBlank { "Kolkata" }
 
-        if (isOffline) {
+        if (isOffline || (resolveDirectGeminiKey().isBlank() && !FirebaseSafeGuard.isFirebaseAvailable())) {
             return MorningBriefingAddon(
                 weatherSummary = if (isBangla) {
-                    "$safeCity-এর লাইভ আবহাওয়া এখন অফলাইনে দেখা যাচ্ছে না; ইন্টারনেট চালু করলে আপডেট পাওয়া যাবে।"
+                    if (isOffline) {
+                        "$safeCity-এর লাইভ আবহাওয়া এখন অফলাইনে দেখা যাচ্ছে না; ইন্টারনেট চালু করলে আপডেট পাওয়া যাবে।"
+                    } else {
+                        "$safeCity-এর লাইভ আবহাওয়া দেখতে Control ট্যাবে আপনার Direct Gemini API Key যুক্ত করুন।"
+                    }
                 } else {
-                    "Offline mode active—live weather for $safeCity will refresh once connected."
+                    if (isOffline) {
+                        "Offline mode active—live weather for $safeCity will refresh once connected."
+                    } else {
+                        "Add your Direct Gemini API Key in Control to enable live weather briefings for $safeCity."
+                    }
                 },
                 inspiringThought = if (isBangla) fallbackQuoteBn else fallbackQuoteEn
             )
@@ -976,10 +1173,14 @@ class JarvisAiEngine {
         }
 
         return try {
-            val response = withTimeout(30_000L) {
-                groundedModel.generateContent(prompt)
-            }
-            val raw = response.text?.trim().orEmpty()
+            val result = executeGeminiUnified(
+                prompt = prompt,
+                enableGoogleSearch = true,
+                temperature = 0.5f,
+                timeoutMs = 30_000L,
+                languageMode = if (isBangla) "BN" else "EN"
+            )
+            val raw = result.text
                 .removePrefix("```json")
                 .removePrefix("```")
                 .removeSuffix("```")
@@ -997,7 +1198,7 @@ class JarvisAiEngine {
             MorningBriefingAddon(
                 weatherSummary = weather,
                 inspiringThought = quote,
-                citations = extractCitations(response)
+                citations = result.citations
             )
         } catch (e: CancellationException) {
             throw e

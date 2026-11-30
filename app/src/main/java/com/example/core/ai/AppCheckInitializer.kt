@@ -8,6 +8,7 @@ import com.google.firebase.FirebaseApp
 import com.google.firebase.appcheck.FirebaseAppCheck
 import com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory
 import com.google.firebase.appcheck.recaptcha.RecaptchaAppCheckProviderFactory
+import java.util.concurrent.atomic.AtomicBoolean
 
 private const val TAG = "AppCheckInit"
 
@@ -15,11 +16,97 @@ private const val DEBUG_TOKEN_EXTRA = "FIREBASE_APPCHECK_DEBUG_TOKEN"
 private const val DEBUG_STORE_PREFIX = "com.google.firebase.appcheck.debug.store."
 private const val DEBUG_SECRET_KEY = "com.google.firebase.appcheck.debug.DEBUG_SECRET"
 private const val RECAPTCHA_SITE_KEY_RES = "recaptcha_site_key"
+private const val GEMINI_KEY_PLACEHOLDER = "GEMINI_API_KEY_DEFAULT_VALUE"
+
+/**
+ * Central zero-crash guard for optional Firebase initialization and direct Gemini API key resolution.
+ *
+ * When the APK is built standalone (e.g., via GitHub/Codemagic without a matching
+ * google-services.json), FirebaseApp.initializeApp(context) returns null and leaves
+ * FirebaseApp.getApps(context) empty. This guard ensures we NEVER throw
+ * "Default FirebaseApp is not initialized" and silently skip optional Firebase features.
+ */
+object FirebaseSafeGuard {
+    private val initializedFlag = AtomicBoolean(false)
+
+    /**
+     * Safely checks and attempts to initialize the default FirebaseApp once.
+     * Returns true ONLY if a valid default FirebaseApp is actually initialized.
+     */
+    fun safeInitialize(context: Context): Boolean {
+        return try {
+            val appContext = context.applicationContext ?: context
+            if (FirebaseApp.getApps(appContext).isEmpty()) {
+                FirebaseApp.initializeApp(appContext)
+            }
+            val ready = FirebaseApp.getApps(appContext).isNotEmpty()
+            initializedFlag.set(ready)
+            if (!ready) {
+                Log.i(TAG, "Firebase config not present for ${appContext.packageName}; running in Direct REST mode.")
+            }
+            ready
+        } catch (t: Throwable) {
+            initializedFlag.set(false)
+            Log.i(TAG, "Optional Firebase initialization skipped safely: ${t.message}")
+            false
+        }
+    }
+
+    /**
+     * Non-throwing check for whether a default FirebaseApp is available in this process.
+     */
+    fun isFirebaseAvailable(context: Context? = null): Boolean {
+        return try {
+            if (context != null) {
+                val appContext = context.applicationContext ?: context
+                val ready = FirebaseApp.getApps(appContext).isNotEmpty()
+                initializedFlag.set(ready)
+                ready
+            } else {
+                if (!initializedFlag.get()) {
+                    return false
+                }
+                FirebaseApp.getInstance()
+                true
+            }
+        } catch (_: Throwable) {
+            initializedFlag.set(false)
+            false
+        }
+    }
+
+    /**
+     * Resolves a direct Gemini REST/Live API key without touching Firebase:
+     * 1) User-saved key from in-app Control settings (highest priority)
+     * 2) Optional build-time BuildConfig.GEMINI_API_KEY (from Secrets / Codemagic env)
+     */
+    fun resolveDirectGeminiApiKey(userSavedKey: String? = null): String {
+        val fromUser = userSavedKey?.trim().orEmpty()
+        if (fromUser.isNotBlank() && fromUser != GEMINI_KEY_PLACEHOLDER) {
+            return fromUser
+        }
+        val fromBuild = runCatching { BuildConfig.GEMINI_API_KEY.trim() }.getOrDefault("")
+        if (fromBuild.isNotBlank() && fromBuild != GEMINI_KEY_PLACEHOLDER) {
+            return fromBuild
+        }
+        return ""
+    }
+
+    /**
+     * Returns true if a build-time GEMINI_API_KEY was injected via Secrets or CI.
+     */
+    fun hasBuildConfigGeminiKey(): Boolean {
+        val fromBuild = runCatching { BuildConfig.GEMINI_API_KEY.trim() }.getOrDefault("")
+        return fromBuild.isNotBlank() && fromBuild != GEMINI_KEY_PLACEHOLDER
+    }
+}
 
 fun configureAppCheck(context: Context, intent: Intent?) {
     try {
-        if (FirebaseApp.getApps(context).isEmpty()) {
-            FirebaseApp.initializeApp(context)
+        // Safely initialize FirebaseApp first; if missing/mismatched google-services.json, skip silently!
+        if (!FirebaseSafeGuard.safeInitialize(context)) {
+            Log.i(TAG, "Skipping optional Firebase App Check — FirebaseApp is not configured in this build.")
+            return
         }
 
         if (BuildConfig.DEBUG) {
@@ -37,7 +124,7 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                     .commit()
                 Log.d(TAG, "App Check debug secret configured successfully.")
             } else {
-                Log.w(TAG, "No debug token found in Intent extra.")
+                Log.d(TAG, "No debug token found in Intent extra.")
             }
 
             FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
@@ -58,13 +145,13 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                     )
                     Log.d(TAG, "RecaptchaAppCheckProviderFactory installed.")
                 } else {
-                    Log.e(TAG, "recaptcha_site_key resource string is blank.")
+                    Log.i(TAG, "recaptcha_site_key resource string is blank; skipping App Check.")
                 }
             } else {
-                Log.e(TAG, "recaptcha_site_key string resource not found in package.")
+                Log.i(TAG, "recaptcha_site_key string resource not found; skipping App Check.")
             }
         }
-    } catch (e: Exception) {
-        Log.e(TAG, "Failed to initialize Firebase App Check", e)
+    } catch (t: Throwable) {
+        Log.i(TAG, "Optional Firebase App Check skipped safely: ${t.message}")
     }
 }

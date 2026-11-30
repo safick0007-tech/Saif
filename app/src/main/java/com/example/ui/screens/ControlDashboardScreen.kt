@@ -145,6 +145,8 @@ fun ControlDashboardScreen(
     val clipboard = LocalClipboardManager.current
     var wakeWordInput by remember(settings.wakeWord) { mutableStateOf(settings.wakeWord) }
     var cityInput by remember(settings.userCity) { mutableStateOf(settings.userCity) }
+    var geminiKeyInput by remember(settings.geminiApiKey) { mutableStateOf(settings.geminiApiKey) }
+    var geminiModelInput by remember(settings.directGeminiModel) { mutableStateOf(settings.directGeminiModel) }
     var openAiKeyInput by remember(settings.openAiApiKey) { mutableStateOf(settings.openAiApiKey) }
     var openAiModelInput by remember(settings.openAiModel) { mutableStateOf(settings.openAiModel) }
     var customExcludePkgInput by remember { mutableStateOf("") }
@@ -614,8 +616,17 @@ fun ControlDashboardScreen(
                     style = MaterialTheme.typography.labelLarge.copy(color = ArcCyanBright)
                 )
                 Spacer(Modifier.height(8.dp))
+                val resolvedDirectGeminiKey = com.example.core.ai.FirebaseSafeGuard.resolveDirectGeminiApiKey(settings.geminiApiKey)
+                val firebaseReady = com.example.core.ai.FirebaseSafeGuard.isFirebaseAvailable()
                 val modules = listOf(
-                    "Gemini 3.8 Flash (Firebase AI Logic)" to (if (settings.llmProvider == "GEMINI_FIREBASE") "ONLINE" else "STANDBY"),
+                    "Gemini AI Engine (Direct REST / Auto)" to (
+                        when {
+                            settings.llmProvider == "OPENAI_CUSTOM" && settings.openAiApiKey.isNotBlank() -> "OPENAI"
+                            resolvedDirectGeminiKey.isNotBlank() -> "DIRECT REST"
+                            firebaseReady -> "AUTO ONLINE"
+                            else -> "ADD API KEY"
+                        }
+                    ),
                     "Google Search Grounding Tool" to "ONLINE",
                     "Accessibility & Financial Safety Shield" to (if (accessibilityState.isOperational) "ENABLED" else "DISABLED"),
                     "ElevenLabs v2 & HUD Audio FX Engine" to (
@@ -797,17 +808,29 @@ fun ControlDashboardScreen(
             }
         }
 
-        // 4. Optional Custom LLM Provider (Zero-Config Gemini Default)
+        // 4. Direct Gemini REST API Key & Custom LLM Provider (No Firebase Required)
         item {
             HudGlassCard {
+                val hasDirectKey = com.example.core.ai.FirebaseSafeGuard.resolveDirectGeminiApiKey(settings.geminiApiKey).isNotBlank()
+                val hasBuildKey = com.example.core.ai.FirebaseSafeGuard.hasBuildConfigGeminiKey()
+                val isGeminiActive = settings.llmProvider != "OPENAI_CUSTOM"
+
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Default.Key, contentDescription = null, tint = JarvisGold, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("OPTIONAL CUSTOM LLM PROVIDER", style = MaterialTheme.typography.labelLarge.copy(color = JarvisGoldBright))
+                    Text("DIRECT GEMINI AI & LLM BRAIN", style = MaterialTheme.typography.labelLarge.copy(color = JarvisGoldBright))
                 }
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = "Zero-config Firebase Gemini AI works automatically with no API key. Optionally connect a custom OpenAI key below.",
+                    text = if (hasDirectKey) {
+                        if (settings.geminiApiKey.isNotBlank()) {
+                            "Direct Gemini REST & Live WebSocket active using your saved key (zero Firebase dependency)."
+                        } else {
+                            "Direct Gemini REST & Live WebSocket active using build-configured GEMINI_API_KEY."
+                        }
+                    } else {
+                        "Paste your free Gemini API key (AIza...) from Google AI Studio below so Voice, Mic, Vision & Live Soul work directly via REST on any phone without Firebase."
+                    },
                     style = MaterialTheme.typography.bodySmall.copy(color = HudTextSecondary)
                 )
                 Spacer(Modifier.height(8.dp))
@@ -815,9 +838,9 @@ fun ControlDashboardScreen(
                 Text("Primary LLM Brain", style = MaterialTheme.typography.labelMedium.copy(color = ArcCyanBright))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(
-                        selected = settings.llmProvider == "GEMINI_FIREBASE",
-                        onClick = { onUpdateSettings { it.copy(llmProvider = "GEMINI_FIREBASE") } },
-                        label = { Text("Gemini AI Logic (Auto)") }
+                        selected = isGeminiActive,
+                        onClick = { onUpdateSettings { it.copy(llmProvider = "GEMINI_DIRECT") } },
+                        label = { Text("Gemini Direct REST") }
                     )
                     FilterChip(
                         selected = settings.llmProvider == "OPENAI_CUSTOM",
@@ -826,7 +849,77 @@ fun ControlDashboardScreen(
                     )
                 }
 
-                if (settings.llmProvider == "OPENAI_CUSTOM") {
+                if (isGeminiActive) {
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = geminiKeyInput,
+                        onValueChange = { geminiKeyInput = it },
+                        label = { Text(if (hasBuildKey && geminiKeyInput.isBlank()) "Gemini API Key (Build Key Active — Override Optional)" else "Direct Gemini API Key (AIza...)") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        colors = hudTextFieldColors(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("direct_gemini_api_key_input")
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    OutlinedTextField(
+                        value = geminiModelInput,
+                        onValueChange = { geminiModelInput = it },
+                        label = { Text("Direct Gemini Model (e.g., gemini-2.5-flash)") },
+                        singleLine = true,
+                        colors = hudTextFieldColors(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("direct_gemini_model_input")
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash").forEach { preset ->
+                            FilterChip(
+                                selected = geminiModelInput.trim().equals(preset, ignoreCase = true),
+                                onClick = { geminiModelInput = preset },
+                                label = { Text(preset.removePrefix("gemini-")) }
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                onUpdateSettings {
+                                    it.copy(
+                                        llmProvider = "GEMINI_DIRECT",
+                                        geminiApiKey = geminiKeyInput.trim(),
+                                        directGeminiModel = geminiModelInput.trim().ifBlank { "gemini-2.5-flash" }
+                                    )
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = ArcCyan, contentColor = HudDeepSpace),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("save_direct_gemini_key_button")
+                        ) {
+                            Icon(Icons.Default.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Save Gemini Key", fontWeight = FontWeight.Bold)
+                        }
+                        if (settings.geminiApiKey.isNotBlank()) {
+                            OutlinedButton(
+                                onClick = {
+                                    geminiKeyInput = ""
+                                    onUpdateSettings { it.copy(geminiApiKey = "") }
+                                },
+                                modifier = Modifier.testTag("clear_direct_gemini_key_button")
+                            ) {
+                                Text("Clear", color = JarvisGoldBright)
+                            }
+                        }
+                    }
+                } else {
                     Spacer(Modifier.height(6.dp))
                     OutlinedTextField(
                         value = openAiKeyInput,

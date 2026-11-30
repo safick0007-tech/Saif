@@ -866,7 +866,8 @@ fun ControlDashboardScreen(
                     OutlinedTextField(
                         value = geminiModelInput,
                         onValueChange = { geminiModelInput = it },
-                        label = { Text("Direct Gemini Model (e.g., gemini-2.5-flash)") },
+                        label = { Text("Gemini Model Name (default: gemini-3.8-flash)") },
+                        placeholder = { Text("gemini-3.8-flash") },
                         singleLine = true,
                         colors = hudTextFieldColors(),
                         modifier = Modifier
@@ -875,9 +876,9 @@ fun ControlDashboardScreen(
                     )
                     Spacer(Modifier.height(6.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf("gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash").forEach { preset ->
+                        listOf("gemini-3.8-flash", "gemini-2.5-flash", "gemini-2.5-pro").forEach { preset ->
                             FilterChip(
-                                selected = geminiModelInput.trim().equals(preset, ignoreCase = true),
+                                selected = geminiModelInput.trim().removePrefix("models/").equals(preset, ignoreCase = true),
                                 onClick = { geminiModelInput = preset },
                                 label = { Text(preset.removePrefix("gemini-")) }
                             )
@@ -890,11 +891,15 @@ fun ControlDashboardScreen(
                     ) {
                         Button(
                             onClick = {
+                                val normalizedModel = geminiModelInput.trim()
+                                    .removePrefix("models/")
+                                    .ifBlank { "gemini-3.8-flash" }
+                                geminiModelInput = normalizedModel
                                 onUpdateSettings {
                                     it.copy(
                                         llmProvider = "GEMINI_DIRECT",
                                         geminiApiKey = geminiKeyInput.trim(),
-                                        directGeminiModel = geminiModelInput.trim().ifBlank { "gemini-2.5-flash" }
+                                        directGeminiModel = normalizedModel
                                     )
                                 }
                             },
@@ -905,7 +910,7 @@ fun ControlDashboardScreen(
                         ) {
                             Icon(Icons.Default.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Save Gemini Key", fontWeight = FontWeight.Bold)
+                            Text("Save Key & Model", fontWeight = FontWeight.Bold)
                         }
                         if (settings.geminiApiKey.isNotBlank()) {
                             OutlinedButton(

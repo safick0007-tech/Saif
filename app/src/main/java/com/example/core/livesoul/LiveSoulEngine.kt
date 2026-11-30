@@ -313,20 +313,20 @@ class LiveSoulEngine(
         return try {
             DirectGeminiLiveSession.connect(
                 apiKey = apiKey,
-                modelName = FALLBACK_LIVE_MODEL,
+                modelName = PRIMARY_LIVE_MODEL,
                 voiceName = voiceName,
                 systemPrompt = systemPrompt,
                 timeoutMs = CONNECT_TIMEOUT_MS
             )
         } catch (primaryErr: Exception) {
             if (primaryErr is CancellationException) throw primaryErr
-            Log.w(TAG, "Direct Live primary ($FALLBACK_LIVE_MODEL) failed, retrying with $PRIMARY_LIVE_MODEL", primaryErr)
+            Log.w(TAG, "Direct Live primary ($PRIMARY_LIVE_MODEL) failed, retrying with $FALLBACK_LIVE_MODEL", primaryErr)
             _state.update {
                 it.copy(statusDetail = "Switching to alternate Direct Live audio model...")
             }
             DirectGeminiLiveSession.connect(
                 apiKey = apiKey,
-                modelName = PRIMARY_LIVE_MODEL,
+                modelName = FALLBACK_LIVE_MODEL,
                 voiceName = voiceName,
                 systemPrompt = systemPrompt,
                 timeoutMs = CONNECT_TIMEOUT_MS

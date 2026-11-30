@@ -17,7 +17,8 @@ import java.io.ByteArrayOutputStream
 
 private const val REST_TAG = "DirectGeminiRest"
 private const val GEMINI_REST_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
-private val FALLBACK_DIRECT_MODELS = listOf("gemini-2.5-flash", "gemini-2.0-flash")
+private const val DEFAULT_DIRECT_GEMINI_MODEL = "gemini-3.8-flash"
+private val FALLBACK_DIRECT_MODELS = listOf("gemini-3.8-flash")
 
 /**
  * Standalone Direct Gemini REST API client (generativelanguage.googleapis.com).
@@ -42,11 +43,20 @@ class DirectGeminiRestClient(
         val cleanKey = apiKey.trim()
         require(cleanKey.isNotBlank()) { "Gemini API key is missing." }
 
+        val normalizedInput = model.trim()
+            .removePrefix("models/")
+            .let { raw ->
+                when {
+                    raw.isBlank() -> DEFAULT_DIRECT_GEMINI_MODEL
+                    raw.equals("gemini-2.0-flash", ignoreCase = true) -> DEFAULT_DIRECT_GEMINI_MODEL
+                    else -> raw
+                }
+            }
+
         val candidateModels = buildList {
-            val primary = model.trim().ifBlank { "gemini-2.5-flash" }
-            add(primary)
+            add(normalizedInput)
             FALLBACK_DIRECT_MODELS.forEach { fb ->
-                if (!fb.equals(primary, ignoreCase = true)) add(fb)
+                if (!fb.equals(normalizedInput, ignoreCase = true)) add(fb)
             }
         }
 

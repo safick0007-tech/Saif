@@ -34,7 +34,7 @@ import java.util.concurrent.atomic.AtomicReference
 
 private const val TAG = "JarvisAiEngine"
 private const val DEFAULT_MODEL = "gemini-3.8-flash"
-private const val DEFAULT_DIRECT_MODEL = "gemini-2.5-flash"
+private const val DEFAULT_DIRECT_MODEL = "gemini-3.8-flash"
 private const val AI_TIMEOUT_MS = 60_000L
 
 data class AiStreamUpdate(

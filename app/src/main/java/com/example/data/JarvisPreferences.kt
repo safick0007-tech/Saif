@@ -93,7 +93,11 @@ class JarvisPreferences(private val context: Context) {
             llmProvider = prefs[Keys.LLM_PROVIDER] ?: "GEMINI_DIRECT",
             ttsProvider = prefs[Keys.TTS_PROVIDER] ?: "ELEVENLABS_CUSTOM",
             geminiApiKey = prefs[Keys.GEMINI_API_KEY] ?: "",
-            directGeminiModel = prefs[Keys.DIRECT_GEMINI_MODEL]?.takeIf { it.isNotBlank() } ?: "gemini-2.5-flash",
+            directGeminiModel = prefs[Keys.DIRECT_GEMINI_MODEL]
+                ?.trim()
+                ?.removePrefix("models/")
+                ?.takeIf { it.isNotBlank() && !it.equals("gemini-2.0-flash", ignoreCase = true) }
+                ?: "gemini-3.8-flash",
             openAiApiKey = prefs[Keys.OPENAI_API_KEY] ?: "",
             openAiModel = prefs[Keys.OPENAI_MODEL] ?: "gpt-4o-mini",
             elevenLabsApiKey = prefs[Keys.ELEVENLABS_API_KEY] ?: "",
@@ -143,7 +147,11 @@ class JarvisPreferences(private val context: Context) {
             prefs[Keys.LLM_PROVIDER] = updated.llmProvider
             prefs[Keys.TTS_PROVIDER] = updated.ttsProvider
             prefs[Keys.GEMINI_API_KEY] = updated.geminiApiKey.trim()
-            prefs[Keys.DIRECT_GEMINI_MODEL] = updated.directGeminiModel.trim().ifBlank { "gemini-2.5-flash" }
+            prefs[Keys.DIRECT_GEMINI_MODEL] = updated.directGeminiModel
+                .trim()
+                .removePrefix("models/")
+                .takeIf { it.isNotBlank() && !it.equals("gemini-2.0-flash", ignoreCase = true) }
+                ?: "gemini-3.8-flash"
             prefs[Keys.OPENAI_API_KEY] = updated.openAiApiKey.trim()
             prefs[Keys.OPENAI_MODEL] = updated.openAiModel.ifBlank { "gpt-4o-mini" }
             prefs[Keys.ELEVENLABS_API_KEY] = updated.elevenLabsApiKey.trim()

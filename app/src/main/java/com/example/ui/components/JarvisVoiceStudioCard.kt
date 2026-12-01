@@ -49,6 +49,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import com.example.core.voice.EdgeTtsClient
 import com.example.core.voice.ElevenLabsTtsClient
 import com.example.core.voice.JarvisVoicePreset
 import com.example.data.AssistantSettings
@@ -81,7 +82,11 @@ fun JarvisVoiceStudioCard(
     var showApiKey by remember { mutableStateOf(false) }
 
     val activePreset = JarvisVoicePreset.fromVoiceId(settings.elevenLabsVoiceId)
-    val isElevenLabsArmed = settings.ttsProvider != "ANDROID_NATIVE" && settings.elevenLabsApiKey.isNotBlank()
+    val isEdgeBanglaSelected = settings.ttsProvider == EdgeTtsClient.PROVIDER_EDGE_BANGLA_NEURAL
+    val isAndroidNativeSelected = settings.ttsProvider == "ANDROID_NATIVE"
+    val isElevenLabsSelected = !isEdgeBanglaSelected && !isAndroidNativeSelected
+    val isElevenLabsArmed = isElevenLabsSelected && settings.elevenLabsApiKey.isNotBlank()
+    val edgeVoiceProfile = EdgeTtsClient.resolveVoiceProfile(settings)
 
     HudGlassCard(accentGold = true) {
         // Header + Live Engine Mode Badge
@@ -99,24 +104,27 @@ fun JarvisVoiceStudioCard(
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = "ELEVENLABS VOICE ENGINE",
+                    text = "VOICE ENGINE STUDIO",
                     style = MaterialTheme.typography.labelLarge.copy(color = palette.accentBright)
                 )
             }
+            val badgeActive = isEdgeBanglaSelected || isElevenLabsArmed
             Surface(
                 shape = RoundedCornerShape(10.dp),
-                color = if (isElevenLabsArmed) palette.statusActive.copy(alpha = 0.2f) else palette.primary.copy(alpha = 0.16f),
-                border = BorderStroke(1.dp, if (isElevenLabsArmed) palette.statusActive else palette.primary),
+                color = if (badgeActive) palette.statusActive.copy(alpha = 0.2f) else palette.primary.copy(alpha = 0.16f),
+                border = BorderStroke(1.dp, if (badgeActive) palette.statusActive else palette.primary),
                 modifier = Modifier.testTag("voice_studio_engine_badge")
             ) {
                 Text(
                     text = when {
+                        isEdgeBanglaSelected -> "BANGLA NEURAL • FREE"
                         isElevenLabsArmed -> "ELEVENLABS V2"
+                        isAndroidNativeSelected -> "ANDROID TTS"
                         settings.androidTtsFallbackEnabled -> "NATIVE ENABLED"
                         else -> "KEY NEEDED (TTS OFF)"
                     },
                     style = MaterialTheme.typography.labelSmall.copy(
-                        color = if (isElevenLabsArmed) palette.statusActive else palette.primaryBright,
+                        color = if (badgeActive) palette.statusActive else palette.primaryBright,
                         fontWeight = FontWeight.Bold
                     ),
                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
@@ -126,7 +134,11 @@ fun JarvisVoiceStudioCard(
 
         Spacer(Modifier.height(6.dp))
         Text(
-            text = "Cinematic Bangla & English AI voice via ElevenLabs (${ElevenLabsTtsClient.MODEL_MULTILINGUAL_V2}) auto-synced with all 7 animated models. Built-in Android Google TTS is disabled by default.",
+            text = if (isEdgeBanglaSelected) {
+                "Free zero-API-key Indian Bangla Neural voice (${edgeVoiceProfile.voiceName}, pitch ${edgeVoiceProfile.pitch}, rate ${edgeVoiceProfile.rate}) synced with 3D lip-sync & Arc Reactor. Silent Android TTS fallback if offline."
+            } else {
+                "Choose free Indian Bangla Neural (Edge TTS), ElevenLabs (${ElevenLabsTtsClient.MODEL_MULTILINGUAL_V2}), or Android TTS — auto-synced with all 7 animated models."
+            },
             style = MaterialTheme.typography.bodySmall.copy(color = palette.textSecondary)
         )
 
@@ -150,10 +162,34 @@ fun JarvisVoiceStudioCard(
 
         Spacer(Modifier.height(10.dp))
 
-        // Provider Mode Selector
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        // Primary Voice Engine Selector: Indian Bangla Neural (Free) • ElevenLabs • Android TTS
+        Text(
+            text = "PRIMARY VOICE ENGINE",
+            style = MaterialTheme.typography.labelMedium.copy(color = ArcCyanBright)
+        )
+        Spacer(Modifier.height(4.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
             FilterChip(
-                selected = settings.ttsProvider != "ANDROID_NATIVE",
+                selected = isEdgeBanglaSelected,
+                onClick = {
+                    onUpdateSettings {
+                        it.copy(ttsProvider = EdgeTtsClient.PROVIDER_EDGE_BANGLA_NEURAL)
+                    }
+                },
+                label = { Text("Indian Bangla Neural (Free)") },
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = HudEmerald.copy(alpha = 0.24f),
+                    selectedLabelColor = HudEmerald
+                ),
+                modifier = Modifier.testTag("voice_mode_edge_bangla_chip")
+            )
+            FilterChip(
+                selected = isElevenLabsSelected,
                 onClick = {
                     onUpdateSettings {
                         it.copy(
@@ -162,7 +198,7 @@ fun JarvisVoiceStudioCard(
                         )
                     }
                 },
-                label = { Text("ElevenLabs Only (Default)") },
+                label = { Text("ElevenLabs") },
                 colors = FilterChipDefaults.filterChipColors(
                     selectedContainerColor = palette.accent.copy(alpha = 0.22f),
                     selectedLabelColor = palette.accentBright
@@ -170,22 +206,63 @@ fun JarvisVoiceStudioCard(
                 modifier = Modifier.testTag("voice_mode_elevenlabs_chip")
             )
             FilterChip(
-                selected = settings.ttsProvider == "ANDROID_NATIVE" || settings.androidTtsFallbackEnabled,
+                selected = isAndroidNativeSelected,
                 onClick = {
                     onUpdateSettings {
                         it.copy(
-                            androidTtsFallbackEnabled = !it.androidTtsFallbackEnabled,
-                            ttsProvider = "ELEVENLABS_CUSTOM"
+                            ttsProvider = "ANDROID_NATIVE",
+                            androidTtsFallbackEnabled = true
                         )
                     }
                 },
-                label = { Text(if (settings.androidTtsFallbackEnabled) "Android Fallback: ON" else "Android Fallback: OFF") },
+                label = { Text("Android TTS") },
                 colors = FilterChipDefaults.filterChipColors(
                     selectedContainerColor = palette.primary.copy(alpha = 0.22f),
                     selectedLabelColor = palette.primaryBright
                 ),
                 modifier = Modifier.testTag("voice_mode_native_chip")
             )
+        }
+
+        if (isEdgeBanglaSelected) {
+            Spacer(Modifier.height(6.dp))
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = HudEmerald.copy(alpha = 0.12f),
+                border = BorderStroke(1.dp, HudEmerald.copy(alpha = 0.65f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("edge_bangla_active_profile_banner")
+            ) {
+                Text(
+                    text = "Active Neural Voice: ${edgeVoiceProfile.voiceName} (${if (edgeVoiceProfile.isFemale) "Female Theme" else "Male Theme"}) • Pitch ${edgeVoiceProfile.pitch} • Rate ${edgeVoiceProfile.rate} • Zero API Key",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        color = HudEmerald,
+                        fontWeight = FontWeight.SemiBold
+                    ),
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                )
+            }
+        } else if (isElevenLabsSelected) {
+            Spacer(Modifier.height(4.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = settings.androidTtsFallbackEnabled,
+                    onClick = {
+                        onUpdateSettings {
+                            it.copy(androidTtsFallbackEnabled = !it.androidTtsFallbackEnabled)
+                        }
+                    },
+                    label = {
+                        Text(if (settings.androidTtsFallbackEnabled) "Android Fallback: ON" else "Android Fallback: OFF")
+                    },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = palette.primary.copy(alpha = 0.22f),
+                        selectedLabelColor = palette.primaryBright
+                    ),
+                    modifier = Modifier.testTag("voice_mode_native_fallback_chip")
+                )
+            }
         }
 
         Spacer(Modifier.height(8.dp))

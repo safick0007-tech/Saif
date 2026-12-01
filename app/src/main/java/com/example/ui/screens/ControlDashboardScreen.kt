@@ -639,9 +639,10 @@ fun ControlDashboardScreen(
                     ),
                     "Google Search Grounding Tool" to "ONLINE",
                     "Accessibility & Financial Safety Shield" to (if (accessibilityState.isOperational) "ENABLED" else "DISABLED"),
-                    "ElevenLabs v2 & HUD Audio FX Engine" to (
+                    "Voice Engine (Edge Bangla / ElevenLabs / HUD FX)" to (
                         when {
                             !settings.ttsEnabled -> "MUTED"
+                            settings.ttsProvider == com.example.core.voice.EdgeTtsClient.PROVIDER_EDGE_BANGLA_NEURAL -> "EDGE BANGLA"
                             settings.ttsProvider != "ANDROID_NATIVE" && settings.elevenLabsApiKey.isNotBlank() -> "ELEVENLABS"
                             else -> "NATIVE"
                         }

@@ -50,6 +50,7 @@ class VoiceEngine(
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val elevenLabsClient = ElevenLabsTtsClient()
+    private val edgeTtsClient = EdgeTtsClient()
     private val audioFxController = JarvisAudioFxController()
 
     private var speechRecognizer: SpeechRecognizer? = null
@@ -102,6 +103,10 @@ class VoiceEngine(
 
     private fun buildIdleStatusSummary(settings: AssistantSettings): String {
         val fxTag = if (settings.cinematicFilterEnabled) "HUD FX ON" else "HUD FX OFF"
+        if (settings.ttsProvider == EdgeTtsClient.PROVIDER_EDGE_BANGLA_NEURAL) {
+            val profile = EdgeTtsClient.resolveVoiceProfile(settings)
+            return "Indian Bangla Neural (Free) • ${profile.shortName} • $fxTag"
+        }
         val resolvedId = JarvisThemeModel.resolveEffectiveVoiceId(settings)
         val preset = JarvisVoicePreset.labelFor(resolvedId)
         return when {
@@ -377,10 +382,60 @@ class VoiceEngine(
         speakJob = scope.launch {
             try {
                 val resolvedVoiceId = JarvisThemeModel.resolveEffectiveVoiceId(settingsSnapshot)
-                val useElevenLabs = settingsSnapshot.ttsProvider != "ANDROID_NATIVE" &&
+                val useEdgeBangla = settingsSnapshot.ttsProvider == EdgeTtsClient.PROVIDER_EDGE_BANGLA_NEURAL
+                val useElevenLabs = !useEdgeBangla &&
+                    settingsSnapshot.ttsProvider != "ANDROID_NATIVE" &&
                     settingsSnapshot.elevenLabsApiKey.isNotBlank()
                 val allowNativeFallback = settingsSnapshot.ttsProvider == "ANDROID_NATIVE" ||
                     settingsSnapshot.androidTtsFallbackEnabled
+
+                if (useEdgeBangla) {
+                    val profile = EdgeTtsClient.resolveVoiceProfile(settingsSnapshot)
+                    _ttsEngineStatus.value = "Indian Bangla Neural • ${profile.shortName}..."
+
+                    when (
+                        val result = edgeTtsClient.synthesizeToFile(
+                            context = context,
+                            settings = settingsSnapshot,
+                            text = cleanText
+                        )
+                    ) {
+                        is EdgeTtsSynthesisResult.Success -> {
+                            val started = playAudioFileWithFx(
+                                audioFile = result.audioFile,
+                                settings = settingsSnapshot,
+                                statusLabel = result.voiceLabel,
+                                wavEnvelope = null,
+                                onPlaybackFailed = { _ ->
+                                    scope.launch {
+                                        speakNativeAndroidTts(
+                                            cleanText = cleanText,
+                                            settings = settingsSnapshot,
+                                            fallbackReason = "Indian Bangla Neural (Offline Fallback • Android TTS)"
+                                        )
+                                    }
+                                }
+                            )
+                            if (started) return@launch
+                            speakNativeAndroidTts(
+                                cleanText = cleanText,
+                                settings = settingsSnapshot,
+                                fallbackReason = "Indian Bangla Neural (Fallback • Android TTS)"
+                            )
+                        }
+
+                        is EdgeTtsSynthesisResult.NetworkError -> {
+                            // Silent fallback to Android Google TTS when Edge Neural network request fails
+                            Log.w(TAG, "Edge Bangla Neural network fallback: ${result.reason}")
+                            speakNativeAndroidTts(
+                                cleanText = cleanText,
+                                settings = settingsSnapshot,
+                                fallbackReason = "Offline Fallback • Android TTS"
+                            )
+                        }
+                    }
+                    return@launch
+                }
 
                 if (useElevenLabs) {
                     val presetName = JarvisVoicePreset.labelFor(resolvedVoiceId)
@@ -476,7 +531,10 @@ class VoiceEngine(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (settingsSnapshot.androidTtsFallbackEnabled || settingsSnapshot.ttsProvider == "ANDROID_NATIVE") {
+                if (settingsSnapshot.ttsProvider == EdgeTtsClient.PROVIDER_EDGE_BANGLA_NEURAL ||
+                    settingsSnapshot.androidTtsFallbackEnabled ||
+                    settingsSnapshot.ttsProvider == "ANDROID_NATIVE"
+                ) {
                     Log.w(TAG, "Speech pipeline recovered via direct native TTS fallback", e)
                     speakNativeDirect(cleanText, settingsSnapshot, "Recovered via Native TTS")
                 } else {

@@ -34,7 +34,7 @@ import java.util.concurrent.atomic.AtomicReference
 
 private const val TAG = "JarvisAiEngine"
 private const val DEFAULT_MODEL = "gemini-3.8-flash"
-private const val DEFAULT_DIRECT_MODEL = "gemini-2.5-flash"
+private const val DEFAULT_DIRECT_MODEL = "gemini-3.8-flash"
 private const val AI_TIMEOUT_MS = 60_000L
 
 data class AiStreamUpdate(
@@ -109,6 +109,26 @@ class JarvisAiEngine {
         runtimeGeminiApiKey.set(settings.geminiApiKey.trim())
         runtimeDirectModel.set(
             settings.directGeminiModel.trim().removePrefix("models/").trim().ifBlank { DEFAULT_DIRECT_MODEL }
+        )
+    }
+
+    fun preloadPermanentKey(apiKey: String, modelName: String) {
+        if (apiKey.isNotBlank()) {
+            runtimeGeminiApiKey.set(apiKey.trim())
+        }
+        val cleanModel = modelName.trim().removePrefix("models/").trim()
+        if (cleanModel.isNotBlank()) {
+            runtimeDirectModel.set(cleanModel)
+        }
+    }
+
+    suspend fun verifyDirectGeminiKey(
+        apiKey: String,
+        modelName: String
+    ): GeminiKeyVerificationResult {
+        return directGeminiClient.verifyApiKey(
+            apiKey = apiKey.trim(),
+            model = modelName.trim().removePrefix("models/").trim().ifBlank { DEFAULT_DIRECT_MODEL }
         )
     }
 

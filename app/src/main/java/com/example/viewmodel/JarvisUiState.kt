@@ -249,3 +249,11 @@ data class DeviceHubState(
     val isLoadingFlight: Boolean = false,
     val hubError: String? = null
 )
+
+data class GeminiKeyVerifyUiState(
+    val isVerifying: Boolean = false,
+    val isVerified: Boolean = false,
+    val statusMessage: String = "",
+    val isError: Boolean = false
+)
+

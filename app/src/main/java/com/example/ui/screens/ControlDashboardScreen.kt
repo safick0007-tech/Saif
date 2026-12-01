@@ -24,9 +24,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.BatteryChargingFull
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.OpenInNew
@@ -37,6 +39,7 @@ import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -98,6 +101,7 @@ import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.LocalJarvisPalette
 import com.example.ui.theme.OrbitronFamily
 import com.example.viewmodel.CommunicationPermissionsState
+import com.example.viewmodel.GeminiKeyVerifyUiState
 
 @Composable
 fun ControlDashboardScreen(
@@ -117,7 +121,10 @@ fun ControlDashboardScreen(
     routineCount: Int,
     pluginCount: Int,
     logCount: Int,
+    geminiKeyVerifyState: GeminiKeyVerifyUiState,
     onUpdateSettings: ((AssistantSettings) -> AssistantSettings) -> Unit,
+    onSaveAndVerifyGeminiKey: (String, String) -> Unit,
+    onClearGeminiKey: () -> Unit,
     onToggleLockScreenMode: (Boolean) -> Unit,
     onToggleMoodSensor: (Boolean) -> Unit,
     onToggleNotificationReader: (Boolean) -> Unit,
@@ -618,10 +625,13 @@ fun ControlDashboardScreen(
                 Spacer(Modifier.height(8.dp))
                 val resolvedDirectGeminiKey = com.example.core.ai.FirebaseSafeGuard.resolveDirectGeminiApiKey(settings.geminiApiKey)
                 val firebaseReady = com.example.core.ai.FirebaseSafeGuard.isFirebaseAvailable()
+                val isGeminiVerified = geminiKeyVerifyState.isVerified ||
+                    (settings.geminiKeyVerified && resolvedDirectGeminiKey.isNotBlank())
                 val modules = listOf(
-                    "Gemini AI Engine (Direct REST / Auto)" to (
+                    "Gemini AI Engine (3.8 Flash & Live)" to (
                         when {
                             settings.llmProvider == "OPENAI_CUSTOM" && settings.openAiApiKey.isNotBlank() -> "OPENAI"
+                            isGeminiVerified -> "VERIFIED • 3.8"
                             resolvedDirectGeminiKey.isNotBlank() -> "DIRECT REST"
                             firebaseReady -> "AUTO ONLINE"
                             else -> "ADD API KEY"
@@ -850,6 +860,70 @@ fun ControlDashboardScreen(
                 }
 
                 if (isGeminiActive) {
+                    val isKeyVerified = geminiKeyVerifyState.isVerified ||
+                        (settings.geminiKeyVerified && settings.geminiApiKey.isNotBlank())
+
+                    if (isKeyVerified) {
+                        Spacer(Modifier.height(8.dp))
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = HudEmerald.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, HudEmerald.copy(alpha = 0.72f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("gemini_key_verified_badge")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.CheckCircle,
+                                    contentDescription = "Gemini key verified",
+                                    tint = HudEmerald,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = geminiKeyVerifyState.statusMessage.ifBlank {
+                                        "Verified — Key is valid. Live voice is available (Gemini 3.8 Live)"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        color = HudEmerald,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                )
+                            }
+                        }
+                    } else if (geminiKeyVerifyState.isError && geminiKeyVerifyState.statusMessage.isNotBlank()) {
+                        Spacer(Modifier.height(8.dp))
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = HudCrimsonAlert.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, HudCrimsonAlert.copy(alpha = 0.7f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("gemini_key_error_badge")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.ErrorOutline,
+                                    contentDescription = "Gemini key verification error",
+                                    tint = HudCrimsonAlert,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = geminiKeyVerifyState.statusMessage,
+                                    style = MaterialTheme.typography.labelSmall.copy(color = HudCrimsonAlert)
+                                )
+                            }
+                        }
+                    }
+
                     Spacer(Modifier.height(8.dp))
                     OutlinedTextField(
                         value = geminiKeyInput,
@@ -866,8 +940,8 @@ fun ControlDashboardScreen(
                     OutlinedTextField(
                         value = geminiModelInput,
                         onValueChange = { geminiModelInput = it },
-                        label = { Text("Gemini Model Name (default: gemini-2.5-flash)") },
-                        placeholder = { Text("gemini-2.5-flash") },
+                        label = { Text("Gemini Model Name (default: gemini-3.8-flash)") },
+                        placeholder = { Text("gemini-3.8-flash") },
                         singleLine = true,
                         colors = hudTextFieldColors(),
                         modifier = Modifier
@@ -876,7 +950,7 @@ fun ControlDashboardScreen(
                     )
                     Spacer(Modifier.height(6.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.8-flash").forEach { preset ->
+                        listOf("gemini-3.8-flash", "gemini-2.5-flash-lite", "gemini-2.5-flash").forEach { preset ->
                             FilterChip(
                                 selected = geminiModelInput.trim().removePrefix("models/").trim().equals(preset, ignoreCase = true),
                                 onClick = { geminiModelInput = preset },
@@ -894,32 +968,39 @@ fun ControlDashboardScreen(
                                 val normalizedModel = geminiModelInput.trim()
                                     .removePrefix("models/")
                                     .trim()
-                                    .ifBlank { "gemini-2.5-flash" }
+                                    .ifBlank { "gemini-3.8-flash" }
+                                val cleanKey = geminiKeyInput.trim()
                                 geminiModelInput = normalizedModel
-                                geminiKeyInput = geminiKeyInput.trim()
-                                onUpdateSettings {
-                                    it.copy(
-                                        llmProvider = "GEMINI_DIRECT",
-                                        geminiApiKey = geminiKeyInput.trim(),
-                                        directGeminiModel = normalizedModel
-                                    )
-                                }
+                                geminiKeyInput = cleanKey
+                                onSaveAndVerifyGeminiKey(cleanKey, normalizedModel)
                             },
+                            enabled = !geminiKeyVerifyState.isVerifying,
                             colors = ButtonDefaults.buttonColors(containerColor = ArcCyan, contentColor = HudDeepSpace),
                             modifier = Modifier
                                 .weight(1f)
                                 .testTag("save_direct_gemini_key_button")
                         ) {
-                            Icon(Icons.Default.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Save Key & Model", fontWeight = FontWeight.Bold)
+                            if (geminiKeyVerifyState.isVerifying) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = HudDeepSpace
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text("Verifying...", fontWeight = FontWeight.Bold)
+                            } else {
+                                Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Save & Verify Gemini Key", fontWeight = FontWeight.Bold)
+                            }
                         }
                         if (settings.geminiApiKey.isNotBlank()) {
                             OutlinedButton(
                                 onClick = {
                                     geminiKeyInput = ""
-                                    onUpdateSettings { it.copy(geminiApiKey = "") }
+                                    onClearGeminiKey()
                                 },
+                                enabled = !geminiKeyVerifyState.isVerifying,
                                 modifier = Modifier.testTag("clear_direct_gemini_key_button")
                             ) {
                                 Text("Clear", color = JarvisGoldBright)

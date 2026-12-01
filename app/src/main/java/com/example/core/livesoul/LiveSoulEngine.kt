@@ -58,7 +58,8 @@ private const val INPUT_SAMPLE_RATE = 16_000
 private const val OUTPUT_SAMPLE_RATE = 24_000
 private const val CONNECT_TIMEOUT_MS = 25_000L
 
-// Latest Gemini Developer API Live native-audio models (zero manual API key via Firebase AI Logic)
+// Gemini 3.8 Live WebSocket models (primary) with seamless native-audio fallback chain
+private const val GEMINI_38_LIVE_MODEL = "gemini-3.8-flash-live-preview"
 private const val PRIMARY_LIVE_MODEL = "gemini-3.1-flash-live-preview"
 private const val FALLBACK_LIVE_MODEL = "gemini-2.5-flash-native-audio-preview-12-2025"
 
@@ -159,13 +160,15 @@ class LiveSoulEngine(
             return
         }
 
-        val resolvedApiKey = FirebaseSafeGuard.resolveDirectGeminiApiKey(directGeminiApiKey)
+        val savedOrPassedKey = directGeminiApiKey.trim()
+            .ifBlank { com.example.data.PermanentKeyStore.getGeminiApiKey(context) }
+        val resolvedApiKey = FirebaseSafeGuard.resolveDirectGeminiApiKey(savedOrPassedKey)
         val canUseFirebase = FirebaseSafeGuard.isFirebaseAvailable(context)
         if (resolvedApiKey.isBlank() && !canUseFirebase) {
             val hint = if (languageMode == "BN" || languageMode == "AUTO") {
                 "Live Soul চালু করতে Control ট্যাবে গিয়ে Direct Gemini API Key যুক্ত করুন।"
             } else {
-                "Add your Direct Gemini API Key in Control → LLM Brain to activate Live Soul Mode."
+                "Add your Direct Gemini API Key in Control → LLM Brain to activate Gemini 3.8 Live."
             }
             _state.update {
                 it.copy(
@@ -194,9 +197,9 @@ class LiveSoulEngine(
             ambientPianoEnabled = ambientPianoEnabled,
             moodContext = moodContext,
             statusDetail = if (moodContext == DetectedMood.SAD_TIRED) {
-                "Connecting empathetic Live Soul ($resolvedVoice)..."
+                "Connecting empathetic Gemini 3.8 Live ($resolvedVoice)..."
             } else {
-                "Connecting Gemini Live Native Audio ($resolvedVoice)..."
+                "Connecting Gemini 3.8 Live Audio ($resolvedVoice)..."
             }
         )
 
@@ -310,28 +313,34 @@ class LiveSoulEngine(
         voiceName: String,
         systemPrompt: String
     ): DirectGeminiLiveSession {
-        return try {
-            DirectGeminiLiveSession.connect(
-                apiKey = apiKey,
-                modelName = PRIMARY_LIVE_MODEL,
-                voiceName = voiceName,
-                systemPrompt = systemPrompt,
-                timeoutMs = CONNECT_TIMEOUT_MS
-            )
-        } catch (primaryErr: Exception) {
-            if (primaryErr is CancellationException) throw primaryErr
-            Log.w(TAG, "Direct Live primary ($PRIMARY_LIVE_MODEL) failed, retrying with $FALLBACK_LIVE_MODEL", primaryErr)
-            _state.update {
-                it.copy(statusDetail = "Switching to alternate Direct Live audio model...")
+        val liveModels = listOf(
+            GEMINI_38_LIVE_MODEL,
+            PRIMARY_LIVE_MODEL,
+            FALLBACK_LIVE_MODEL
+        )
+        var lastErr: Exception? = null
+        for ((index, modelName) in liveModels.withIndex()) {
+            try {
+                if (index > 0) {
+                    _state.update {
+                        it.copy(statusDetail = "Connecting Gemini Live channel ($modelName)...")
+                    }
+                }
+                return DirectGeminiLiveSession.connect(
+                    apiKey = apiKey,
+                    modelName = modelName,
+                    voiceName = voiceName,
+                    systemPrompt = systemPrompt,
+                    timeoutMs = CONNECT_TIMEOUT_MS
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (err: Exception) {
+                lastErr = err
+                Log.w(TAG, "Direct Live model ($modelName) failed: ${err.message}")
             }
-            DirectGeminiLiveSession.connect(
-                apiKey = apiKey,
-                modelName = FALLBACK_LIVE_MODEL,
-                voiceName = voiceName,
-                systemPrompt = systemPrompt,
-                timeoutMs = CONNECT_TIMEOUT_MS
-            )
         }
+        throw lastErr ?: IllegalStateException("Could not connect to Gemini 3.8 Live WebSocket.")
     }
 
     private suspend fun connectWithModelFallback(

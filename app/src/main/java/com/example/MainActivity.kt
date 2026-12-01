@@ -134,6 +134,7 @@ private fun MarkLviiApp(
     val lockScreenState by viewModel.lockScreenState.collectAsStateWithLifecycle()
     val notificationReaderState by viewModel.notificationReaderState.collectAsStateWithLifecycle()
     val scheduledPhotoJobs by viewModel.scheduledPhotoJobs.collectAsStateWithLifecycle()
+    val geminiKeyVerifyState by viewModel.geminiKeyVerifyState.collectAsStateWithLifecycle()
 
     // Automatic runtime READ_CONTACTS request when user issues a WhatsApp command before granting Contacts
     val contactsPermissionLauncher = rememberLauncherForActivityResult(
@@ -473,7 +474,12 @@ private fun MarkLviiApp(
                                 routineCount = routines.size,
                                 pluginCount = plugins.size,
                                 logCount = actionLogs.size,
+                                geminiKeyVerifyState = geminiKeyVerifyState,
                                 onUpdateSettings = { viewModel.updateSettings(it) },
+                                onSaveAndVerifyGeminiKey = { key, model ->
+                                    viewModel.saveAndVerifyGeminiKey(key, model)
+                                },
+                                onClearGeminiKey = { viewModel.clearGeminiKey() },
                                 onToggleLockScreenMode = { viewModel.toggleLockScreenListening(it) },
                                 onToggleMoodSensor = { viewModel.toggleMoodSensor(it) },
                                 onToggleNotificationReader = { viewModel.toggleSmartNotificationReader(it) },

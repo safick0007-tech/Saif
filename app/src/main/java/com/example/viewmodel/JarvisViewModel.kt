@@ -20,6 +20,8 @@ import com.example.core.accessibility.AccessibilityShieldUiState
 import com.example.core.accessibility.JarvisAccessibilityBridge
 import com.example.core.accessibility.SafeGestureDirection
 import com.example.core.accessibility.SafeGlobalAction
+import com.example.core.ai.DirectGeminiRestClient
+import com.example.core.ai.GeminiKeyVerificationResult
 import com.example.core.ai.JarvisAiEngine
 import com.example.core.ai.ScreenAssistMode
 import com.example.core.ai.TranslatorLanguagePair
@@ -67,6 +69,7 @@ import com.example.data.JarvisRepository
 import com.example.data.MemoryCategory
 import com.example.data.MemoryEntryEntity
 import com.example.data.MessageRole
+import com.example.data.PermanentKeyStore
 import com.example.data.PluginActionType
 import com.example.data.PluginCommandEntity
 import com.example.data.ReminderEntity
@@ -128,10 +131,19 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
     )
 
+    private val initialPermanentKey: String = PermanentKeyStore.getGeminiApiKey(appContext)
+    private val initialPermanentModel: String = PermanentKeyStore.getDirectGeminiModel(appContext)
+    private val initialPermanentVerified: Boolean =
+        PermanentKeyStore.isGeminiKeyVerified(appContext) && initialPermanentKey.isNotBlank()
+
     val settings: StateFlow<AssistantSettings> = repository.settings.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000),
-        initialValue = AssistantSettings()
+        initialValue = AssistantSettings(
+            geminiApiKey = initialPermanentKey,
+            directGeminiModel = initialPermanentModel,
+            geminiKeyVerified = initialPermanentVerified
+        )
     )
 
     val messages: StateFlow<List<ChatMessageEntity>> = repository.messages.stateIn(
@@ -196,6 +208,20 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _deviceHubState = MutableStateFlow(DeviceHubState())
     val deviceHubState: StateFlow<DeviceHubState> = _deviceHubState.asStateFlow()
+
+    private val _geminiKeyVerifyState = MutableStateFlow(
+        if (initialPermanentVerified) {
+            GeminiKeyVerifyUiState(
+                isVerifying = false,
+                isVerified = true,
+                statusMessage = "Verified — Key is valid. Live voice is available (Gemini 3.8 Live)",
+                isError = false
+            )
+        } else {
+            GeminiKeyVerifyUiState()
+        }
+    )
+    val geminiKeyVerifyState: StateFlow<GeminiKeyVerifyUiState> = _geminiKeyVerifyState.asStateFlow()
 
     private val _pendingConfirmation = MutableStateFlow<PendingConfirmation?>(null)
     val pendingConfirmation: StateFlow<PendingConfirmation?> = _pendingConfirmation.asStateFlow()
@@ -278,6 +304,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     )
 
     init {
+        aiEngine.preloadPermanentKey(initialPermanentKey, initialPermanentModel)
         ReminderScheduler.ensureChannel(appContext)
         JarvisAccessibilityBridge.refreshSystemEnabledStatus(appContext)
         LockScreenListeningBridge.refreshSystemChecks(appContext)
@@ -2908,6 +2935,131 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             repository.updateSettings(transform)
         }
+    }
+
+    fun saveAndVerifyGeminiKey(rawApiKey: String, rawModelName: String) {
+        val cleanKey = rawApiKey.trim()
+        val cleanModel = rawModelName.trim()
+            .removePrefix("models/")
+            .trim()
+            .ifBlank { DirectGeminiRestClient.DEFAULT_DIRECT_GEMINI_MODEL }
+
+        // Save permanently immediately so the key is never lost across restarts/updates
+        PermanentKeyStore.saveGeminiConfig(
+            context = appContext,
+            apiKey = cleanKey,
+            modelName = cleanModel,
+            verified = false
+        )
+        aiEngine.preloadPermanentKey(cleanKey, cleanModel)
+
+        if (cleanKey.isBlank()) {
+            viewModelScope.launch {
+                repository.updateSettings {
+                    it.copy(
+                        llmProvider = "GEMINI_DIRECT",
+                        geminiApiKey = "",
+                        directGeminiModel = cleanModel,
+                        geminiKeyVerified = false
+                    )
+                }
+            }
+            _geminiKeyVerifyState.value = GeminiKeyVerifyUiState(
+                isVerifying = false,
+                isVerified = false,
+                statusMessage = "Please enter a Gemini API key (AIza...) before verifying.",
+                isError = true
+            )
+            return
+        }
+
+        _geminiKeyVerifyState.value = GeminiKeyVerifyUiState(
+            isVerifying = true,
+            isVerified = false,
+            statusMessage = "Verifying key with Gemini 3.8...",
+            isError = false
+        )
+
+        viewModelScope.launch {
+            repository.updateSettings {
+                it.copy(
+                    llmProvider = "GEMINI_DIRECT",
+                    geminiApiKey = cleanKey,
+                    directGeminiModel = cleanModel,
+                    geminiKeyVerified = false
+                )
+            }
+
+            when (val result = aiEngine.verifyDirectGeminiKey(cleanKey, cleanModel)) {
+                is GeminiKeyVerificationResult.Valid -> {
+                    PermanentKeyStore.saveGeminiConfig(
+                        context = appContext,
+                        apiKey = cleanKey,
+                        modelName = cleanModel,
+                        verified = true
+                    )
+                    repository.updateSettings {
+                        it.copy(
+                            llmProvider = "GEMINI_DIRECT",
+                            geminiApiKey = cleanKey,
+                            directGeminiModel = cleanModel,
+                            geminiKeyVerified = true
+                        )
+                    }
+                    _geminiKeyVerifyState.value = GeminiKeyVerifyUiState(
+                        isVerifying = false,
+                        isVerified = true,
+                        statusMessage = result.badgeText,
+                        isError = false
+                    )
+                    showToast("Gemini key saved & verified permanently.")
+                }
+
+                is GeminiKeyVerificationResult.Invalid -> {
+                    PermanentKeyStore.saveGeminiConfig(
+                        context = appContext,
+                        apiKey = cleanKey,
+                        modelName = cleanModel,
+                        verified = false
+                    )
+                    repository.updateSettings {
+                        it.copy(
+                            llmProvider = "GEMINI_DIRECT",
+                            geminiApiKey = cleanKey,
+                            directGeminiModel = cleanModel,
+                            geminiKeyVerified = false
+                        )
+                    }
+                    _geminiKeyVerifyState.value = GeminiKeyVerifyUiState(
+                        isVerifying = false,
+                        isVerified = false,
+                        statusMessage = result.reason,
+                        isError = true
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearGeminiKey() {
+        val currentModel = settings.value.directGeminiModel.ifBlank { DirectGeminiRestClient.DEFAULT_DIRECT_GEMINI_MODEL }
+        PermanentKeyStore.saveGeminiConfig(
+            context = appContext,
+            apiKey = "",
+            modelName = currentModel,
+            verified = false
+        )
+        aiEngine.preloadPermanentKey("", currentModel)
+        _geminiKeyVerifyState.value = GeminiKeyVerifyUiState()
+        viewModelScope.launch {
+            repository.updateSettings {
+                it.copy(
+                    geminiApiKey = "",
+                    geminiKeyVerified = false
+                )
+            }
+        }
+        showToast("Gemini API key cleared.")
     }
 
     fun requestClearChatHistory() {

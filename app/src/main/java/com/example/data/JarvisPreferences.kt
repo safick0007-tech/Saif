@@ -45,6 +45,7 @@ class JarvisPreferences(private val context: Context) {
         val TTS_PROVIDER = stringPreferencesKey("tts_provider")
         val GEMINI_API_KEY = stringPreferencesKey("gemini_api_key")
         val DIRECT_GEMINI_MODEL = stringPreferencesKey("direct_gemini_model")
+        val GEMINI_KEY_VERIFIED = booleanPreferencesKey("gemini_key_verified")
         val OPENAI_API_KEY = stringPreferencesKey("openai_api_key")
         val OPENAI_MODEL = stringPreferencesKey("openai_model")
         val ELEVENLABS_API_KEY = stringPreferencesKey("elevenlabs_api_key")
@@ -92,13 +93,16 @@ class JarvisPreferences(private val context: Context) {
             userCity = prefs[Keys.USER_CITY] ?: "Bongaon",
             llmProvider = prefs[Keys.LLM_PROVIDER] ?: "GEMINI_DIRECT",
             ttsProvider = prefs[Keys.TTS_PROVIDER] ?: "ELEVENLABS_CUSTOM",
-            geminiApiKey = (prefs[Keys.GEMINI_API_KEY] ?: "").trim(),
+            geminiApiKey = (prefs[Keys.GEMINI_API_KEY] ?: "").trim()
+                .ifBlank { PermanentKeyStore.getGeminiApiKey(context) },
             directGeminiModel = prefs[Keys.DIRECT_GEMINI_MODEL]
                 ?.trim()
                 ?.removePrefix("models/")
                 ?.trim()
                 ?.takeIf { it.isNotBlank() && !it.equals("gemini-2.0-flash", ignoreCase = true) }
-                ?: "gemini-2.5-flash",
+                ?: PermanentKeyStore.getDirectGeminiModel(context),
+            geminiKeyVerified = (prefs[Keys.GEMINI_KEY_VERIFIED] ?: PermanentKeyStore.isGeminiKeyVerified(context)) &&
+                ((prefs[Keys.GEMINI_API_KEY] ?: "").trim().ifBlank { PermanentKeyStore.getGeminiApiKey(context) }).isNotBlank(),
             openAiApiKey = prefs[Keys.OPENAI_API_KEY] ?: "",
             openAiModel = prefs[Keys.OPENAI_MODEL] ?: "gpt-4o-mini",
             elevenLabsApiKey = prefs[Keys.ELEVENLABS_API_KEY] ?: "",
@@ -147,13 +151,23 @@ class JarvisPreferences(private val context: Context) {
             prefs[Keys.USER_CITY] = updated.userCity.ifBlank { "Bongaon" }
             prefs[Keys.LLM_PROVIDER] = updated.llmProvider
             prefs[Keys.TTS_PROVIDER] = updated.ttsProvider
-            prefs[Keys.GEMINI_API_KEY] = updated.geminiApiKey.trim()
-            prefs[Keys.DIRECT_GEMINI_MODEL] = updated.directGeminiModel
+            val cleanGeminiKey = updated.geminiApiKey.trim()
+            val cleanGeminiModel = updated.directGeminiModel
                 .trim()
                 .removePrefix("models/")
                 .trim()
                 .takeIf { it.isNotBlank() && !it.equals("gemini-2.0-flash", ignoreCase = true) }
-                ?: "gemini-2.5-flash"
+                ?: "gemini-3.8-flash"
+            val effectiveVerified = updated.geminiKeyVerified && cleanGeminiKey.isNotBlank()
+            prefs[Keys.GEMINI_API_KEY] = cleanGeminiKey
+            prefs[Keys.DIRECT_GEMINI_MODEL] = cleanGeminiModel
+            prefs[Keys.GEMINI_KEY_VERIFIED] = effectiveVerified
+            PermanentKeyStore.saveGeminiConfig(
+                context = context,
+                apiKey = cleanGeminiKey,
+                modelName = cleanGeminiModel,
+                verified = effectiveVerified
+            )
             prefs[Keys.OPENAI_API_KEY] = updated.openAiApiKey.trim()
             prefs[Keys.OPENAI_MODEL] = updated.openAiModel.ifBlank { "gpt-4o-mini" }
             prefs[Keys.ELEVENLABS_API_KEY] = updated.elevenLabsApiKey.trim()

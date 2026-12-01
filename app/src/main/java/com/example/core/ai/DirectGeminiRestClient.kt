@@ -21,11 +21,23 @@ import java.util.concurrent.atomic.AtomicLong
 
 private const val REST_TAG = "DirectGeminiRest"
 private const val GEMINI_REST_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
-private const val DEFAULT_DIRECT_GEMINI_MODEL = "gemini-2.5-flash"
+private const val DEFAULT_DIRECT_GEMINI_MODEL = "gemini-3.8-flash"
 private const val RATE_LIMIT_FALLBACK_MODEL = "gemini-2.5-flash-lite"
-private const val NOT_FOUND_FALLBACK_MODEL = "gemini-3.8-flash"
+private const val NOT_FOUND_FALLBACK_MODEL = "gemini-2.5-flash"
 private const val MIN_REQUEST_INTERVAL_MS = 2_000L
 private const val RATE_LIMIT_RETRY_DELAY_MS = 3_000L
+
+sealed class GeminiKeyVerificationResult {
+    data class Valid(
+        val modelName: String,
+        val badgeText: String = "Verified — Key is valid. Live voice is available (Gemini 3.8 Live)"
+    ) : GeminiKeyVerificationResult()
+
+    data class Invalid(
+        val httpCode: Int,
+        val reason: String
+    ) : GeminiKeyVerificationResult()
+}
 
 /**
  * Standalone Direct Gemini REST API client (generativelanguage.googleapis.com).
@@ -41,8 +53,69 @@ private const val RATE_LIMIT_RETRY_DELAY_MS = 3_000L
 class DirectGeminiRestClient(
     private val httpClient: OkHttpClient
 ) {
+    companion object {
+        const val DEFAULT_DIRECT_GEMINI_MODEL = "gemini-3.8-flash"
+    }
+
     private val debounceMutex = Mutex()
     private val lastRequestTimestampMs = AtomicLong(0L)
+
+    /**
+     * Single lightweight metadata call (`GET /v1beta/models/{model}`) to verify the Gemini API key
+     * without consuming text-generation tokens or triggering rate limits.
+     */
+    suspend fun verifyApiKey(
+        apiKey: String,
+        model: String = DEFAULT_DIRECT_GEMINI_MODEL
+    ): GeminiKeyVerificationResult = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isBlank()) {
+            return@withContext GeminiKeyVerificationResult.Invalid(0, "Please enter a Gemini API key first.")
+        }
+        val normalizedModel = normalizeModelName(model)
+
+        try {
+            val modelUrl = "$GEMINI_REST_BASE/$normalizedModel?key=$cleanKey"
+            val req = Request.Builder().url(modelUrl).get().build()
+            httpClient.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (resp.isSuccessful) {
+                    return@withContext GeminiKeyVerificationResult.Valid(modelName = normalizedModel)
+                }
+                if (resp.code == 400 || resp.code == 401 || resp.code == 403) {
+                    val msg = extractApiErrorMessage(raw)
+                    return@withContext GeminiKeyVerificationResult.Invalid(
+                        resp.code,
+                        "HTTP ${resp.code}: Invalid API key ($msg)"
+                    )
+                }
+                // If specific model returned 404, verify the key itself via lightweight models list
+                if (resp.code == 404) {
+                    val listReq = Request.Builder()
+                        .url("$GEMINI_REST_BASE?pageSize=1&key=$cleanKey")
+                        .get()
+                        .build()
+                    httpClient.newCall(listReq).execute().use { listResp ->
+                        val listRaw = listResp.body?.string().orEmpty()
+                        return@withContext if (listResp.isSuccessful) {
+                            GeminiKeyVerificationResult.Valid(modelName = normalizedModel)
+                        } else {
+                            GeminiKeyVerificationResult.Invalid(
+                                listResp.code,
+                                "HTTP ${listResp.code}: ${extractApiErrorMessage(listRaw)}"
+                            )
+                        }
+                    }
+                }
+                val errMsg = extractApiErrorMessage(raw)
+                return@withContext GeminiKeyVerificationResult.Invalid(resp.code, "HTTP ${resp.code}: $errMsg")
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            GeminiKeyVerificationResult.Invalid(0, "Network error: ${e.localizedMessage ?: "Check internet connection"}")
+        }
+    }
 
     suspend fun generateContent(
         apiKey: String,

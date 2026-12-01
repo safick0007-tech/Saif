@@ -219,8 +219,9 @@ data class AssistantSettings(
     val userCity: String = "Bongaon",
     val llmProvider: String = "GEMINI_DIRECT", // GEMINI_DIRECT (Direct REST / Auto), GEMINI_FIREBASE, or OPENAI_CUSTOM
     val ttsProvider: String = "ELEVENLABS_CUSTOM", // ELEVENLABS_CUSTOM (auto-fallback) or ANDROID_NATIVE
-    val geminiApiKey: String = "", // Direct Gemini API key (works with zero Firebase dependency)
-    val directGeminiModel: String = "gemini-2.5-flash", // Direct Gemini REST model (auto-fallback to gemini-2.5-flash-lite on 429)
+    val geminiApiKey: String = "", // Direct Gemini API key (permanently stored, zero Firebase dependency)
+    val directGeminiModel: String = "gemini-3.8-flash", // Primary chat model (auto-fallback to gemini-2.5-flash-lite on 429)
+    val geminiKeyVerified: Boolean = false, // Persisted green "Verified" badge status for Gemini key
     val openAiApiKey: String = "",
     val openAiModel: String = "gpt-4o-mini",
     val elevenLabsApiKey: String = "",

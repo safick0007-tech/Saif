@@ -34,7 +34,7 @@ import java.util.concurrent.atomic.AtomicReference
 
 private const val TAG = "JarvisAiEngine"
 private const val DEFAULT_MODEL = "gemini-3.8-flash"
-private const val DEFAULT_DIRECT_MODEL = "gemini-3.8-flash"
+private const val DEFAULT_DIRECT_MODEL = "gemini-2.5-flash"
 private const val AI_TIMEOUT_MS = 60_000L
 
 data class AiStreamUpdate(
@@ -107,18 +107,21 @@ class JarvisAiEngine {
 
     fun updateRuntimeConfig(settings: AssistantSettings) {
         runtimeGeminiApiKey.set(settings.geminiApiKey.trim())
-        runtimeDirectModel.set(settings.directGeminiModel.trim().ifBlank { DEFAULT_DIRECT_MODEL })
+        runtimeDirectModel.set(
+            settings.directGeminiModel.trim().removePrefix("models/").trim().ifBlank { DEFAULT_DIRECT_MODEL }
+        )
     }
 
     private fun resolveDirectGeminiKey(settings: AssistantSettings? = null): String {
         val candidate = settings?.geminiApiKey?.trim()?.takeIf { it.isNotBlank() }
-            ?: runtimeGeminiApiKey.get()
-        return FirebaseSafeGuard.resolveDirectGeminiApiKey(candidate)
+            ?: runtimeGeminiApiKey.get().trim()
+        return FirebaseSafeGuard.resolveDirectGeminiApiKey(candidate).trim()
     }
 
     private fun resolveDirectModel(settings: AssistantSettings? = null): String {
-        return settings?.directGeminiModel?.trim()?.takeIf { it.isNotBlank() }
-            ?: runtimeDirectModel.get().ifBlank { DEFAULT_DIRECT_MODEL }
+        val raw = settings?.directGeminiModel?.trim()?.takeIf { it.isNotBlank() }
+            ?: runtimeDirectModel.get().trim()
+        return raw.removePrefix("models/").trim().ifBlank { DEFAULT_DIRECT_MODEL }
     }
 
     private fun missingKeyGuidance(languageMode: String): String {
@@ -262,7 +265,7 @@ class JarvisAiEngine {
             "EN" -> "Always reply concisely in sharp, intelligent English."
             else -> "Detect the user's language automatically: if the user writes or speaks in Bengali (বাংলা) or Banglish, respond naturally in Bengali (বাংলা); if in English, respond in English."
         }
-        val rankedMemories = selectRelevantMemories(memories, userPrompt, limit = 24)
+        val rankedMemories = selectRelevantMemories(memories, userPrompt, limit = 12)
         val dateFmt = java.text.SimpleDateFormat("d MMM yyyy", java.util.Locale.US)
         val memoryBlock = if (rankedMemories.isEmpty()) {
             "No stored user memories yet."
@@ -347,8 +350,9 @@ class JarvisAiEngine {
         }
 
         // Primary Gemini path: Direct Gemini REST API (zero Firebase dependency)
-        val recentContext = history.takeLast(8).joinToString("\n") {
-            "${it.role}: ${it.content.take(400)}"
+        // Compact last 6 turns to minimize token usage and keep free-tier API quotas smooth all day
+        val recentContext = history.takeLast(6).joinToString("\n") {
+            "${it.role}: ${it.content.take(260)}"
         }
         val fullPrompt = buildString {
             append(systemPrompt)

@@ -234,6 +234,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     private var isFlashlightHoldingCamera: Boolean = false
     @Volatile
     private var isAwaitingNotificationVoiceReply: Boolean = false
+    @Volatile
+    private var lastCommandProcessedAtMs: Long = 0L
+    @Volatile
+    private var lastCommandNormalized: String = ""
 
     private val inAppCallMonitor = AudioConflictMonitor(
         context = appContext,
@@ -398,7 +402,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             voiceEngine.currentSpokenText.collect { spoken ->
                 if (spoken.isNotBlank()) {
-                    _hudState.update { it.copy(spokenCaptionText = spoken) }
+                    _hudState.update {
+                        it.copy(
+                            spokenCaptionText = spoken,
+                            captionUpdatedAtMs = System.currentTimeMillis()
+                        )
+                    }
                 }
             }
         }
@@ -1503,6 +1512,17 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         val trimmed = rawInput.trim()
         if (trimmed.isBlank()) return
 
+        // 2-second smart debounce against rapid/duplicate triggers (especially in HANDS-FREE mode)
+        val nowMs = System.currentTimeMillis()
+        val normalized = trimmed.lowercase(java.util.Locale.ROOT)
+        val elapsedSinceLast = nowMs - lastCommandProcessedAtMs
+        if (elapsedSinceLast < 2_000L && (fromVoice || normalized == lastCommandNormalized)) {
+            Log.d(TAG, "Debounced rapid/duplicate command within 2s cooldown: $trimmed")
+            return
+        }
+        lastCommandProcessedAtMs = nowMs
+        lastCommandNormalized = normalized
+
         // Support voice/text selection when multiple WhatsApp contacts matched
         val activeChoice = _pendingWhatsAppChoice.value
         if (activeChoice != null) {
@@ -2198,7 +2218,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     activeTaskLabel = taskLabel
                 )
             }
-            val history = repository.getRecentMessages(10)
+            val history = repository.getRecentMessages(6)
             val mems = repository.getAllMemoriesOnce()
             val curSettings = settings.value
             val telemetry = _hudState.value.telemetry.toPromptSummary()
@@ -2224,26 +2244,32 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     _hudState.update {
                         it.copy(
                             streamingReply = update.partialText,
-                            streamingCitations = update.citations
+                            streamingCitations = update.citations,
+                            spokenCaptionText = if (update.partialText.isNotBlank()) update.partialText else it.spokenCaptionText,
+                            captionUpdatedAtMs = if (update.partialText.isNotBlank()) System.currentTimeMillis() else it.captionUpdatedAtMs
                         )
                     }
                 } else {
+                    val finalText = update.partialText
+                    // Display Gemini response on the HUD curved captions IMMEDIATELY without waiting for audio generation
                     _hudState.update {
                         it.copy(
                             isAiThinking = false,
                             streamingReply = "",
                             streamingCitations = emptyList(),
+                            spokenCaptionText = if (finalText.isNotBlank()) finalText else it.spokenCaptionText,
+                            captionUpdatedAtMs = if (finalText.isNotBlank()) System.currentTimeMillis() else it.captionUpdatedAtMs,
                             activeTaskLabel = "STANDBY // ALL SYSTEMS NOMINAL"
                         )
                     }
-                    if (update.partialText.isNotBlank()) {
+                    if (finalText.isNotBlank()) {
                         repository.addMessage(
                             role = MessageRole.JARVIS,
-                            content = update.partialText,
+                            content = finalText,
                             mode = InteractionMode.HUD,
                             citations = update.citations
                         )
-                        voiceEngine.speak(update.partialText)
+                        voiceEngine.speak(finalText)
                     }
                 }
             }
@@ -2251,6 +2277,14 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private suspend fun replyAndSpeak(text: String, citations: List<GroundingCitation> = emptyList()) {
+        if (text.isNotBlank()) {
+            _hudState.update {
+                it.copy(
+                    spokenCaptionText = text,
+                    captionUpdatedAtMs = System.currentTimeMillis()
+                )
+            }
+        }
         repository.addMessage(MessageRole.JARVIS, text, InteractionMode.HUD, citations)
         voiceEngine.speak(text)
     }

@@ -87,6 +87,11 @@ sealed class ElevenLabsSynthesisResult {
         val voiceLabel: String
     ) : ElevenLabsSynthesisResult()
 
+    data class HttpError(
+        val httpCode: Int,
+        val reason: String
+    ) : ElevenLabsSynthesisResult()
+
     data class FallbackRequired(
         val reason: String
     ) : ElevenLabsSynthesisResult()
@@ -94,7 +99,8 @@ sealed class ElevenLabsSynthesisResult {
 
 /**
  * Mark-LVII `tts_elevenlabs` REST client.
- * Uses `eleven_multilingual_v2` tuned for a calm, authoritative JARVIS cadence in both Bangla and English.
+ * Uses `eleven_multilingual_v2` tuned for a calm, authoritative JARVIS cadence in both Bangla and English,
+ * writes returned MP3 bytes to `context.cacheDir`, and reports exact non-200 HTTP errors clearly.
  */
 class ElevenLabsTtsClient {
 
@@ -109,8 +115,8 @@ class ElevenLabsTtsClient {
 
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(28, TimeUnit.SECONDS)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
             .build()
     }
@@ -127,13 +133,16 @@ class ElevenLabsTtsClient {
         }
 
         if (!isNetworkOnline(context)) {
-            return@withContext ElevenLabsSynthesisResult.FallbackRequired("Device offline — using native JARVIS voice")
+            return@withContext ElevenLabsSynthesisResult.FallbackRequired("Device offline — ElevenLabs unreachable")
         }
 
-        val resolvedVoiceId = voiceId.trim().ifBlank { JarvisVoicePreset.GEORGE_DEEP_BRITISH.voiceId }
+        val resolvedVoiceId = voiceId.trim().ifBlank { JarvisVoicePreset.CLASSIC_JARVIS_MALE.voiceId }
         val safeVoicePath = resolvedVoiceId.replace(Regex("[^A-Za-z0-9_-]"), "")
         if (safeVoicePath.isBlank()) {
-            return@withContext ElevenLabsSynthesisResult.FallbackRequired("Invalid ElevenLabs Voice ID")
+            return@withContext ElevenLabsSynthesisResult.HttpError(
+                httpCode = 404,
+                reason = "Invalid ElevenLabs Voice ID"
+            )
         }
 
         val payloadJson = JSONObject().apply {
@@ -152,29 +161,47 @@ class ElevenLabsTtsClient {
 
         val request = Request.Builder()
             .url("$BASE_URL/$safeVoicePath")
-            .addHeader("xi-api-key", cleanKey)
-            .addHeader("Content-Type", "application/json")
-            .addHeader("Accept", "audio/mpeg")
+            .header("Accept", "audio/mpeg")
+            .header("xi-api-key", cleanKey)
+            .header("Content-Type", "application/json")
             .post(payloadJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
 
         try {
             httpClient.newCall(request).execute().use { response ->
                 val code = response.code
-                if (!response.isSuccessful) {
-                    val reason = when (code) {
-                        401 -> "ElevenLabs API key unauthorized — native fallback active"
-                        402, 429 -> "ElevenLabs credits/quota limit reached — native fallback active"
-                        404 -> "ElevenLabs Voice ID not found — native fallback active"
-                        else -> "ElevenLabs HTTP $code — native fallback active"
+                if (code != 200) {
+                    val errorBody = runCatching { response.body?.string().orEmpty() }.getOrDefault("")
+                    val detailMessage = extractElevenLabsErrorDetail(errorBody)
+                    val baseLabel = when (code) {
+                        401 -> "Invalid ElevenLabs API Key"
+                        402 -> "ElevenLabs Quota / Credits Exceeded"
+                        403 -> "ElevenLabs Access Denied"
+                        404 -> "Invalid ElevenLabs Voice ID ($safeVoicePath)"
+                        422 -> "Invalid ElevenLabs TTS Request"
+                        429 -> "ElevenLabs Rate Limit / Quota Exceeded"
+                        else -> "ElevenLabs Request Failed"
                     }
-                    Log.w(TAG, "ElevenLabs synthesis unsuccessful ($code): $reason")
-                    return@withContext ElevenLabsSynthesisResult.FallbackRequired(reason)
+                    val fullReason = if (detailMessage.isNotBlank() &&
+                        !baseLabel.contains(detailMessage, ignoreCase = true)
+                    ) {
+                        "$baseLabel — $detailMessage"
+                    } else {
+                        baseLabel
+                    }
+                    Log.w(TAG, "ElevenLabs synthesis returned HTTP $code: $fullReason")
+                    return@withContext ElevenLabsSynthesisResult.HttpError(
+                        httpCode = code,
+                        reason = fullReason
+                    )
                 }
 
                 val audioBytes = response.body?.bytes()
                 if (audioBytes == null || audioBytes.size < 128) {
-                    return@withContext ElevenLabsSynthesisResult.FallbackRequired("Empty audio stream — native fallback active")
+                    return@withContext ElevenLabsSynthesisResult.HttpError(
+                        httpCode = code,
+                        reason = "ElevenLabs returned an empty audio payload"
+                    )
                 }
 
                 cleanupStaleCacheFiles(context.cacheDir)
@@ -187,11 +214,28 @@ class ElevenLabsTtsClient {
                 )
             }
         } catch (e: IOException) {
-            Log.w(TAG, "ElevenLabs network error, falling back to native TTS", e)
-            ElevenLabsSynthesisResult.FallbackRequired("Network unreachable — native fallback active")
+            Log.w(TAG, "ElevenLabs network error", e)
+            ElevenLabsSynthesisResult.FallbackRequired("ElevenLabs network error: ${e.localizedMessage ?: "Connection failed"}")
         } catch (e: Exception) {
-            Log.w(TAG, "ElevenLabs unexpected error, falling back to native TTS", e)
-            ElevenLabsSynthesisResult.FallbackRequired("ElevenLabs unavailable — native fallback active")
+            Log.w(TAG, "ElevenLabs unexpected error", e)
+            ElevenLabsSynthesisResult.FallbackRequired("ElevenLabs error: ${e.localizedMessage ?: "Unavailable"}")
+        }
+    }
+
+    private fun extractElevenLabsErrorDetail(rawBody: String): String {
+        if (rawBody.isBlank()) return ""
+        return try {
+            val root = JSONObject(rawBody)
+            val detailObj = root.optJSONObject("detail")
+            if (detailObj != null) {
+                detailObj.optString("message", "").trim()
+                    .ifBlank { detailObj.optString("status", "").trim() }
+            } else {
+                root.optString("detail", "").trim()
+                    .ifBlank { root.optString("message", "").trim() }
+            }.take(120)
+        } catch (_: Exception) {
+            rawBody.take(100).trim()
         }
     }
 

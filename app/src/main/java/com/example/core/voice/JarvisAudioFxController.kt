@@ -85,20 +85,10 @@ class JarvisAudioFxController {
             Log.w(TAG, "Equalizer effect unavailable on this device/emulator: ${err.message}")
         }
 
-        runCatching {
-            val reverb = PresetReverb(0, sessionId).apply {
-                preset = PresetReverb.PRESET_SMALLROOM
-                this.enabled = true
-            }
-            mediaPlayer.attachAuxEffect(reverb.id)
-            mediaPlayer.setAuxEffectSendLevel(0.24f)
-            presetReverb = reverb
-            reverbAttached = true
-        }.onFailure { err ->
-            Log.w(TAG, "PresetReverb unavailable on this device/emulator: ${err.message}")
-        }
-
-        return eqAttached || reverbAttached
+        // Note: PresetReverb is an auxiliary effect that requires session 0 and can mute
+        // MediaPlayer audio on MIUI/Qualcomm HALs when attached to a player sessionId.
+        // We use the safe insert Equalizer profile so ElevenLabs & MediaPlayer output is always audible.
+        return eqAttached
     }
 
     /**

@@ -29,6 +29,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.io.FileInputStream
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -399,16 +400,18 @@ class VoiceEngine(
                                 settings = settingsSnapshot,
                                 statusLabel = "ElevenLabs v2 • ${result.voiceLabel}",
                                 wavEnvelope = null,
-                                onPlaybackFailed = {
+                                onPlaybackFailed = { errDetail ->
                                     scope.launch {
                                         if (allowNativeFallback) {
                                             speakNativeAndroidTts(
                                                 cleanText = cleanText,
                                                 settings = settingsSnapshot,
-                                                fallbackReason = "Audio decode fallback — Native TTS active"
+                                                fallbackReason = "ElevenLabs playback fallback — Native TTS active"
                                             )
                                         } else {
-                                            runVisualLipSyncCadence(cleanText, "ElevenLabs playback error • Android TTS OFF")
+                                            _ttsEngineStatus.value = "ElevenLabs audio playback error"
+                                            onVoiceError("ElevenLabs audio playback failed: $errDetail")
+                                            onSpeechCompleted()
                                         }
                                     }
                                 }
@@ -421,11 +424,30 @@ class VoiceEngine(
                                     fallbackReason = "MediaPlayer fallback — Native TTS active"
                                 )
                             } else {
-                                runVisualLipSyncCadence(cleanText, "ElevenLabs playback unavailable • Android TTS OFF")
+                                _ttsEngineStatus.value = "ElevenLabs MediaPlayer setup failed"
+                                onVoiceError("ElevenLabs audio could not initialize MediaPlayer.")
+                                onSpeechCompleted()
+                            }
+                        }
+
+                        is ElevenLabsSynthesisResult.HttpError -> {
+                            val warning = "ElevenLabs HTTP ${result.httpCode}: ${result.reason}"
+                            _ttsEngineStatus.value = warning
+                            onVoiceError(warning)
+                            if (allowNativeFallback) {
+                                speakNativeAndroidTts(
+                                    cleanText = cleanText,
+                                    settings = settingsSnapshot,
+                                    fallbackReason = warning
+                                )
+                            } else {
+                                // Do NOT move lip-sync silently when ElevenLabs returns an HTTP error
+                                onSpeechCompleted()
                             }
                         }
 
                         is ElevenLabsSynthesisResult.FallbackRequired -> {
+                            _ttsEngineStatus.value = result.reason
                             if (allowNativeFallback) {
                                 speakNativeAndroidTts(
                                     cleanText = cleanText,
@@ -433,7 +455,8 @@ class VoiceEngine(
                                     fallbackReason = result.reason
                                 )
                             } else {
-                                runVisualLipSyncCadence(cleanText, "${result.reason} (Android TTS disabled)")
+                                onVoiceError(result.reason)
+                                onSpeechCompleted()
                             }
                         }
                     }
@@ -444,12 +467,11 @@ class VoiceEngine(
                         fallbackReason = null
                     )
                 } else {
-                    // Android built-in robotic TTS is disabled by default; animate live holographic lip-sync + curved captions
+                    // Android built-in TTS is disabled and no ElevenLabs key is set:
+                    // keep curved captions visible cleanly without fake silent mouth movement
                     val presetName = JarvisVoicePreset.labelFor(resolvedVoiceId)
-                    runVisualLipSyncCadence(
-                        cleanText = cleanText,
-                        statusNote = "ElevenLabs API key needed for $presetName (Android TTS OFF)"
-                    )
+                    _ttsEngineStatus.value = "ElevenLabs API key needed for $presetName (Android TTS OFF)"
+                    onSpeechCompleted()
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -458,25 +480,12 @@ class VoiceEngine(
                     Log.w(TAG, "Speech pipeline recovered via direct native TTS fallback", e)
                     speakNativeDirect(cleanText, settingsSnapshot, "Recovered via Native TTS")
                 } else {
-                    runVisualLipSyncCadence(cleanText, "ElevenLabs link interrupted (Android TTS OFF)")
+                    val errText = "ElevenLabs error: ${e.localizedMessage ?: "Audio link interrupted"}"
+                    _ttsEngineStatus.value = errText
+                    onVoiceError(errText)
+                    onSpeechCompleted()
                 }
             }
-        }
-    }
-
-    /**
-     * Drives live holographic lip-sync, jaw animation, and curved captions cadence cleanly
-     * when ElevenLabs audio is not yet configured and built-in Android TTS is kept disabled.
-     */
-    private suspend fun runVisualLipSyncCadence(cleanText: String, statusNote: String) {
-        _ttsEngineStatus.value = statusNote
-        _voiceState.value = VoiceState.SPEAKING
-        startCadenceVisemePulse()
-        val durationMs = (2_600L + cleanText.length * 52L).coerceIn(2_800L, 11_000L)
-        try {
-            delay(durationMs)
-        } finally {
-            onSpeechCompleted()
         }
     }
 
@@ -515,7 +524,7 @@ class VoiceEngine(
                     settings = settings,
                     statusLabel = engineLabel,
                     wavEnvelope = envelope,
-                    onPlaybackFailed = {
+                    onPlaybackFailed = { _ ->
                         speakNativeDirect(cleanText, settings, engineLabel)
                     }
                 )
@@ -619,7 +628,7 @@ class VoiceEngine(
         settings: AssistantSettings,
         statusLabel: String,
         wavEnvelope: Pair<FloatArray, Int>?,
-        onPlaybackFailed: () -> Unit
+        onPlaybackFailed: (String) -> Unit
     ): Boolean = withContext(Dispatchers.Main) {
         try {
             releaseMediaPlayerOnly()
@@ -628,11 +637,14 @@ class VoiceEngine(
             val player = MediaPlayer().apply {
                 setAudioAttributes(
                     AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build()
                 )
-                setDataSource(audioFile.absolutePath)
+                setVolume(1.0f, 1.0f)
+                FileInputStream(audioFile).use { fis ->
+                    setDataSource(fis.fd)
+                }
                 setOnPreparedListener { mp ->
                     val fxApplied = audioFxController.applyHelmetHudEffects(
                         mediaPlayer = mp,
@@ -643,32 +655,36 @@ class VoiceEngine(
                         settings.cinematicFilterEnabled -> " • HUD Filter Ready"
                         else -> " • Direct Audio"
                     }
-                    _ttsEngineStatus.value = "$statusLabel$fxSuffix"
-                    _voiceState.value = VoiceState.SPEAKING
 
                     val vizAttached = audioFxController.attachRealtimeVisualizer(
                         context = context,
                         audioSessionId = mp.audioSessionId
                     ) { amplitude, viseme ->
-                        _audioLevel.value = amplitude
-                        _visemeLevel.value = amplitude
-                        _visemeShape.value = viseme
+                        if (runCatching { mp.isPlaying }.getOrDefault(false)) {
+                            _audioLevel.value = amplitude
+                            _visemeLevel.value = amplitude
+                            _visemeShape.value = viseme
+                        }
                     }
 
-                    startRealtimeSyncLoop(mp, wavEnvelope, vizAttached)
+                    // Start audio FIRST; begin holographic lip-sync ONLY once MediaPlayer.start() actually begins playing
                     mp.start()
+                    _ttsEngineStatus.value = "$statusLabel$fxSuffix"
+                    _voiceState.value = VoiceState.SPEAKING
+                    startRealtimeSyncLoop(mp, wavEnvelope, vizAttached)
                 }
                 setOnCompletionListener {
+                    stopVisemePulse()
                     audioFxController.release()
                     releaseMediaPlayerOnly()
                     onSpeechCompleted()
                 }
                 setOnErrorListener { _, what, extra ->
-                    Log.w(TAG, "MediaPlayer error ($what / $extra), recovering via native TTS")
+                    Log.w(TAG, "MediaPlayer error ($what / $extra)")
+                    stopVisemePulse()
                     audioFxController.release()
                     releaseMediaPlayerOnly()
-                    stopVisemePulse()
-                    onPlaybackFailed()
+                    onPlaybackFailed("MediaPlayer error ($what / $extra)")
                     true
                 }
                 prepareAsync()
@@ -676,7 +692,8 @@ class VoiceEngine(
             mediaPlayer = player
             true
         } catch (e: Exception) {
-            Log.w(TAG, "MediaPlayer setup failed, falling back to direct TTS", e)
+            Log.w(TAG, "MediaPlayer setup failed", e)
+            stopVisemePulse()
             audioFxController.release()
             releaseMediaPlayerOnly()
             false

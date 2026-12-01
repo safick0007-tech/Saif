@@ -182,6 +182,7 @@ data class HudLiveState(
     val visemeShape: VisemeShape = VisemeShape.CLOSED,
     val partialTranscript: String = "",
     val spokenCaptionText: String = "",
+    val captionUpdatedAtMs: Long = 0L,
     val isAiThinking: Boolean = false,
     val streamingReply: String = "",
     val streamingCitations: List<GroundingCitation> = emptyList(),

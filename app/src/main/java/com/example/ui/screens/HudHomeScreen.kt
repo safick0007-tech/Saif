@@ -733,6 +733,7 @@ fun HudHomeScreen(
                                 enabled = settings.holographicArchCaptionsEnabled,
                                 fontSizeSp = settings.holographicCaptionSizeSp,
                                 hasBottomAvatar = settings.avatarMode && !settings.avatarFullFocus,
+                                captionUpdatedAtMs = hudState.captionUpdatedAtMs,
                                 modifier = Modifier.matchParentSize()
                             )
 

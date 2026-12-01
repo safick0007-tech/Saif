@@ -866,8 +866,8 @@ fun ControlDashboardScreen(
                     OutlinedTextField(
                         value = geminiModelInput,
                         onValueChange = { geminiModelInput = it },
-                        label = { Text("Gemini Model Name (default: gemini-3.8-flash)") },
-                        placeholder = { Text("gemini-3.8-flash") },
+                        label = { Text("Gemini Model Name (default: gemini-2.5-flash)") },
+                        placeholder = { Text("gemini-2.5-flash") },
                         singleLine = true,
                         colors = hudTextFieldColors(),
                         modifier = Modifier
@@ -876,9 +876,9 @@ fun ControlDashboardScreen(
                     )
                     Spacer(Modifier.height(6.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf("gemini-3.8-flash", "gemini-2.5-flash", "gemini-2.5-pro").forEach { preset ->
+                        listOf("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.8-flash").forEach { preset ->
                             FilterChip(
-                                selected = geminiModelInput.trim().removePrefix("models/").equals(preset, ignoreCase = true),
+                                selected = geminiModelInput.trim().removePrefix("models/").trim().equals(preset, ignoreCase = true),
                                 onClick = { geminiModelInput = preset },
                                 label = { Text(preset.removePrefix("gemini-")) }
                             )
@@ -893,8 +893,10 @@ fun ControlDashboardScreen(
                             onClick = {
                                 val normalizedModel = geminiModelInput.trim()
                                     .removePrefix("models/")
-                                    .ifBlank { "gemini-3.8-flash" }
+                                    .trim()
+                                    .ifBlank { "gemini-2.5-flash" }
                                 geminiModelInput = normalizedModel
+                                geminiKeyInput = geminiKeyInput.trim()
                                 onUpdateSettings {
                                     it.copy(
                                         llmProvider = "GEMINI_DIRECT",

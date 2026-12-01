@@ -92,12 +92,13 @@ class JarvisPreferences(private val context: Context) {
             userCity = prefs[Keys.USER_CITY] ?: "Bongaon",
             llmProvider = prefs[Keys.LLM_PROVIDER] ?: "GEMINI_DIRECT",
             ttsProvider = prefs[Keys.TTS_PROVIDER] ?: "ELEVENLABS_CUSTOM",
-            geminiApiKey = prefs[Keys.GEMINI_API_KEY] ?: "",
+            geminiApiKey = (prefs[Keys.GEMINI_API_KEY] ?: "").trim(),
             directGeminiModel = prefs[Keys.DIRECT_GEMINI_MODEL]
                 ?.trim()
                 ?.removePrefix("models/")
+                ?.trim()
                 ?.takeIf { it.isNotBlank() && !it.equals("gemini-2.0-flash", ignoreCase = true) }
-                ?: "gemini-3.8-flash",
+                ?: "gemini-2.5-flash",
             openAiApiKey = prefs[Keys.OPENAI_API_KEY] ?: "",
             openAiModel = prefs[Keys.OPENAI_MODEL] ?: "gpt-4o-mini",
             elevenLabsApiKey = prefs[Keys.ELEVENLABS_API_KEY] ?: "",
@@ -150,8 +151,9 @@ class JarvisPreferences(private val context: Context) {
             prefs[Keys.DIRECT_GEMINI_MODEL] = updated.directGeminiModel
                 .trim()
                 .removePrefix("models/")
+                .trim()
                 .takeIf { it.isNotBlank() && !it.equals("gemini-2.0-flash", ignoreCase = true) }
-                ?: "gemini-3.8-flash"
+                ?: "gemini-2.5-flash"
             prefs[Keys.OPENAI_API_KEY] = updated.openAiApiKey.trim()
             prefs[Keys.OPENAI_MODEL] = updated.openAiModel.ifBlank { "gpt-4o-mini" }
             prefs[Keys.ELEVENLABS_API_KEY] = updated.elevenLabsApiKey.trim()

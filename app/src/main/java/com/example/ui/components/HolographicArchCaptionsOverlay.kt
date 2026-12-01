@@ -80,6 +80,7 @@ fun HolographicArchCaptionsOverlay(
     enabled: Boolean,
     fontSizeSp: Float,
     hasBottomAvatar: Boolean,
+    captionUpdatedAtMs: Long = 0L,
     modifier: Modifier = Modifier
 ) {
     val palette = LocalJarvisPalette.current
@@ -87,19 +88,37 @@ fun HolographicArchCaptionsOverlay(
 
     var activeDisplayText by remember { mutableStateOf("") }
     var archVisible by remember { mutableStateOf(false) }
+    var hadAudioThisTurn by remember { mutableStateOf(false) }
 
-    // Keep text visible while speaking, then hold for exactly 3 seconds and smoothly fade out
-    LaunchedEffect(enabled, isSpeaking, sanitizedIncoming) {
+    // Display Gemini response text on the curved arch IMMEDIATELY upon arrival (without waiting for audio),
+    // stay visible throughout speech, and fade out smoothly 3 seconds after speaking finishes.
+    LaunchedEffect(enabled, isSpeaking, sanitizedIncoming, captionUpdatedAtMs) {
         if (!enabled) {
             archVisible = false
+            hadAudioThisTurn = false
             return@LaunchedEffect
         }
         if (isSpeaking && sanitizedIncoming.isNotBlank()) {
             activeDisplayText = sanitizedIncoming
             archVisible = true
+            hadAudioThisTurn = true
+        } else if (sanitizedIncoming.isNotBlank() && captionUpdatedAtMs > 0L) {
+            val isNewArrival = sanitizedIncoming != activeDisplayText || !hadAudioThisTurn
+            activeDisplayText = sanitizedIncoming
+            archVisible = true
+            if (hadAudioThisTurn) {
+                delay(3_000L)
+                archVisible = false
+                hadAudioThisTurn = false
+            } else if (isNewArrival) {
+                val readHoldMs = (3_800L + sanitizedIncoming.length * 36L).coerceIn(4_500L, 10_000L)
+                delay(readHoldMs)
+                archVisible = false
+            }
         } else if (!isSpeaking && archVisible) {
             delay(3_000L)
             archVisible = false
+            hadAudioThisTurn = false
         }
     }
 

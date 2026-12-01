@@ -23,9 +23,15 @@ private const val REST_TAG = "DirectGeminiRest"
 private const val GEMINI_REST_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 private const val DEFAULT_DIRECT_GEMINI_MODEL = "gemini-3.8-flash"
 private const val RATE_LIMIT_FALLBACK_MODEL = "gemini-2.5-flash-lite"
-private const val NOT_FOUND_FALLBACK_MODEL = "gemini-2.5-flash"
+private const val SECONDARY_LITE_MODEL = "gemini-3.8-flash-lite"
 private const val MIN_REQUEST_INTERVAL_MS = 2_000L
 private const val RATE_LIMIT_RETRY_DELAY_MS = 3_000L
+
+private val DEPRECATED_MODELS = setOf(
+    "gemini-2.0-flash",
+    "gemini-2.0-flash-exp",
+    "gemini-2.5-flash"
+)
 
 sealed class GeminiKeyVerificationResult {
     data class Valid(
@@ -45,20 +51,30 @@ sealed class GeminiKeyVerificationResult {
  * Features:
  * - Zero dependency on FirebaseApp or google-services.json
  * - Always trims API key and model name before every request
+ * - Auto-migrates deprecated models (`gemini-2.0-flash`, `gemini-2.5-flash`) to `gemini-3.8-flash`
  * - Built-in 2-second request debounce to prevent rapid/duplicate spam
- * - Silent HTTP 429 rate-limit recovery: waits 3 seconds and retries once,
- *   automatically falling back to `gemini-2.5-flash-lite`
- * - Supports text, multimodal images, Google Search grounding, and JSON mode
+ * - Automatically strips `google_search` grounding tool if free-tier quota rejects it (HTTP 429/400/403)
+ * - Silent HTTP 429 rate-limit recovery: waits 3 seconds and retries across available flash/lite models
+ * - Dynamic model discovery (`GET /v1beta/models`) fallback so 404 never blocks the user
  */
 class DirectGeminiRestClient(
     private val httpClient: OkHttpClient
 ) {
     companion object {
         const val DEFAULT_DIRECT_GEMINI_MODEL = "gemini-3.8-flash"
+
+        fun isDeprecatedModel(modelName: String): Boolean {
+            val cleaned = modelName.trim().removePrefix("models/").trim().lowercase()
+            return cleaned in DEPRECATED_MODELS
+        }
     }
 
     private val debounceMutex = Mutex()
     private val lastRequestTimestampMs = AtomicLong(0L)
+    @Volatile
+    private var cachedModelsKeyHash: Int = 0
+    @Volatile
+    private var cachedDiscoveredFlashModels: List<String> = emptyList()
 
     /**
      * Single lightweight metadata call (`GET /v1beta/models/{model}`) to verify the Gemini API key
@@ -169,44 +185,56 @@ class DirectGeminiRestClient(
         } catch (e: CancellationException) {
             throw e
         } catch (rateLimitErr: RateLimitException) {
-            // Silent 429 protection: wait 3 seconds, then retry once with gemini-2.5-flash-lite
-            val retryModel = if (normalizedModel.equals(RATE_LIMIT_FALLBACK_MODEL, ignoreCase = true)) {
-                RATE_LIMIT_FALLBACK_MODEL
-            } else {
-                RATE_LIMIT_FALLBACK_MODEL
-            }
-            Log.w(REST_TAG, "HTTP 429 on $normalizedModel — waiting 3s and retrying silently with $retryModel")
+            // Silent 429 recovery: wait 3 seconds, then try fallback flash-lite / discovered models WITHOUT google_search
+            Log.w(REST_TAG, "HTTP 429 on $normalizedModel — waiting 3s before silent fallback retry")
             delay(RATE_LIMIT_RETRY_DELAY_MS)
             lastRequestTimestampMs.set(System.currentTimeMillis())
 
-            return@withContext try {
-                executeWithToolFallback(
-                    apiKey = cleanKey,
-                    modelName = retryModel,
-                    partsArray = partsArray,
-                    enableGoogleSearch = enableGoogleSearch,
-                    responseMimeType = responseMimeType,
-                    temperature = temperature
-                )
-            } catch (retryNotFound: ModelNotFoundOrUnsupportedException) {
-                // If flash-lite is unavailable on this key/region, retry the primary model once after cooldown
-                executeWithToolFallback(
-                    apiKey = cleanKey,
-                    modelName = normalizedModel,
-                    partsArray = partsArray,
-                    enableGoogleSearch = enableGoogleSearch,
-                    responseMimeType = responseMimeType,
-                    temperature = temperature
-                )
-            } catch (retryRateLimit: RateLimitException) {
-                throw IllegalStateException(
-                    "Gemini API rate limit reached (HTTP 429) even after auto-retry on $retryModel. Please wait a moment and try again."
-                )
+            val discovered = discoverWorkingFlashModels(cleanKey)
+            val candidateFallbacks = buildList {
+                add(RATE_LIMIT_FALLBACK_MODEL)
+                add(SECONDARY_LITE_MODEL)
+                addAll(discovered)
+                add(normalizedModel)
+            }.distinctBy { it.lowercase() }
+                .filterNot { isDeprecatedModel(it) }
+                .take(4)
+
+            for (candidate in candidateFallbacks) {
+                try {
+                    Log.w(REST_TAG, "Retrying silently after HTTP 429 using $candidate (no search tool)")
+                    return@withContext executeSingleModelCall(
+                        apiKey = cleanKey,
+                        modelName = candidate,
+                        partsArray = partsArray,
+                        enableGoogleSearch = false,
+                        responseMimeType = responseMimeType,
+                        temperature = temperature
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: ModelNotFoundOrUnsupportedException) {
+                    Log.w(REST_TAG, "Fallback model $candidate unavailable (404), trying next")
+                } catch (e: RateLimitException) {
+                    Log.w(REST_TAG, "Fallback model $candidate also hit HTTP 429")
+                }
             }
+
+            throw IllegalStateException(
+                "Gemini ফ্রি-টিয়ার লিমিট সাময়িকভাবে পূর্ণ হয়েছে (HTTP 429)। ৩০ সেকেন্ড পরে চেষ্টা করুন অথবা সরাসরি Live Soul বাটনে কথা বলুন।"
+            )
         } catch (notFoundErr: ModelNotFoundOrUnsupportedException) {
-            // If configured model returns 404, try fallback chain cleanly without gemini-2.0-flash
-            val fallbacks = listOf(DEFAULT_DIRECT_GEMINI_MODEL, RATE_LIMIT_FALLBACK_MODEL, NOT_FOUND_FALLBACK_MODEL)
-                .filterNot { it.equals(normalizedModel, ignoreCase = true) }
+            // Configured model returned 404: discover live available models on this key & fall back cleanly
+            val discovered = discoverWorkingFlashModels(cleanKey)
+            val fallbacks = buildList {
+                add(DEFAULT_DIRECT_GEMINI_MODEL)
+                add(SECONDARY_LITE_MODEL)
+                add(RATE_LIMIT_FALLBACK_MODEL)
+                addAll(discovered)
+            }.distinctBy { it.lowercase() }
+                .filterNot { it.equals(normalizedModel, ignoreCase = true) || isDeprecatedModel(it) }
+                .take(5)
+
             var lastErr: Exception = notFoundErr
             for (fb in fallbacks) {
                 try {
@@ -225,10 +253,66 @@ class DirectGeminiRestClient(
                     lastErr = e
                 } catch (e: RateLimitException) {
                     delay(RATE_LIMIT_RETRY_DELAY_MS)
-                    lastErr = IllegalStateException("Gemini API rate limit reached (HTTP 429). Please wait a few seconds and retry.")
+                    lastErr = IllegalStateException(
+                        "Gemini ফ্রি-টিয়ার লিমিট সাময়িকভাবে পূর্ণ হয়েছে (HTTP 429)। ৩০ সেকেন্ড পরে চেষ্টা করুন অথবা Live Soul মোড ব্যবহার করুন।"
+                    )
                 }
             }
             throw lastErr
+        }
+    }
+
+    private fun discoverWorkingFlashModels(apiKey: String): List<String> {
+        val keyHash = apiKey.hashCode()
+        if (cachedModelsKeyHash == keyHash && cachedDiscoveredFlashModels.isNotEmpty()) {
+            return cachedDiscoveredFlashModels
+        }
+        return try {
+            val req = Request.Builder()
+                .url("$GEMINI_REST_BASE?pageSize=50&key=${apiKey.trim()}")
+                .get()
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return emptyList()
+                val raw = resp.body?.string().orEmpty()
+                val modelsArr = JSONObject(raw).optJSONArray("models") ?: return emptyList()
+                val found = mutableListOf<String>()
+                for (i in 0 until modelsArr.length()) {
+                    val obj = modelsArr.optJSONObject(i) ?: continue
+                    val name = obj.optString("name", "").removePrefix("models/").trim()
+                    if (name.isBlank() || isDeprecatedModel(name)) continue
+                    val lower = name.lowercase()
+                    if (!lower.contains("gemini") || !lower.contains("flash")) continue
+                    if (lower.contains("tts") || lower.contains("image") || lower.contains("embedding") || lower.contains("live") || lower.contains("native-audio")) {
+                        continue
+                    }
+                    val methods = obj.optJSONArray("supportedGenerationMethods")
+                    var supportsGenerate = false
+                    if (methods != null) {
+                        for (j in 0 until methods.length()) {
+                            if (methods.optString(j) == "generateContent") {
+                                supportsGenerate = true
+                                break
+                            }
+                        }
+                    }
+                    if (supportsGenerate) {
+                        found.add(name)
+                    }
+                }
+                val prioritized = found.sortedWith(
+                    compareByDescending<String> { it.contains("3.8") }
+                        .thenByDescending { it.contains("lite") }
+                        .thenByDescending { it.contains("3.") }
+                        .thenByDescending { it }
+                )
+                cachedModelsKeyHash = keyHash
+                cachedDiscoveredFlashModels = prioritized
+                prioritized
+            }
+        } catch (e: Exception) {
+            Log.w(REST_TAG, "Dynamic model discovery skipped: ${e.message}")
+            emptyList()
         }
     }
 
@@ -236,7 +320,7 @@ class DirectGeminiRestClient(
         val cleaned = rawModel.trim().removePrefix("models/").trim()
         return when {
             cleaned.isBlank() -> DEFAULT_DIRECT_GEMINI_MODEL
-            cleaned.equals("gemini-2.0-flash", ignoreCase = true) -> DEFAULT_DIRECT_GEMINI_MODEL
+            isDeprecatedModel(cleaned) -> DEFAULT_DIRECT_GEMINI_MODEL
             else -> cleaned
         }
     }
@@ -259,9 +343,10 @@ class DirectGeminiRestClient(
                 temperature = temperature
             )
         } catch (e: Exception) {
-            if (enableGoogleSearch && e !is RateLimitException && e !is ModelNotFoundOrUnsupportedException &&
-                e.message?.contains("google_search", ignoreCase = true) == true
-            ) {
+            // Free-tier keys frequently return HTTP 429 / 400 / 403 when Google Search grounding tool is attached.
+            // Immediately retry the SAME model WITHOUT google_search before treating it as a rate limit!
+            if (enableGoogleSearch && e !is ModelNotFoundOrUnsupportedException) {
+                Log.w(REST_TAG, "Grounded request failed on $modelName (${e.message}) — retrying cleanly without google_search tool")
                 executeSingleModelCall(
                     apiKey = apiKey,
                     modelName = modelName,

@@ -99,7 +99,9 @@ class JarvisPreferences(private val context: Context) {
                 ?.trim()
                 ?.removePrefix("models/")
                 ?.trim()
-                ?.takeIf { it.isNotBlank() && !it.equals("gemini-2.0-flash", ignoreCase = true) }
+                ?.takeIf {
+                    it.isNotBlank() && !com.example.core.ai.DirectGeminiRestClient.isDeprecatedModel(it)
+                }
                 ?: PermanentKeyStore.getDirectGeminiModel(context),
             geminiKeyVerified = (prefs[Keys.GEMINI_KEY_VERIFIED] ?: PermanentKeyStore.isGeminiKeyVerified(context)) &&
                 ((prefs[Keys.GEMINI_API_KEY] ?: "").trim().ifBlank { PermanentKeyStore.getGeminiApiKey(context) }).isNotBlank(),
@@ -156,7 +158,9 @@ class JarvisPreferences(private val context: Context) {
                 .trim()
                 .removePrefix("models/")
                 .trim()
-                .takeIf { it.isNotBlank() && !it.equals("gemini-2.0-flash", ignoreCase = true) }
+                .takeIf {
+                    it.isNotBlank() && !com.example.core.ai.DirectGeminiRestClient.isDeprecatedModel(it)
+                }
                 ?: "gemini-3.8-flash"
             val effectiveVerified = updated.geminiKeyVerified && cleanGeminiKey.isNotBlank()
             prefs[Keys.GEMINI_API_KEY] = cleanGeminiKey

@@ -141,7 +141,12 @@ class JarvisAiEngine {
     private fun resolveDirectModel(settings: AssistantSettings? = null): String {
         val raw = settings?.directGeminiModel?.trim()?.takeIf { it.isNotBlank() }
             ?: runtimeDirectModel.get().trim()
-        return raw.removePrefix("models/").trim().ifBlank { DEFAULT_DIRECT_MODEL }
+        val cleaned = raw.removePrefix("models/").trim()
+        return if (cleaned.isBlank() || DirectGeminiRestClient.isDeprecatedModel(cleaned)) {
+            DEFAULT_DIRECT_MODEL
+        } else {
+            cleaned
+        }
     }
 
     private fun missingKeyGuidance(languageMode: String): String {
@@ -340,6 +345,19 @@ class JarvisAiEngine {
         return (relevant + recent).take(limit)
     }
 
+    private fun shouldUseLiveWebSearch(userPrompt: String): Boolean {
+        val q = userPrompt.lowercase()
+        val liveKeywords = listOf(
+            "weather", "temperature", "forecast", "news", "headline", "latest",
+            "today", "current", "score", "match", "cricket", "football", "ipl",
+            "flight", "stock", "price", "gold rate", "dollar rate", "bitcoin",
+            "search", "google", "who won", "live",
+            "আবহাওয়া", "আবহাওয়া", "খবর", "নিউজ", "আজকের", "স্কোর", "খেলা",
+            "দাম", "রেট", "ফ্লাইট", "সার্চ", "গুগল"
+        )
+        return liveKeywords.any { q.contains(it) }
+    }
+
     fun streamConversation(
         userPrompt: String,
         history: List<ChatMessageEntity>,
@@ -394,7 +412,7 @@ class JarvisAiEngine {
                         apiKey = directKey,
                         model = resolveDirectModel(settings),
                         prompt = fullPrompt,
-                        enableGoogleSearch = true,
+                        enableGoogleSearch = shouldUseLiveWebSearch(userPrompt),
                         temperature = 0.65f
                     )
                 }

@@ -950,7 +950,7 @@ fun ControlDashboardScreen(
                     )
                     Spacer(Modifier.height(6.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf("gemini-3.8-flash", "gemini-2.5-flash-lite", "gemini-2.5-flash").forEach { preset ->
+                        listOf("gemini-3.8-flash", "gemini-2.5-flash-lite", "gemini-3.8-flash-lite").forEach { preset ->
                             FilterChip(
                                 selected = geminiModelInput.trim().removePrefix("models/").trim().equals(preset, ignoreCase = true),
                                 onClick = { geminiModelInput = preset },

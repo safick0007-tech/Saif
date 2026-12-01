@@ -34,7 +34,12 @@ object PermanentKeyStore {
         verified: Boolean
     ) {
         val cleanKey = apiKey.trim()
-        val cleanModel = modelName.trim().removePrefix("models/").trim().ifBlank { DEFAULT_MODEL }
+        val rawCleanModel = modelName.trim().removePrefix("models/").trim()
+        val cleanModel = if (rawCleanModel.isBlank() || com.example.core.ai.DirectGeminiRestClient.isDeprecatedModel(rawCleanModel)) {
+            DEFAULT_MODEL
+        } else {
+            rawCleanModel
+        }
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val editor = prefs.edit()
         if (cleanKey.isBlank()) {
@@ -82,7 +87,9 @@ object PermanentKeyStore {
                 ?.trim()
                 ?.removePrefix("models/")
                 ?.trim()
-                ?.takeIf { it.isNotBlank() && !it.equals("gemini-2.0-flash", ignoreCase = true) }
+                ?.takeIf {
+                    it.isNotBlank() && !com.example.core.ai.DirectGeminiRestClient.isDeprecatedModel(it)
+                }
                 ?: DEFAULT_MODEL
         } catch (_: Exception) {
             DEFAULT_MODEL

@@ -24,7 +24,9 @@ private const val GEMINI_REST_BASE = "https://generativelanguage.googleapis.com/
 private const val DEFAULT_DIRECT_GEMINI_MODEL = "gemini-3.8-flash"
 private const val RATE_LIMIT_FALLBACK_MODEL = "gemini-2.5-flash-lite"
 private const val SECONDARY_LITE_MODEL = "gemini-3.8-flash-lite"
+private const val TERTIARY_LITE_MODEL = "gemini-2.0-flash-lite"
 private const val MIN_REQUEST_INTERVAL_MS = 2_000L
+private const val SERVER_RETRY_DELAY_MS = 2_000L
 private const val RATE_LIMIT_RETRY_DELAY_MS = 3_000L
 
 private val DEPRECATED_MODELS = setOf(
@@ -140,7 +142,8 @@ class DirectGeminiRestClient(
         bitmaps: List<Bitmap> = emptyList(),
         enableGoogleSearch: Boolean = false,
         responseMimeType: String? = null,
-        temperature: Float = 0.6f
+        temperature: Float = 0.6f,
+        onStatusUpdate: ((String) -> Unit)? = null
     ): AiResult = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
         require(cleanKey.isNotBlank()) { "Gemini API key is missing." }
@@ -184,21 +187,88 @@ class DirectGeminiRestClient(
             )
         } catch (e: CancellationException) {
             throw e
+        } catch (serverErr: TransientServerException) {
+            // Silent HTTP 503/500/502/504 handling: show subtle HUD status, wait 2s and retry primary once,
+            // then walk lightweight fallback models + discovered Flash/Lite models before showing any error.
+            Log.w(REST_TAG, "HTTP ${serverErr.httpCode} on $normalizedModel — waiting 2s and retrying once")
+            onStatusUpdate?.invoke("SWITCHING SERVER...")
+            delay(SERVER_RETRY_DELAY_MS)
+            lastRequestTimestampMs.set(System.currentTimeMillis())
+
+            try {
+                return@withContext executeWithToolFallback(
+                    apiKey = cleanKey,
+                    modelName = normalizedModel,
+                    partsArray = partsArray,
+                    enableGoogleSearch = enableGoogleSearch,
+                    responseMimeType = responseMimeType,
+                    temperature = temperature
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (retryErr: Exception) {
+                if (retryErr !is TransientServerException &&
+                    retryErr !is RateLimitException &&
+                    retryErr !is ModelNotFoundOrUnsupportedException
+                ) {
+                    throw retryErr
+                }
+                Log.w(REST_TAG, "Primary retry on $normalizedModel failed (${retryErr.message}); switching to lightweight fallbacks")
+            }
+
+            onStatusUpdate?.invoke("SWITCHING SERVER...")
+            val discovered = discoverWorkingFlashModels(cleanKey)
+            val fallbackModels = buildList {
+                add(SECONDARY_LITE_MODEL)
+                add(RATE_LIMIT_FALLBACK_MODEL)
+                add(TERTIARY_LITE_MODEL)
+                addAll(discovered)
+            }.distinctBy { it.lowercase() }
+                .filterNot { it.equals(normalizedModel, ignoreCase = true) || isDeprecatedModel(it) }
+                .take(6)
+
+            for (candidate in fallbackModels) {
+                try {
+                    Log.w(REST_TAG, "Falling back after HTTP ${serverErr.httpCode} to $candidate")
+                    return@withContext executeSingleModelCall(
+                        apiKey = cleanKey,
+                        modelName = candidate,
+                        partsArray = partsArray,
+                        enableGoogleSearch = false,
+                        responseMimeType = responseMimeType,
+                        temperature = temperature
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: TransientServerException) {
+                    Log.w(REST_TAG, "Fallback model $candidate also busy (HTTP ${e.httpCode}), trying next")
+                } catch (e: RateLimitException) {
+                    Log.w(REST_TAG, "Fallback model $candidate hit HTTP 429, trying next")
+                } catch (e: ModelNotFoundOrUnsupportedException) {
+                    Log.w(REST_TAG, "Fallback model $candidate unavailable (404), trying next")
+                }
+            }
+
+            throw IllegalStateException(
+                "Gemini servers are temporarily overloaded (HTTP ${serverErr.httpCode}) across all fallback models. Please try again in a moment."
+            )
         } catch (rateLimitErr: RateLimitException) {
-            // Silent 429 recovery: wait 3 seconds, then try fallback flash-lite / discovered models WITHOUT google_search
+            // Silent 429 recovery: notify HUD, wait 3 seconds, then try lightweight + discovered models WITHOUT google_search
             Log.w(REST_TAG, "HTTP 429 on $normalizedModel — waiting 3s before silent fallback retry")
+            onStatusUpdate?.invoke("SWITCHING SERVER...")
             delay(RATE_LIMIT_RETRY_DELAY_MS)
             lastRequestTimestampMs.set(System.currentTimeMillis())
 
             val discovered = discoverWorkingFlashModels(cleanKey)
             val candidateFallbacks = buildList {
-                add(RATE_LIMIT_FALLBACK_MODEL)
                 add(SECONDARY_LITE_MODEL)
+                add(RATE_LIMIT_FALLBACK_MODEL)
+                add(TERTIARY_LITE_MODEL)
                 addAll(discovered)
                 add(normalizedModel)
             }.distinctBy { it.lowercase() }
                 .filterNot { isDeprecatedModel(it) }
-                .take(4)
+                .take(6)
 
             for (candidate in candidateFallbacks) {
                 try {
@@ -215,6 +285,8 @@ class DirectGeminiRestClient(
                     throw e
                 } catch (e: ModelNotFoundOrUnsupportedException) {
                     Log.w(REST_TAG, "Fallback model $candidate unavailable (404), trying next")
+                } catch (e: TransientServerException) {
+                    Log.w(REST_TAG, "Fallback model $candidate busy (HTTP ${e.httpCode}), trying next")
                 } catch (e: RateLimitException) {
                     Log.w(REST_TAG, "Fallback model $candidate also hit HTTP 429")
                 }
@@ -225,15 +297,17 @@ class DirectGeminiRestClient(
             )
         } catch (notFoundErr: ModelNotFoundOrUnsupportedException) {
             // Configured model returned 404: discover live available models on this key & fall back cleanly
+            onStatusUpdate?.invoke("SWITCHING SERVER...")
             val discovered = discoverWorkingFlashModels(cleanKey)
             val fallbacks = buildList {
                 add(DEFAULT_DIRECT_GEMINI_MODEL)
                 add(SECONDARY_LITE_MODEL)
                 add(RATE_LIMIT_FALLBACK_MODEL)
+                add(TERTIARY_LITE_MODEL)
                 addAll(discovered)
             }.distinctBy { it.lowercase() }
                 .filterNot { it.equals(normalizedModel, ignoreCase = true) || isDeprecatedModel(it) }
-                .take(5)
+                .take(6)
 
             var lastErr: Exception = notFoundErr
             for (fb in fallbacks) {
@@ -251,6 +325,11 @@ class DirectGeminiRestClient(
                     throw e
                 } catch (e: ModelNotFoundOrUnsupportedException) {
                     lastErr = e
+                } catch (e: TransientServerException) {
+                    Log.w(REST_TAG, "Fallback model $fb busy (HTTP ${e.httpCode}), trying next")
+                    lastErr = IllegalStateException(
+                        "Gemini servers are temporarily overloaded (HTTP ${e.httpCode}). Please try again in a moment."
+                    )
                 } catch (e: RateLimitException) {
                     delay(RATE_LIMIT_RETRY_DELAY_MS)
                     lastErr = IllegalStateException(
@@ -344,8 +423,8 @@ class DirectGeminiRestClient(
             )
         } catch (e: Exception) {
             // Free-tier keys frequently return HTTP 429 / 400 / 403 when Google Search grounding tool is attached.
-            // Immediately retry the SAME model WITHOUT google_search before treating it as a rate limit!
-            if (enableGoogleSearch && e !is ModelNotFoundOrUnsupportedException) {
+            // Immediately retry the SAME model WITHOUT google_search, while letting 404 and 5xx flow cleanly to retry/fallback.
+            if (enableGoogleSearch && e !is ModelNotFoundOrUnsupportedException && e !is TransientServerException) {
                 Log.w(REST_TAG, "Grounded request failed on $modelName (${e.message}) — retrying cleanly without google_search tool")
                 executeSingleModelCall(
                     apiKey = apiKey,
@@ -411,6 +490,14 @@ class DirectGeminiRestClient(
                 val apiMessage = extractApiErrorMessage(raw)
                 if (response.code == 429) {
                     throw RateLimitException("HTTP 429: $apiMessage")
+                }
+                if (response.code == 500 || response.code == 502 || response.code == 503 || response.code == 504 ||
+                    (response.code >= 500 && response.code < 600) ||
+                    apiMessage.contains("high demand", ignoreCase = true) ||
+                    apiMessage.contains("overloaded", ignoreCase = true) ||
+                    apiMessage.contains("service unavailable", ignoreCase = true)
+                ) {
+                    throw TransientServerException(response.code, "HTTP ${response.code}: $apiMessage")
                 }
                 if (response.code == 404 || apiMessage.contains("not found", ignoreCase = true) ||
                     apiMessage.contains("not supported", ignoreCase = true)
@@ -502,4 +589,5 @@ class DirectGeminiRestClient(
 
     private class ModelNotFoundOrUnsupportedException(message: String) : Exception(message)
     private class RateLimitException(message: String) : Exception(message)
+    private class TransientServerException(val httpCode: Int, message: String) : Exception(message)
 }

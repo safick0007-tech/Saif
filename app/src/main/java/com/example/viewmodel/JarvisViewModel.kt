@@ -318,6 +318,15 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             loadInstalledApps()
         }
 
+        // Subtly display transient server retry/fallback status (e.g., "SWITCHING SERVER...") on the HUD
+        viewModelScope.launch {
+            aiEngine.transientStatus.collect { status ->
+                if (!status.isNullOrBlank()) {
+                    _hudState.update { it.copy(activeTaskLabel = status) }
+                }
+            }
+        }
+
         // Observe Hands-Free Smart Notification Reader incoming WhatsApp/Messenger/Telegram/SMS events
         viewModelScope.launch {
             NotificationReaderBridge.incomingEvents.collect { item ->

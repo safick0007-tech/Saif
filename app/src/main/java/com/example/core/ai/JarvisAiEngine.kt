@@ -20,6 +20,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -104,6 +107,9 @@ class JarvisAiEngine {
     private val directGeminiClient by lazy {
         DirectGeminiRestClient(httpClient)
     }
+
+    private val _transientStatus = MutableStateFlow<String?>(null)
+    val transientStatus: StateFlow<String?> = _transientStatus.asStateFlow()
 
     fun updateRuntimeConfig(settings: AssistantSettings) {
         runtimeGeminiApiKey.set(settings.geminiApiKey.trim())
@@ -239,16 +245,22 @@ class JarvisAiEngine {
     ): AiResult {
         val directKey = resolveDirectGeminiKey(settings)
         if (directKey.isNotBlank()) {
-            return withTimeout(timeoutMs) {
-                directGeminiClient.generateContent(
-                    apiKey = directKey,
-                    model = resolveDirectModel(settings),
-                    prompt = prompt,
-                    bitmaps = bitmaps,
-                    enableGoogleSearch = enableGoogleSearch,
-                    responseMimeType = responseMimeType,
-                    temperature = temperature
-                )
+            _transientStatus.value = null
+            return try {
+                withTimeout(timeoutMs) {
+                    directGeminiClient.generateContent(
+                        apiKey = directKey,
+                        model = resolveDirectModel(settings),
+                        prompt = prompt,
+                        bitmaps = bitmaps,
+                        enableGoogleSearch = enableGoogleSearch,
+                        responseMimeType = responseMimeType,
+                        temperature = temperature,
+                        onStatusUpdate = { status -> _transientStatus.value = status }
+                    )
+                }
+            } finally {
+                _transientStatus.value = null
             }
         }
 
@@ -406,6 +418,7 @@ class JarvisAiEngine {
 
         val directKey = resolveDirectGeminiKey(settings)
         if (directKey.isNotBlank()) {
+            _transientStatus.value = null
             try {
                 val res = withTimeout(AI_TIMEOUT_MS) {
                     directGeminiClient.generateContent(
@@ -413,7 +426,8 @@ class JarvisAiEngine {
                         model = resolveDirectModel(settings),
                         prompt = fullPrompt,
                         enableGoogleSearch = shouldUseLiveWebSearch(userPrompt),
-                        temperature = 0.65f
+                        temperature = 0.65f,
+                        onStatusUpdate = { status -> _transientStatus.value = status }
                     )
                 }
                 emit(
@@ -443,6 +457,8 @@ class JarvisAiEngine {
                         error = e.localizedMessage ?: "Direct Gemini REST request failed."
                     )
                 )
+            } finally {
+                _transientStatus.value = null
             }
             return@flow
         }

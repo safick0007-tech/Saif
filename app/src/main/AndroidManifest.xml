@@ -126,12 +126,6 @@
         </service>
 
         <service
-            android:name=".core.voice.JarvisListeningService"
-            android:enabled="true"
-            android:exported="false"
-            android:foregroundServiceType="microphone" />
-
-        <service
             android:name=".core.scheduler.ScheduledPhotoExecutionService"
             android:enabled="true"
             android:exported="false"

@@ -23,7 +23,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
@@ -75,11 +74,10 @@ import androidx.compose.ui.unit.dp
 import com.example.core.InstalledAppItem
 import com.example.core.accessibility.AccessibilitySafetyShield
 import com.example.core.accessibility.AccessibilityShieldUiState
+import com.example.core.livesoul.LiveSoulStatus
 import com.example.core.livesoul.LiveSoulUiState
 import com.example.core.mood.MoodSensorUiState
 import com.example.core.notifications.NotificationReaderUiState
-import com.example.core.voice.BackgroundListenStatus
-import com.example.core.voice.LockScreenServiceUiState
 import com.example.data.AssistantSettings
 import com.example.ui.components.HandsFreeCommsSettingsCard
 import com.example.ui.components.HolographicCaptionsSettingsCard
@@ -112,7 +110,6 @@ import com.example.viewmodel.GeminiKeyVerifyUiState
 fun ControlDashboardScreen(
     settings: AssistantSettings,
     accessibilityState: AccessibilityShieldUiState,
-    lockScreenState: LockScreenServiceUiState,
     notificationReaderState: NotificationReaderUiState,
     hasDndPolicyAccess: Boolean,
     commsState: CommunicationPermissionsState,
@@ -130,7 +127,6 @@ fun ControlDashboardScreen(
     onUpdateSettings: ((AssistantSettings) -> AssistantSettings) -> Unit,
     onSaveAndVerifyGeminiKey: (String, String) -> Unit,
     onClearGeminiKey: () -> Unit,
-    onToggleLockScreenMode: (Boolean) -> Unit,
     onToggleMoodSensor: (Boolean) -> Unit,
     onToggleNotificationReader: (Boolean) -> Unit,
     onOpenNotificationAccessSettings: () -> Unit,
@@ -141,7 +137,6 @@ fun ControlDashboardScreen(
     onStartLiveSoul: () -> Unit,
     onStopLiveSoul: () -> Unit,
     onRefreshMoodCameraPermission: () -> Unit,
-    onOpenUnrestrictedBatterySettings: () -> Unit,
     onOpenExactAlarmSettings: () -> Unit,
     onOpenPhotoScheduler: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
@@ -227,97 +222,6 @@ fun ControlDashboardScreen(
                 onUpdateSettings = onUpdateSettings,
                 onPreviewCaption = onPreviewArchCaptions
             )
-        }
-
-        // 0B. Battery-Smart Lock-Screen Standby & Unrestricted Battery Card
-        item {
-            val lockActive = settings.lockScreenListeningEnabled || lockScreenState.isServiceRunning
-            val isUnrestricted = lockScreenState.isBatteryUnrestricted
-            HudGlassCard {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Default.BatteryChargingFull,
-                            contentDescription = null,
-                            tint = if (isUnrestricted) HudEmerald else JarvisGoldBright,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = "LOCK-SCREEN STANDBY & BATTERY",
-                            style = MaterialTheme.typography.labelLarge.copy(color = ArcCyanBright)
-                        )
-                    }
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = if (isUnrestricted) HudEmerald.copy(alpha = 0.2f) else JarvisGold.copy(alpha = 0.16f),
-                        border = BorderStroke(1.dp, if (isUnrestricted) HudEmerald else JarvisGold),
-                        modifier = Modifier.testTag("battery_optimization_status_badge")
-                    ) {
-                        Text(
-                            text = if (isUnrestricted) "UNRESTRICTED" else "OPTIMIZED",
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                color = if (isUnrestricted) HudEmerald else JarvisGoldBright,
-                                fontWeight = FontWeight.Bold
-                            ),
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                        )
-                    }
-                }
-
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    text = "Keeps '${settings.wakeWord}' listening active with screen off using a microphone Foreground Service, command-only PARTIAL_WAKE_LOCK, and automatic pause during calls or recordings.",
-                    style = MaterialTheme.typography.bodySmall.copy(color = HudTextSecondary)
-                )
-
-                Spacer(Modifier.height(6.dp))
-                SettingToggleRow(
-                    title = "Lock-Screen Wake Listening (${if (lockActive) "ON" else "OFF"})",
-                    checked = lockActive,
-                    onCheckedChange = { onToggleLockScreenMode(it) }
-                )
-
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = HudDeepSpace,
-                    border = BorderStroke(1.dp, HudBorderCyan),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        text = "STATUS: ${lockScreenState.statusMessage} • Lock-Screen Guard: Time/Weather/Q&A allowed; private apps, messages & UI clicks blocked until unlocked.",
-                        style = MaterialTheme.typography.labelSmall.copy(color = HudTextPrimary),
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                    )
-                }
-
-                Spacer(Modifier.height(10.dp))
-                Button(
-                    onClick = onOpenUnrestrictedBatterySettings,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (isUnrestricted) HudEmerald else JarvisGold,
-                        contentColor = HudDeepSpace
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("unrestricted_battery_button")
-                ) {
-                    Icon(Icons.Default.BatteryChargingFull, contentDescription = null, modifier = Modifier.size(17.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = if (isUnrestricted) {
-                            "Battery Usage: Unrestricted (Configured)"
-                        } else {
-                            "Set Battery Usage to Unrestricted"
-                        },
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-            }
         }
 
         // 0B-2. Hands-Free Voice Call Answering & WhatsApp Auto-Sender Card
@@ -657,12 +561,12 @@ fun ControlDashboardScreen(
                             else -> "ADD GEMINI KEY"
                         }
                     ),
-                    "Lock-Screen Standby Service (mic FGS)" to (
+                    "Live Soul Continuous Full-Duplex (3.8 Live)" to (
                         when {
-                            !lockScreenState.isServiceRunning && !settings.lockScreenListeningEnabled -> "OFF"
-                            lockScreenState.status == BackgroundListenStatus.PAUSED_CALL ||
-                                lockScreenState.status == BackgroundListenStatus.PAUSED_OTHER_MIC_APP -> "PAUSED"
-                            else -> "ACTIVE"
+                            liveSoulState.isActive && liveSoulState.status == LiveSoulStatus.PAUSED -> "PAUSED"
+                            liveSoulState.isActive -> "ACTIVE"
+                            settings.autoStartLiveSoulOnOpen -> "AUTO-START"
+                            else -> "READY"
                         }
                     ),
                     "Voice Call Answer (TelecomManager)" to (
@@ -704,7 +608,6 @@ fun ControlDashboardScreen(
                         }
                     ),
                     "Live Screen Assistant & Two-Way Translator" to "ONLINE",
-                    "Wake Word ('${settings.wakeWord}')" to (if (settings.handsFreeEnabled || settings.lockScreenListeningEnabled) "ARMED" else "READY"),
                     "Room Vault ($memoryCount Mem • $routineCount Rtn • $pluginCount Plg)" to "SYNCED",
                     "Security Confirmation Gate (confirm.py)" to (if (settings.confirmSensitiveActions) "ENFORCED" else "BYPASSED"),
                     "Action Audit & Undo Log ($logCount events)" to "LOGGING"

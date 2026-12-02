@@ -10,6 +10,7 @@ enum class LiveSoulStatus {
     CONNECTING,
     LISTENING,
     SPEAKING,
+    PAUSED,
     ERROR
 }
 

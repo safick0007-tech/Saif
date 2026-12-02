@@ -97,6 +97,7 @@ class JarvisAiEngine {
 
     private val runtimeGeminiApiKey = AtomicReference("")
     private val runtimeDirectModel = AtomicReference(DEFAULT_DIRECT_MODEL)
+    private val runtimeGroqApiKeys = AtomicReference("")
 
     private val httpClient by lazy {
         OkHttpClient.Builder()
@@ -118,6 +119,7 @@ class JarvisAiEngine {
 
     fun updateRuntimeConfig(settings: AssistantSettings) {
         runtimeGeminiApiKey.set(settings.geminiApiKey.trim())
+        runtimeGroqApiKeys.set(settings.groqApiKeys.trim())
         runtimeDirectModel.set(
             settings.directGeminiModel.trim().removePrefix("models/").trim().ifBlank { DEFAULT_DIRECT_MODEL }
         )
@@ -407,7 +409,8 @@ class JarvisAiEngine {
 
         // Dual-Brain Fast Chat Path: if optional Groq API key(s) are saved, use llama-3.3-70b-versatile
         // for instant text replies while sharing the exact same unified history & memory vault.
-        val groqKeys = GroqChatClient.parseApiKeys(settings.groqApiKeys)
+        val effectiveGroqKeysRaw = settings.groqApiKeys.trim().ifBlank { runtimeGroqApiKeys.get().trim() }
+        val groqKeys = GroqChatClient.parseApiKeys(effectiveGroqKeysRaw)
         val directKey = resolveDirectGeminiKey(settings)
 
         if (groqKeys.isNotEmpty()) {
@@ -415,7 +418,7 @@ class JarvisAiEngine {
             try {
                 val reply = withTimeout(AI_TIMEOUT_MS) {
                     groqChatClient.generateChatReply(
-                        rawApiKeys = settings.groqApiKeys,
+                        rawApiKeys = effectiveGroqKeysRaw,
                         systemPrompt = systemPrompt,
                         history = history,
                         userPrompt = userPrompt,
@@ -445,7 +448,7 @@ class JarvisAiEngine {
             }
         }
 
-        // Primary Gemini path: Direct Gemini REST API (zero Firebase dependency, thinkingBudget = 0)
+        // Primary Gemini path: Direct Gemini REST API (clean standard generationConfig)
         // Compact last 6 turns to minimize token usage and keep free-tier API quotas smooth all day
         val recentContext = history.takeLast(6).joinToString("\n") {
             "${it.role}: ${it.content.take(260)}"

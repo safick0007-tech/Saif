@@ -210,7 +210,7 @@ data class HudLiveState(
         get() = when {
             liveSoul.isActive && liveSoul.status == LiveSoulStatus.SPEAKING -> ReactorState.SPEAKING
             liveSoul.isActive && liveSoul.status == LiveSoulStatus.CONNECTING -> ReactorState.THINKING
-            liveSoul.isActive -> ReactorState.LISTENING
+            liveSoul.isActive && liveSoul.status == LiveSoulStatus.LISTENING -> ReactorState.LISTENING
             isAiThinking -> ReactorState.THINKING
             voiceState == VoiceState.SPEAKING -> ReactorState.SPEAKING
             voiceState == VoiceState.LISTENING -> ReactorState.LISTENING
@@ -220,11 +220,12 @@ data class HudLiveState(
 
     val isJarvisSpeakingNow: Boolean
         get() = (liveSoul.isActive && liveSoul.status == LiveSoulStatus.SPEAKING) ||
-            (!liveSoul.isActive && voiceState == VoiceState.SPEAKING)
+            ((!liveSoul.isActive || liveSoul.status == LiveSoulStatus.PAUSED) && voiceState == VoiceState.SPEAKING)
 
     val activeArchCaptionText: String
         get() = when {
-            liveSoul.isActive -> liveSoul.liveJarvisTranscript.ifBlank { spokenCaptionText }
+            liveSoul.isActive && liveSoul.status != LiveSoulStatus.PAUSED ->
+                liveSoul.liveJarvisTranscript.ifBlank { spokenCaptionText }
             spokenCaptionText.isNotBlank() -> spokenCaptionText
             else -> streamingReply
         }

@@ -33,7 +33,7 @@ class GroqChatClient(
         fun parseApiKeys(rawKeys: String): List<String> =
             rawKeys
                 .split(',', '\n', ';')
-                .map { it.trim() }
+                .map { it.trim().trim('"', '\'') }
                 .filter { it.isNotBlank() }
                 .distinct()
     }
@@ -51,6 +51,22 @@ class GroqChatClient(
         val keys = parseApiKeys(rawApiKeys)
         require(keys.isNotEmpty()) { "No Groq API keys configured." }
 
+        val cleanPrompt = userPrompt.trim()
+        val recentTurns = history
+            .filter { it.content.isNotBlank() }
+            .takeLast(6)
+            .let { list ->
+                val last = list.lastOrNull()
+                if (last != null &&
+                    last.role == MessageRole.USER.name &&
+                    last.content.trim().equals(cleanPrompt, ignoreCase = true)
+                ) {
+                    list.dropLast(1)
+                } else {
+                    list
+                }
+            }
+
         val messagesArray = JSONArray().apply {
             put(
                 JSONObject()
@@ -58,7 +74,7 @@ class GroqChatClient(
                     .put("content", systemPrompt)
             )
             // Keep the exact same compact 6-turn unified history shared with Gemini
-            history.takeLast(6).forEach { msg ->
+            recentTurns.forEach { msg ->
                 val role = if (msg.role == MessageRole.USER.name) "user" else "assistant"
                 put(
                     JSONObject()
@@ -69,7 +85,7 @@ class GroqChatClient(
             put(
                 JSONObject()
                     .put("role", "user")
-                    .put("content", userPrompt)
+                    .put("content", cleanPrompt)
             )
         }
 

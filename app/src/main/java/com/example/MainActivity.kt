@@ -131,7 +131,6 @@ private fun MarkLviiApp(
     val needsAudioPermissionPrompt by viewModel.needsAudioPermissionPrompt.collectAsStateWithLifecycle()
     val accessibilityState by viewModel.accessibilityState.collectAsStateWithLifecycle()
     val ttsEngineStatus by viewModel.ttsEngineStatus.collectAsStateWithLifecycle()
-    val lockScreenState by viewModel.lockScreenState.collectAsStateWithLifecycle()
     val notificationReaderState by viewModel.notificationReaderState.collectAsStateWithLifecycle()
     val scheduledPhotoJobs by viewModel.scheduledPhotoJobs.collectAsStateWithLifecycle()
     val geminiKeyVerifyState by viewModel.geminiKeyVerifyState.collectAsStateWithLifecycle()
@@ -160,7 +159,14 @@ private fun MarkLviiApp(
         }
     }
 
-    // Refresh permissions & bind/unbind Stealth Mood Sensor strictly on ON_RESUME / ON_PAUSE
+    // Auto-start Live Soul silently once DataStore emits saved key/settings while on HUD
+    LaunchedEffect(settings.geminiApiKey, settings.autoStartLiveSoulOnOpen, selectedTab) {
+        if (selectedTab == JarvisTab.HUD && settings.autoStartLiveSoulOnOpen) {
+            viewModel.tryAutoStartLiveSoulOnOpen()
+        }
+    }
+
+    // Refresh permissions, bind/unbind Mood Sensor & auto-pause Live Soul strictly on ON_RESUME / ON_PAUSE / ON_STOP
     val lifecycleOwner = LocalLifecycleOwner.current
     val context = LocalContext.current
     DisposableEffect(lifecycleOwner) {
@@ -168,13 +174,13 @@ private fun MarkLviiApp(
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
                     viewModel.refreshAccessibilityStatus()
-                    viewModel.refreshLockScreenAndBatteryStatus()
                     viewModel.refreshCommunicationPermissions()
                     viewModel.refreshScheduledPhotoState()
                     viewModel.refreshTacticalPermissions()
                     viewModel.attachMoodLifecycleOnResume(owner)
                 }
-                Lifecycle.Event.ON_PAUSE -> {
+                Lifecycle.Event.ON_PAUSE,
+                Lifecycle.Event.ON_STOP -> {
                     viewModel.onAppBackgroundedOnPause()
                 }
                 else -> Unit
@@ -310,7 +316,6 @@ private fun MarkLviiApp(
                             JarvisTab.HUD -> HudHomeScreen(
                                 hudState = hudState,
                                 accessibilityState = accessibilityState,
-                                lockScreenState = lockScreenState,
                                 notificationReaderState = notificationReaderState,
                                 commsState = commsState,
                                 settings = settings,
@@ -319,10 +324,9 @@ private fun MarkLviiApp(
                                 routines = routines,
                                 scheduledPhotoJobs = scheduledPhotoJobs,
                                 onSendCommand = { viewModel.processCommand(it, fromVoice = false) },
-                                onStartVoice = { viewModel.startVoiceListening() },
-                                onStopVoice = { viewModel.stopVoiceListening() },
-                                onToggleHandsFree = { viewModel.toggleHandsFree(it) },
-                                onToggleLockScreenMode = { viewModel.toggleLockScreenListening(it) },
+                                onToggleLiveSoulCenter = { viewModel.toggleLiveSoulCenterButton() },
+                                onPauseLiveSoulForTyping = { viewModel.pauseLiveSoulSilently("Paused while typing") },
+                                onStartOneShotDictation = { viewModel.startVoiceListening() },
                                 onToggleMoodSensor = { viewModel.toggleMoodSensor(it) },
                                 onStartLiveSoul = { viewModel.startLiveSoulMode() },
                                 onStopLiveSoul = { viewModel.stopLiveSoulMode() },
@@ -457,7 +461,6 @@ private fun MarkLviiApp(
                             JarvisTab.CONTROL -> ControlDashboardScreen(
                                 settings = settings,
                                 accessibilityState = accessibilityState,
-                                lockScreenState = lockScreenState,
                                 notificationReaderState = notificationReaderState,
                                 hasDndPolicyAccess = hudState.hasDndPolicyAccess,
                                 commsState = commsState,
@@ -480,7 +483,6 @@ private fun MarkLviiApp(
                                     viewModel.saveAndVerifyGeminiKey(key, model)
                                 },
                                 onClearGeminiKey = { viewModel.clearGeminiKey() },
-                                onToggleLockScreenMode = { viewModel.toggleLockScreenListening(it) },
                                 onToggleMoodSensor = { viewModel.toggleMoodSensor(it) },
                                 onToggleNotificationReader = { viewModel.toggleSmartNotificationReader(it) },
                                 onOpenNotificationAccessSettings = { viewModel.openNotificationListenerSettings() },
@@ -491,7 +493,6 @@ private fun MarkLviiApp(
                                 onStartLiveSoul = { viewModel.startLiveSoulMode() },
                                 onStopLiveSoul = { viewModel.stopLiveSoulMode() },
                                 onRefreshMoodCameraPermission = { viewModel.refreshMoodCameraPermission() },
-                                onOpenUnrestrictedBatterySettings = { viewModel.openUnrestrictedBatterySettings() },
                                 onOpenExactAlarmSettings = { viewModel.openExactAlarmSettings() },
                                 onOpenPhotoScheduler = { viewModel.openPhotoScheduler() },
                                 onOpenAccessibilitySettings = { viewModel.openAccessibilitySettings() },

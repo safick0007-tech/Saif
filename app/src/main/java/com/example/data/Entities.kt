@@ -232,6 +232,7 @@ data class AssistantSettings(
     val androidTtsFallbackEnabled: Boolean = false, // Built-in robotic Android TTS disabled by default
     val liveSoulVoicePreset: String = "Charon", // Synced with active theme Gemini voice
     val liveSoulAmbientPiano: Boolean = false,
+    val autoStartLiveSoulOnOpen: Boolean = true, // Silently connect Live Soul on HUD open (default ON)
     val holographicArchCaptionsEnabled: Boolean = true, // Glossy Curved Holographic Live Captions (Default ON)
     val holographicCaptionSizeSp: Float = 13.5f, // Small (11sp) to Medium (16sp)
     val excludedAccessibilityPackages: Set<String> = emptySet()

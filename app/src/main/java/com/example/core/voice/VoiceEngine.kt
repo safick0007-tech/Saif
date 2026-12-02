@@ -3,6 +3,7 @@ package com.example.core.voice
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
+import android.media.AudioManager
 import android.media.MediaPlayer
 import android.os.Bundle
 import android.os.Handler
@@ -180,10 +181,7 @@ class VoiceEngine(
 
     private fun onSpeechCompleted() {
         stopVisemePulse()
-        _voiceState.value = if (handsFreeActive) VoiceState.WAKE_STANDBY else VoiceState.IDLE
-        if (handsFreeActive) {
-            mainHandler.postDelayed({ startRecognitionInternal(forWakeWord = true) }, 450L)
-        }
+        _voiceState.value = VoiceState.IDLE
     }
 
     fun startOneShotListening() {
@@ -195,13 +193,9 @@ class VoiceEngine(
     }
 
     fun setHandsFreeMode(enabled: Boolean) {
-        handsFreeActive = enabled
-        if (enabled) {
-            waitingForWakeCommand = false
-            mainHandler.post { startRecognitionInternal(forWakeWord = true) }
-        } else {
-            stopListening()
-        }
+        // Legacy wake-word SpeechRecognizer loop disabled permanently; Live Soul handles hands-free silently.
+        handsFreeActive = false
+        stopListening()
     }
 
     fun stopListening() {
@@ -323,7 +317,31 @@ class VoiceEngine(
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             }
+            // Briefly mute system notification/system chime so one-shot SpeechRecognizer starts silently
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            val mutedNotif = runCatching {
+                if (am != null && !am.isStreamMute(AudioManager.STREAM_NOTIFICATION)) {
+                    am.adjustStreamVolume(AudioManager.STREAM_NOTIFICATION, AudioManager.ADJUST_MUTE, 0)
+                    true
+                } else false
+            }.getOrDefault(false)
+            val mutedSys = runCatching {
+                if (am != null && !am.isStreamMute(AudioManager.STREAM_SYSTEM)) {
+                    am.adjustStreamVolume(AudioManager.STREAM_SYSTEM, AudioManager.ADJUST_MUTE, 0)
+                    true
+                } else false
+            }.getOrDefault(false)
+
             speechRecognizer?.startListening(intent)
+
+            if (mutedNotif || mutedSys) {
+                mainHandler.postDelayed({
+                    runCatching {
+                        if (mutedNotif) am?.adjustStreamVolume(AudioManager.STREAM_NOTIFICATION, AudioManager.ADJUST_UNMUTE, 0)
+                        if (mutedSys) am?.adjustStreamVolume(AudioManager.STREAM_SYSTEM, AudioManager.ADJUST_UNMUTE, 0)
+                    }
+                }, 450L)
+            }
         } catch (e: Exception) {
             Log.e(TAG, "SpeechRecognizer start failed", e)
             _voiceState.value = VoiceState.IDLE

@@ -52,8 +52,6 @@ import com.example.core.scheduler.ScheduledPhotoStorage
 import com.example.core.scheduler.SharePlatformCatalog
 import com.example.core.voice.AudioConflictMonitor
 import com.example.core.voice.AudioConflictReason
-import com.example.core.voice.LockScreenListeningBridge
-import com.example.core.voice.LockScreenServiceUiState
 import com.example.core.voice.PhoneCallState
 import com.example.core.voice.VisemeShape
 import com.example.core.voice.VoiceEngine
@@ -114,7 +112,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             handleLiveSoulUnexpectedEnd(reason)
         }
     )
-    private var resumeHandsFreeAfterLiveSoul: Boolean = false
+    private var userManuallyPausedLiveSoul: Boolean = false
+    private var hasAutoStartedForCurrentForeground: Boolean = false
 
     private val voiceEngine = VoiceEngine(
         context = appContext,
@@ -123,8 +122,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             processCommand(spoken, fromVoice = true)
         },
         onWakeWordTriggered = {
-            deviceActions.vibratePulse(45L)
-            _hudState.update { it.copy(activeTaskLabel = "WAKE WORD DETECTED // LISTENING") }
+            _hudState.update { it.copy(activeTaskLabel = "VOICE LINK ACTIVE // LISTENING") }
         },
         onVoiceError = { msg ->
             _hudState.update { it.copy(errorBanner = msg) }
@@ -244,7 +242,6 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     val accessibilityState: StateFlow<AccessibilityShieldUiState> = JarvisAccessibilityBridge.state
     val ttsEngineStatus: StateFlow<String> = voiceEngine.ttsEngineStatus
-    val lockScreenState: StateFlow<LockScreenServiceUiState> = LockScreenListeningBridge.state
     val notificationReaderState: StateFlow<NotificationReaderUiState> = NotificationReaderBridge.state
 
     private var activeAiJob: Job? = null
@@ -307,7 +304,6 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         aiEngine.preloadPermanentKey(initialPermanentKey, initialPermanentModel)
         ReminderScheduler.ensureChannel(appContext)
         JarvisAccessibilityBridge.refreshSystemEnabledStatus(appContext)
-        LockScreenListeningBridge.refreshSystemChecks(appContext)
         refreshCommunicationPermissions()
         refreshMoodCameraPermission()
         refreshTacticalPermissions()
@@ -358,14 +354,13 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         // Sync Live Soul Mode (Gemini Live Native Audio) into HUD, Arc Reactor waveform & Holographic Avatar lip-sync
         viewModelScope.launch {
             liveSoulEngine.state.collect { soul ->
-                if (soul.isActive) {
-                    LockScreenListeningBridge.setInAppMicActive(true)
-                }
                 _hudState.update { state ->
                     if (soul.isActive) {
+                        val isPaused = soul.status == LiveSoulStatus.PAUSED
                         val liveAmp = when (soul.status) {
                             LiveSoulStatus.SPEAKING -> soul.outputAmplitude
                             LiveSoulStatus.LISTENING -> soul.inputAmplitude
+                            LiveSoulStatus.PAUSED -> 0f
                             else -> 0.15f
                         }
                         val liveViseme = if (soul.status == LiveSoulStatus.SPEAKING) {
@@ -378,12 +373,30 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                             liveViseme > 0.18f -> VisemeShape.WIDE
                             else -> VisemeShape.EE
                         }
+                        val incomingTranscript = soul.liveJarvisTranscript.trim()
+                        val updatedCaption = if (!isPaused && incomingTranscript.isNotBlank()) {
+                            incomingTranscript
+                        } else {
+                            state.spokenCaptionText
+                        }
+                        val updatedCaptionMs = if (!isPaused && incomingTranscript.isNotBlank() && incomingTranscript != state.spokenCaptionText) {
+                            System.currentTimeMillis()
+                        } else {
+                            state.captionUpdatedAtMs
+                        }
                         state.copy(
                             liveSoul = soul,
-                            audioLevel = liveAmp,
-                            visemeLevel = liveViseme,
-                            visemeShape = liveVisemeShape,
-                            activeTaskLabel = "LIVE SOUL ACTIVE • EMOTIONAL AUDIO"
+                            audioLevel = if (isPaused && state.voiceState == VoiceState.SPEAKING) state.audioLevel else liveAmp,
+                            visemeLevel = if (isPaused && state.voiceState == VoiceState.SPEAKING) state.visemeLevel else liveViseme,
+                            visemeShape = if (isPaused && state.voiceState == VoiceState.SPEAKING) state.visemeShape else liveVisemeShape,
+                            spokenCaptionText = updatedCaption,
+                            captionUpdatedAtMs = updatedCaptionMs,
+                            activeTaskLabel = when (soul.status) {
+                                LiveSoulStatus.PAUSED -> "LIVE SOUL PAUSED • TAP TO RESUME"
+                                LiveSoulStatus.CONNECTING -> "CONNECTING LIVE SOUL..."
+                                LiveSoulStatus.SPEAKING -> "LIVE SOUL SPEAKING • BARGE-IN READY"
+                                else -> "LIVE SOUL ACTIVE • LISTENING"
+                            }
                         )
                     } else {
                         state.copy(
@@ -409,12 +422,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             ) { vState, level, visLevel, visShape, partial ->
                 Triple(vState, Pair(level, visLevel), Pair(visShape, partial))
             }.collect { (vState, levels, visAndPartial) ->
-                val liveSoulOn = liveSoulEngine.state.value.isActive
-                // Yield background Lock-Screen service mic whenever in-app HUD mic or Live Soul Mode is active
-                LockScreenListeningBridge.setInAppMicActive(
-                    liveSoulOn || vState == VoiceState.LISTENING || vState == VoiceState.WAKE_STANDBY
-                )
-                if (liveSoulOn) return@collect
+                val soulState = liveSoulEngine.state.value
+                val liveSoulActivelyStreaming = soulState.isActive && soulState.status != LiveSoulStatus.PAUSED
+                if (liveSoulActivelyStreaming) return@collect
                 _hudState.update { state ->
                     state.copy(
                         voiceState = vState,
@@ -467,6 +477,11 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     fun selectTab(tab: JarvisTab) {
         _selectedTab.value = tab
+        if (tab != JarvisTab.HUD) {
+            pauseLiveSoulSilently("Paused on ${tab.title} tab • Tap to Resume")
+        } else {
+            tryAutoStartLiveSoulOnOpen()
+        }
         evaluateStealthMoodSensorLoop()
     }
 
@@ -491,15 +506,24 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     fun attachMoodLifecycleOnResume(lifecycleOwner: LifecycleOwner) {
         moodLifecycleOwnerRef = java.lang.ref.WeakReference(lifecycleOwner)
+        val returningFromBackground = !isAppForegrounded
         isAppForegrounded = true
         val km = appContext.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
         isScreenLocked = km?.isKeyguardLocked == true
+        if (returningFromBackground) {
+            hasAutoStartedForCurrentForeground = false
+        }
         refreshMoodCameraPermission()
         evaluateStealthMoodSensorLoop()
+        tryAutoStartLiveSoulOnOpen()
     }
 
     fun onAppBackgroundedOnPause() {
         isAppForegrounded = false
+        hasAutoStartedForCurrentForeground = false
+        if (liveSoulEngine.state.value.isActive) {
+            liveSoulEngine.stopSession(null)
+        }
         moodLoopJob?.cancel()
         moodLoopJob = null
         moodSensorEngine.forceUnbindCamera("Background")
@@ -515,6 +539,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     fun onScreenLockStateChanged(locked: Boolean) {
         isScreenLocked = locked
         if (locked) {
+            hasAutoStartedForCurrentForeground = false
+            if (liveSoulEngine.state.value.isActive) {
+                liveSoulEngine.stopSession(null)
+            }
             moodLoopJob?.cancel()
             moodLoopJob = null
             moodSensorEngine.forceUnbindCamera("Screen Locked")
@@ -525,6 +553,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 if (waiting.isNotEmpty()) {
                     ScheduledPhotoExecutionService.notifyUserUnlockedIfPending(appContext)
                 }
+            }
+            if (isAppForegrounded) {
+                tryAutoStartLiveSoulOnOpen()
             }
         }
         evaluateStealthMoodSensorLoop()
@@ -619,31 +650,98 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    // ---- LIVE SOUL MODE (GEMINI MULTIMODAL LIVE NATIVE AUDIO) ----
+    // ---- LIVE SOUL MODE (GEMINI 3.8 LIVE CONTINUOUS FULL-DUPLEX AUDIO) ----
 
-    fun startLiveSoulMode(moodContext: DetectedMood? = null) {
+    /**
+     * One-tap center LIVE SOUL toggle:
+     * - Idle / Error -> connects silently and listens continuously
+     * - Active (Listening / Speaking / Connecting) -> pauses & mutes mic silently
+     * - Paused -> resumes mic silently (or reconnects cleanly if transport dropped)
+     */
+    fun toggleLiveSoulCenterButton() {
+        val current = liveSoulEngine.state.value
+        when {
+            current.isActive && current.status == LiveSoulStatus.PAUSED -> {
+                userManuallyPausedLiveSoul = false
+                voiceEngine.stopListening()
+                voiceEngine.stopSpeaking()
+                mediaController.pauseBuiltInIfPlaying()
+                if (!liveSoulEngine.resumeListening()) {
+                    startLiveSoulMode(silentAutoStart = false)
+                }
+            }
+            current.isActive -> {
+                userManuallyPausedLiveSoul = true
+                liveSoulEngine.pauseListening("Paused • Tap to Resume")
+            }
+            else -> {
+                userManuallyPausedLiveSoul = false
+                startLiveSoulMode(silentAutoStart = false)
+            }
+        }
+    }
+
+    /**
+     * Silently mutes/pauses Live Soul mic when switching tabs or typing into HUD chat box.
+     */
+    fun pauseLiveSoulSilently(reason: String = "Paused • Tap to Resume") {
+        val current = liveSoulEngine.state.value
+        if (current.isActive && current.status != LiveSoulStatus.PAUSED) {
+            liveSoulEngine.pauseListening(reason)
+        }
+    }
+
+    /**
+     * Silently connects to Gemini 3.8 Live on app open (HUD tab) when Auto-Start is enabled
+     * and a Gemini API Key + mic permission + network are available.
+     */
+    fun tryAutoStartLiveSoulOnOpen() {
+        val currentSettings = settings.value
+        if (!isAppForegrounded || isScreenLocked || isPhoneCallActive) return
+        if (_selectedTab.value != JarvisTab.HUD) return
+        if (!currentSettings.autoStartLiveSoulOnOpen) return
+        if (userManuallyPausedLiveSoul || hasAutoStartedForCurrentForeground) return
+        if (liveSoulEngine.state.value.isActive) return
+        if (!liveSoulEngine.hasRecordAudioPermission()) return
+        if (!liveSoulEngine.isNetworkAvailable()) return
+
+        val savedKey = currentSettings.geminiApiKey.trim().ifBlank {
+            PermanentKeyStore.getGeminiApiKey(appContext)
+        }
+        val resolvedKey = com.example.core.ai.FirebaseSafeGuard.resolveDirectGeminiApiKey(savedKey)
+        if (resolvedKey.isBlank()) return
+
+        hasAutoStartedForCurrentForeground = true
+        startLiveSoulMode(moodContext = null, silentAutoStart = true)
+    }
+
+    fun startLiveSoulMode(moodContext: DetectedMood? = null, silentAutoStart: Boolean = false) {
         if (isPhoneCallActive) {
-            _hudState.update { it.copy(errorBanner = "Cannot start Live Soul Mode while a phone call is active.") }
+            if (!silentAutoStart) {
+                _hudState.update { it.copy(errorBanner = "Cannot start Live Soul Mode while a phone call is active.") }
+            }
             return
         }
         if (!liveSoulEngine.hasRecordAudioPermission()) {
-            _hudState.update { it.copy(errorBanner = "Microphone permission is required for Live Soul Mode.") }
+            if (!silentAutoStart) {
+                _hudState.update { it.copy(errorBanner = "Microphone permission is required for Live Soul Mode.") }
+            }
             return
         }
         if (!liveSoulEngine.isNetworkAvailable()) {
-            _hudState.update { it.copy(errorBanner = "Internet connection is required for Live Soul Mode.") }
+            if (!silentAutoStart) {
+                _hudState.update { it.copy(errorBanner = "Internet connection is required for Live Soul Mode.") }
+            }
             return
         }
 
-        // Pause standard wake-word listener & TTS cleanly so there is zero microphone contention
+        // Stop any legacy speech/TTS silently so there is zero microphone contention and zero beep/vibe
         val currentSettings = settings.value
-        resumeHandsFreeAfterLiveSoul = currentSettings.handsFreeEnabled
         voiceEngine.setHandsFreeMode(false)
         voiceEngine.stopListening()
         voiceEngine.stopSpeaking()
         mediaController.pauseBuiltInIfPlaying()
-        LockScreenListeningBridge.setInAppMicActive(true)
-        deviceActions.vibratePulse(45L)
+        userManuallyPausedLiveSoul = false
 
         _selectedTab.value = JarvisTab.HUD
         val resolvedMood = moodContext ?: _hudState.value.moodSensor.detectedMood.takeIf {
@@ -659,29 +757,28 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             ambientPianoEnabled = currentSettings.liveSoulAmbientPiano,
             moodContext = resolvedMood,
             directGeminiApiKey = currentSettings.geminiApiKey,
-            personalityId = currentSettings.assistantPersonality
+            personalityId = currentSettings.assistantPersonality,
+            silentAutoStart = silentAutoStart
         )
 
         viewModelScope.launch {
             repository.logAction(
                 "core/live_soul",
-                "Started Live Soul Mode ($activeGeminiVoice • ${currentSettings.assistantPersonality}${if (resolvedMood != null) ", mood=${resolvedMood.name}" else ""})"
+                "${if (silentAutoStart) "Auto-started" else "Started"} Live Soul Mode ($activeGeminiVoice • ${currentSettings.assistantPersonality}${if (resolvedMood != null) ", mood=${resolvedMood.name}" else ""})"
             )
         }
     }
 
     fun stopLiveSoulMode(reason: String? = null) {
         val wasActive = liveSoulEngine.state.value.isActive
+        userManuallyPausedLiveSoul = true
         liveSoulEngine.stopSession(reason)
-        restoreStandardVoiceAfterLiveSoul()
         if (wasActive) {
             viewModelScope.launch {
                 repository.logAction("core/live_soul", reason ?: "Ended Live Soul Mode session")
             }
             if (!reason.isNullOrBlank()) {
                 showToast(reason)
-            } else {
-                showToast("Live Soul Mode ended — back to standard JARVIS.")
             }
         }
     }
@@ -704,7 +801,6 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun handleLiveSoulUnexpectedEnd(reason: String) {
-        restoreStandardVoiceAfterLiveSoul()
         _hudState.update {
             it.copy(
                 errorBanner = sanitizeHudError(reason),
@@ -712,17 +808,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
         viewModelScope.launch {
-            repository.logAction("core/live_soul", "Fallback to standard mode: $reason")
-        }
-    }
-
-    private fun restoreStandardVoiceAfterLiveSoul() {
-        LockScreenListeningBridge.setInAppMicActive(false)
-        if (resumeHandsFreeAfterLiveSoul) {
-            resumeHandsFreeAfterLiveSoul = false
-            if (settings.value.handsFreeEnabled && !isPhoneCallActive) {
-                voiceEngine.setHandsFreeMode(true)
-            }
+            repository.logAction("core/live_soul", "Session ended: $reason")
         }
     }
 
@@ -1010,7 +1096,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     // ---- VOICE ENGINE CONTROLS ----
 
     fun startVoiceListening() {
-        deviceActions.vibratePulse(30L)
+        pauseLiveSoulSilently("Paused for dictation")
         voiceEngine.startOneShotListening()
     }
 
@@ -1045,56 +1131,6 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             repository.logAction("core/tts_gemini_studio", "Tested Gemini Studio Voice & Lip-Sync playback")
         }
-    }
-
-    // ---- LOCK-SCREEN & BACKGROUND WAKE-WORD SERVICE ----
-
-    fun refreshLockScreenAndBatteryStatus() {
-        LockScreenListeningBridge.refreshSystemChecks(appContext)
-    }
-
-    fun toggleLockScreenListening(enabled: Boolean) {
-        viewModelScope.launch {
-            if (enabled) {
-                // Pause in-app hands-free listener so only the foreground service holds standby mic
-                voiceEngine.stopListening()
-                val started = LockScreenListeningBridge.startService(appContext)
-                if (started) {
-                    repository.updateSettings {
-                        it.copy(
-                            lockScreenListeningEnabled = true,
-                            handsFreeEnabled = false
-                        )
-                    }
-                    repository.logAction(
-                        "core/lockscreen_service",
-                        "Enabled Lock-Screen Mode (listening for '${settings.value.wakeWord}')"
-                    )
-                    showToast("Lock-Screen Mode ON — listening for '${settings.value.wakeWord}'.")
-                } else {
-                    repository.updateSettings { it.copy(lockScreenListeningEnabled = false) }
-                    _hudState.update {
-                        it.copy(errorBanner = "Microphone permission is required to enable Lock-Screen Mode.")
-                    }
-                }
-            } else {
-                LockScreenListeningBridge.stopService(appContext)
-                repository.updateSettings { it.copy(lockScreenListeningEnabled = false) }
-                repository.logAction("core/lockscreen_service", "Disabled Lock-Screen Mode")
-                showToast("Lock-Screen Mode OFF (Battery Saver).")
-            }
-        }
-    }
-
-    fun openUnrestrictedBatterySettings() {
-        val opened = LockScreenListeningBridge.openUnrestrictedBatterySettings(appContext)
-        viewModelScope.launch {
-            repository.logAction("core/lockscreen_service", "Opened Android Unrestricted Battery settings")
-        }
-        showToast(
-            if (opened) "Allow Unrestricted battery usage so JARVIS stays active while locked."
-            else "Could not open Battery Optimization settings."
-        )
     }
 
     // ---- HANDS-FREE COMMUNICATION (VOICE CALL ANSWER & WHATSAPP AUTO-SENDER) ----
@@ -1551,6 +1587,11 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         val trimmed = rawInput.trim()
         if (trimmed.isBlank()) return
 
+        if (!fromVoice) {
+            // Auto-pause Live Soul mic cleanly whenever the user sends a typed HUD command
+            pauseLiveSoulSilently("Paused while typing")
+        }
+
         // 2-second smart debounce against rapid/duplicate triggers (especially in HANDS-FREE mode)
         val nowMs = System.currentTimeMillis()
         val normalized = trimmed.lowercase(java.util.Locale.ROOT)
@@ -1770,7 +1811,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     if (activeHolo.isActive && activeHolo.bitmap != null && !activeHolo.isScanning) {
                         askHologramFollowUp(cmd.prompt)
                     } else {
-                        askGeminiStream(cmd.prompt, "NEURAL CORE // GEMINI GROUNDED")
+                        val hasGroq = com.example.core.ai.GroqChatClient.parseApiKeys(settings.value.groqApiKeys).isNotEmpty()
+                        val label = if (hasGroq) "NEURAL CORE // GROQ FAST" else "NEURAL CORE // GEMINI 3.8"
+                        askGeminiStream(cmd.prompt, label)
                     }
                 }
             }

@@ -204,17 +204,30 @@ fun LiveSoulActiveBanner(
     onEndSession: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val isPaused = state.status == LiveSoulStatus.PAUSED
     val accent = when (state.status) {
         LiveSoulStatus.SPEAKING -> JarvisGoldBright
         LiveSoulStatus.LISTENING -> HudEmerald
         LiveSoulStatus.CONNECTING -> ArcCyanBright
+        LiveSoulStatus.PAUSED -> HudTextMuted
         else -> ArcCyan
     }
     val statusBadge = when (state.status) {
         LiveSoulStatus.CONNECTING -> "CONNECTING..."
         LiveSoulStatus.SPEAKING -> "SPEAKING"
         LiveSoulStatus.LISTENING -> "LISTENING"
+        LiveSoulStatus.PAUSED -> "PAUSED"
         else -> "ACTIVE"
+    }
+    val headerTitle = if (isPaused) {
+        "LIVE SOUL PAUSED • MIC MUTED"
+    } else {
+        "LIVE SOUL ACTIVE • GEMINI 3.8 LIVE"
+    }
+    val subtitleLine = if (isPaused) {
+        "${state.voicePreset} • ${state.statusDetail.ifBlank { "Tap LIVE SOUL to resume" }}"
+    } else {
+        "${state.voicePreset} • $statusBadge • Interrupt anytime (Barge-In)"
     }
 
     Surface(
@@ -232,9 +245,9 @@ fun LiveSoulActiveBanner(
                 .background(
                     Brush.horizontalGradient(
                         listOf(
-                            accent.copy(alpha = 0.16f),
-                            ArcCyan.copy(alpha = 0.08f),
-                            JarvisGold.copy(alpha = 0.10f)
+                            accent.copy(alpha = if (isPaused) 0.08f else 0.16f),
+                            ArcCyan.copy(alpha = 0.06f),
+                            JarvisGold.copy(alpha = 0.08f)
                         )
                     )
                 )
@@ -258,7 +271,7 @@ fun LiveSoulActiveBanner(
                     Spacer(Modifier.width(7.dp))
                     Column {
                         Text(
-                            text = "LIVE SOUL ACTIVE • EMOTIONAL AUDIO",
+                            text = headerTitle,
                             style = MaterialTheme.typography.labelSmall.copy(
                                 fontFamily = OrbitronFamily,
                                 fontSize = 9.5.sp,
@@ -269,7 +282,7 @@ fun LiveSoulActiveBanner(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "${state.voicePreset} • $statusBadge • Interrupt anytime (Barge-In)",
+                            text = subtitleLine,
                             style = MaterialTheme.typography.labelSmall.copy(
                                 fontSize = 10.sp,
                                 color = HudTextSecondary
@@ -460,6 +473,39 @@ fun LiveSoulSettingsCard(
                     style = MaterialTheme.typography.labelSmall.copy(color = HudTextMuted)
                 )
             }
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Auto-Start Live Soul on App Open",
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        color = HudTextPrimary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                )
+                Text(
+                    text = "Silently connects Gemini 3.8 Live on HUD open with a warm Bengali greeting, and auto-pauses when typing, switching tabs, or backgrounded",
+                    style = MaterialTheme.typography.labelSmall.copy(color = HudTextSecondary)
+                )
+            }
+            Switch(
+                checked = settings.autoStartLiveSoulOnOpen,
+                onCheckedChange = { enabled ->
+                    onUpdateSettings { it.copy(autoStartLiveSoulOnOpen = enabled) }
+                },
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = HudDeepSpace,
+                    checkedTrackColor = HudEmerald
+                ),
+                modifier = Modifier.testTag("auto_start_live_soul_switch")
+            )
         }
 
         Spacer(Modifier.height(10.dp))

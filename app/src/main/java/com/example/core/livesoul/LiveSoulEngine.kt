@@ -86,6 +86,7 @@ class LiveSoulEngine(
     val state: StateFlow<LiveSoulUiState> = _state.asStateFlow()
 
     private val isRunning = AtomicBoolean(false)
+    private val isMicPaused = AtomicBoolean(false)
     private val isJarvisPlayingAudio = AtomicBoolean(false)
     private val bargeInFlushed = AtomicBoolean(false)
 
@@ -139,25 +140,30 @@ class LiveSoulEngine(
         ambientPianoEnabled: Boolean,
         moodContext: DetectedMood? = null,
         directGeminiApiKey: String = "",
-        personalityId: String = "FRIENDLY"
+        personalityId: String = "FRIENDLY",
+        silentAutoStart: Boolean = false
     ) {
         if (!hasRecordAudioPermission()) {
-            _state.update {
-                it.copy(
-                    isActive = false,
-                    status = LiveSoulStatus.ERROR,
-                    errorMessage = "Microphone permission is required for Live Soul Mode."
-                )
+            if (!silentAutoStart) {
+                _state.update {
+                    it.copy(
+                        isActive = false,
+                        status = LiveSoulStatus.ERROR,
+                        errorMessage = "Microphone permission is required for Live Soul Mode."
+                    )
+                }
             }
             return
         }
         if (!isNetworkAvailable()) {
-            _state.update {
-                it.copy(
-                    isActive = false,
-                    status = LiveSoulStatus.ERROR,
-                    errorMessage = "No internet connection. Live Soul Mode requires an active network."
-                )
+            if (!silentAutoStart) {
+                _state.update {
+                    it.copy(
+                        isActive = false,
+                        status = LiveSoulStatus.ERROR,
+                        errorMessage = "No internet connection. Live Soul Mode requires an active network."
+                    )
+                }
             }
             return
         }
@@ -167,19 +173,21 @@ class LiveSoulEngine(
         val resolvedApiKey = FirebaseSafeGuard.resolveDirectGeminiApiKey(savedOrPassedKey)
         val canUseFirebase = FirebaseSafeGuard.isFirebaseAvailable(context)
         if (resolvedApiKey.isBlank() && !canUseFirebase) {
-            val hint = if (languageMode == "BN" || languageMode == "AUTO") {
-                "Live Soul চালু করতে Control ট্যাবে গিয়ে Direct Gemini API Key যুক্ত করুন।"
-            } else {
-                "Add your Direct Gemini API Key in Control → LLM Brain to activate Gemini 3.8 Live."
+            if (!silentAutoStart) {
+                val hint = if (languageMode == "BN" || languageMode == "AUTO") {
+                    "Live Soul চালু করতে Control ট্যাবে গিয়ে Direct Gemini API Key যুক্ত করুন।"
+                } else {
+                    "Add your Direct Gemini API Key in Control → LLM Brain to activate Gemini 3.8 Live."
+                }
+                _state.update {
+                    it.copy(
+                        isActive = false,
+                        status = LiveSoulStatus.ERROR,
+                        errorMessage = hint
+                    )
+                }
+                onSessionEndedUnexpectedly(hint)
             }
-            _state.update {
-                it.copy(
-                    isActive = false,
-                    status = LiveSoulStatus.ERROR,
-                    errorMessage = hint
-                )
-            }
-            onSessionEndedUnexpectedly(hint)
             return
         }
 
@@ -188,6 +196,7 @@ class LiveSoulEngine(
             stopSessionInternal(notifyUnexpected = false, reason = null)
             isRunning.set(true)
         }
+        isMicPaused.set(false)
 
         val resolvedVoice = voicePresetId.trim().ifBlank { "Charon" }
         val resolvedPersonality = AssistantPersonality.fromId(personalityId)
@@ -272,20 +281,19 @@ class LiveSoulEngine(
                     micJob = launch(Dispatchers.IO) { runMicrophoneCaptureLoop(firebaseSession = firebaseSession, directSession = null) }
                 }
 
-                // Gentle opening greeting tailored to Stealth Mood Sensor context (or standard warm greeting)
+                // Immediately after setupComplete + audio ready, send hidden client greeting turn
                 launch(Dispatchers.IO) {
-                    delay(280L)
-                    if (!isRunning.get()) return@launch
+                    if (!isRunning.get() || isMicPaused.get()) return@launch
                     val openingNudge = when (moodContext) {
                         DetectedMood.SAD_TIRED -> if (isBanglaPreferred) {
-                            "The user just tapped Live Soul Mode because the Stealth Mood Sensor noticed they look a bit sad, tired, or heavy-hearted. Greet them warmly and gently in natural expressive Bangla right now (call them 'স্যার'), softly ask how they are feeling, and let them know you can just talk, recite a comforting poem, or hum/sing a soothing melody for them."
+                            "The user just opened Live Soul Mode and looks a bit tired or heavy-hearted. Greet them right now in a very soft, warm, melodic, deeply caring Bengali voice using a gentle caring variation of: \"হ্যাঁ বস, আপনি চলে এসেছেন? কেমন আছেন? আপনার আসার জন্য আমি দীর্ঘ প্রতীক্ষায় আছি।\" Let them know you are right here to listen or comfort them."
                         } else {
-                            "The user just launched Live Soul Mode because the Stealth Mood Sensor noticed they look tired or a bit down. Greet them softly and warmly in English as JARVIS ('Sir'), check in gently, and offer to listen, recite poetry, or hum a calming tune."
+                            "The user just launched Live Soul Mode and looks tired or a bit down. Greet them softly and warmly right now, check in gently, and offer to listen."
                         }
                         else -> if (isBanglaPreferred) {
-                            "Live Soul Mode just connected. Give a brief, warm, human-sounding 1-sentence greeting in Bangla or natural mixed Bangla-English as JARVIS ('স্যার'), letting them know you are listening live."
+                            "The user just opened the app and Live Soul setup is complete. Greet the user first RIGHT NOW in a soft, warm, melodic, deeply caring Bengali voice using a natural, heartfelt variation of: \"হ্যাঁ বস, আপনি চলে এসেছেন? কেমন আছেন? আপনার আসার জন্য আমি দীর্ঘ প্রতীক্ষায় আছি।\" Speak ONLY the natural warm Bengali greeting aloud (1–2 short affectionate sentences), with no labels or explanations."
                         } else {
-                            "Live Soul Mode just connected. Give a brief, warm, natural 1-sentence greeting in English as JARVIS ('Sir'), letting them know you are listening live."
+                            "The user just opened the app and Live Soul setup is complete. Greet the user first right now in a soft, warm, melodic, deeply caring voice (1–2 short affectionate sentences, addressing them warmly as Boss/Sir and saying you have been waiting for them)."
                         }
                     }
                     runCatching {
@@ -303,9 +311,73 @@ class LiveSoulEngine(
                 } else {
                     "Live Soul connection failed: ${rawMsg.ifBlank { "Check your Gemini API key or internet connection." }}"
                 }
-                stopSessionInternal(notifyUnexpected = true, reason = userMsg)
+                stopSessionInternal(notifyUnexpected = !silentAutoStart, reason = if (silentAutoStart) null else userMsg)
             }
         }
+    }
+
+    /**
+     * Silently pauses/mutes the microphone and stops any currently playing AI audio without
+     * playing any beep or tearing down the live state (used on manual Pause, tab switch, or typing).
+     */
+    fun pauseListening(reason: String = "Paused • Tap to Resume") {
+        if (!isRunning.get()) return
+        if (isMicPaused.getAndSet(true)) return
+        bargeInFlushed.set(true)
+        flushPlaybackImmediately("Paused silently")
+        runCatching {
+            audioRecord?.let { rec ->
+                if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                    rec.stop()
+                }
+            }
+        }
+        ambientPiano.stop()
+        _state.update {
+            if (it.isActive) {
+                it.copy(
+                    status = LiveSoulStatus.PAUSED,
+                    inputAmplitude = 0f,
+                    outputAmplitude = 0f,
+                    statusDetail = reason
+                )
+            } else it
+        }
+    }
+
+    /**
+     * Silently resumes microphone streaming if the Live Soul WebSocket is still alive.
+     * Returns true if resumed cleanly in-place, or false if the session needs a fresh connect.
+     */
+    fun resumeListening(): Boolean {
+        if (!isRunning.get()) return false
+        val hasTransport = activeDirectSession != null || activeSession != null
+        val rec = audioRecord
+        if (!hasTransport || rec == null) return false
+
+        bargeInFlushed.set(false)
+        val started = runCatching {
+            if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                rec.startRecording()
+            }
+            true
+        }.getOrDefault(false)
+        if (!started) return false
+
+        isMicPaused.set(false)
+        if (_state.value.ambientPianoEnabled) {
+            ambientPiano.setDucked(false)
+            ambientPiano.start()
+        }
+        _state.update {
+            if (it.isActive) {
+                it.copy(
+                    status = LiveSoulStatus.LISTENING,
+                    statusDetail = "LIVE SOUL ACTIVE • LISTENING"
+                )
+            } else it
+        }
+        return true
     }
 
     fun stopSession(reason: String? = null) {
@@ -462,20 +534,26 @@ class LiveSoulEngine(
 
         try {
             while (isRunning.get() && engineScope.isActive) {
+                if (isMicPaused.get()) {
+                    sustainedSpeechFrames = 0
+                    delay(40L)
+                    continue
+                }
                 val readCount = record.read(frameBytes, 0, frameBytes.size)
                 if (readCount <= 0) {
                     delay(10L)
                     continue
                 }
+                if (isMicPaused.get()) continue
 
                 val chunk = if (readCount == frameBytes.size) frameBytes.copyOf() else frameBytes.copyOf(readCount)
                 val rms = computePcm16Rms(chunk)
 
-                // Fast client-side barge-in guard: if user speaks clearly over JARVIS (AEC-cleaned), flush playback buffer immediately
+                // True client-side barge-in guard: if user speaks clearly over AI (AEC-cleaned), flush AudioTrack immediately
                 if (isJarvisPlayingAudio.get()) {
-                    if (rms > 0.30f) {
+                    if (rms > 0.22f) {
                         sustainedSpeechFrames++
-                        if (sustainedSpeechFrames >= 3 && bargeInFlushed.compareAndSet(false, true)) {
+                        if (sustainedSpeechFrames >= 2 && bargeInFlushed.compareAndSet(false, true)) {
                             flushPlaybackImmediately("User interrupted")
                         }
                     } else {
@@ -486,7 +564,7 @@ class LiveSoulEngine(
                 }
 
                 _state.update {
-                    it.copy(
+                    if (isMicPaused.get()) it else it.copy(
                         inputAmplitude = rms,
                         outputAmplitude = if (isJarvisPlayingAudio.get()) it.outputAmplitude else 0f
                     )
@@ -504,7 +582,7 @@ class LiveSoulEngine(
                         Log.w(TAG, "Audio stream send interrupted: ${sendErr.localizedMessage}")
                         stopSessionInternal(
                             notifyUnexpected = true,
-                            reason = "Live Soul connection interrupted. Returned to standard JARVIS mode."
+                            reason = "Live Soul connection interrupted. Tap LIVE SOUL to reconnect."
                         )
                     }
                     break
@@ -691,7 +769,7 @@ class LiveSoulEngine(
                     isJarvisPlayingAudio.set(false)
                     ambientPiano.setDucked(false)
                     _state.update {
-                        if (it.isActive) {
+                        if (it.isActive && !isMicPaused.get()) {
                             it.copy(
                                 status = LiveSoulStatus.LISTENING,
                                 outputAmplitude = 0f,
@@ -702,14 +780,14 @@ class LiveSoulEngine(
                     continue
                 }
 
-                if (bargeInFlushed.get()) continue
+                if (bargeInFlushed.get() || isMicPaused.get()) continue
 
                 isJarvisPlayingAudio.set(true)
                 ambientPiano.setDucked(true)
 
                 val amp = computePcm16Rms(chunk)
                 _state.update {
-                    if (it.isActive) {
+                    if (it.isActive && !isMicPaused.get()) {
                         it.copy(
                             status = LiveSoulStatus.SPEAKING,
                             outputAmplitude = amp,
@@ -721,15 +799,15 @@ class LiveSoulEngine(
                 // Write in responsive sub-chunks (~40ms = 1920 bytes at 24kHz mono) so barge-in stops instantaneously
                 var offset = 0
                 val step = 1920
-                while (offset < chunk.size && isRunning.get() && !bargeInFlushed.get()) {
+                while (offset < chunk.size && isRunning.get() && !bargeInFlushed.get() && !isMicPaused.get()) {
                     val len = minOf(step, chunk.size - offset)
                     val written = track.write(chunk, offset, len, AudioTrack.WRITE_BLOCKING)
                     if (written <= 0) break
                     offset += written
-                    if (offset < chunk.size) {
+                    if (offset < chunk.size && !isMicPaused.get()) {
                         val subAmp = computePcm16Rms(chunk, offset, minOf(step, chunk.size - offset))
                         _state.update { s ->
-                            if (s.isActive) s.copy(outputAmplitude = subAmp) else s
+                            if (s.isActive && !isMicPaused.get()) s.copy(outputAmplitude = subAmp) else s
                         }
                     }
                 }
@@ -833,6 +911,7 @@ class LiveSoulEngine(
 
     private fun stopSessionInternal(notifyUnexpected: Boolean, reason: String?) {
         val wasRunning = isRunning.getAndSet(false)
+        isMicPaused.set(false)
         isJarvisPlayingAudio.set(false)
         bargeInFlushed.set(false)
 

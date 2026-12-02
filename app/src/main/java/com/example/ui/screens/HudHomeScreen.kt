@@ -4,7 +4,6 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.Uri
-import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -44,12 +43,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.FlashlightOn
-import androidx.compose.material.icons.filled.Hearing
-import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Memory
-import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Psychology
@@ -78,6 +72,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -97,8 +92,6 @@ import com.example.core.accessibility.AccessibilitySafetyShield
 import com.example.core.accessibility.AccessibilityShieldUiState
 import com.example.core.ai.TranslatorLanguagePair
 import com.example.core.notifications.NotificationReaderUiState
-import com.example.core.voice.BackgroundListenStatus
-import com.example.core.voice.LockScreenServiceUiState
 import com.example.core.voice.VoiceState
 import com.example.data.AssistantSettings
 import com.example.data.ChatMessageEntity
@@ -124,7 +117,6 @@ import com.example.ui.components.HudVolumeFeedbackBar
 import com.example.ui.components.IncomingCallVoiceBanner
 import com.example.ui.components.LiveScreenAssistantCard
 import com.example.ui.components.LiveSoulActiveBanner
-import com.example.ui.components.LiveSoulDockButton
 import com.example.ui.components.MoodTelemetryBadge
 import com.example.ui.components.MorningBriefingHudCard
 import com.example.ui.components.SmartNotificationReplyBanner
@@ -157,7 +149,6 @@ import com.example.viewmodel.ReactorState
 fun HudHomeScreen(
     hudState: HudLiveState,
     accessibilityState: AccessibilityShieldUiState,
-    lockScreenState: LockScreenServiceUiState,
     notificationReaderState: NotificationReaderUiState,
     commsState: CommunicationPermissionsState,
     settings: AssistantSettings,
@@ -166,10 +157,9 @@ fun HudHomeScreen(
     routines: List<RoutineEntity>,
     scheduledPhotoJobs: List<ScheduledPhotoJobEntity>,
     onSendCommand: (String) -> Unit,
-    onStartVoice: () -> Unit,
-    onStopVoice: () -> Unit,
-    onToggleHandsFree: (Boolean) -> Unit,
-    onToggleLockScreenMode: (Boolean) -> Unit,
+    onToggleLiveSoulCenter: () -> Unit,
+    onPauseLiveSoulForTyping: () -> Unit,
+    onStartOneShotDictation: () -> Unit,
     onToggleMoodSensor: (Boolean) -> Unit,
     onStartLiveSoul: () -> Unit,
     onStopLiveSoul: () -> Unit,
@@ -219,7 +209,6 @@ fun HudHomeScreen(
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     var commandText by rememberSaveable { mutableStateOf("") }
-    var pendingHandsFreeRequest by remember { mutableStateOf(false) }
 
     // Zero-permission Android Photo Picker for Holographic Photo Scanner
     val holoGalleryLauncher = rememberLauncherForActivityResult(
@@ -288,62 +277,21 @@ fun HudHomeScreen(
         }
     }
 
-    val lockScreenPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) { results ->
-        val micGranted = results[Manifest.permission.RECORD_AUDIO] == true ||
-            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        if (micGranted) {
-            onToggleLockScreenMode(true)
-        }
-    }
-
-    fun handleLockScreenToggle(targetEnabled: Boolean) {
-        if (!targetEnabled) {
-            onToggleLockScreenMode(false)
-            return
-        }
-        val needed = mutableListOf<String>()
-        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            needed.add(Manifest.permission.RECORD_AUDIO)
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            needed.add(Manifest.permission.POST_NOTIFICATIONS)
-        }
-        if (needed.isEmpty()) {
-            onToggleLockScreenMode(true)
-        } else {
-            lockScreenPermissionLauncher.launch(needed.toTypedArray())
-        }
-    }
-
-    val audioPermissionLauncher = rememberLauncherForActivityResult(
+    val oneShotMicPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
-        if (granted) {
-            if (pendingHandsFreeRequest) {
-                pendingHandsFreeRequest = false
-                onToggleHandsFree(true)
-            } else {
-                onStartVoice()
-            }
-        } else {
-            pendingHandsFreeRequest = false
-        }
+        if (granted) onStartOneShotDictation()
     }
 
-    fun requestMicThen(handsFree: Boolean) {
+    fun requestOneShotMic() {
         val hasPerm = ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
         if (hasPerm) {
-            if (handsFree) onToggleHandsFree(!settings.handsFreeEnabled) else onStartVoice()
+            onStartOneShotDictation()
         } else {
-            pendingHandsFreeRequest = handsFree
-            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            oneShotMicPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
     }
 
@@ -357,7 +305,7 @@ fun HudHomeScreen(
                 pendingLiveSoulWithMood = false
                 onEmpathyStartLiveSoul()
             } else {
-                onStartLiveSoul()
+                onToggleLiveSoulCenter()
             }
         } else {
             pendingLiveSoulWithMood = false
@@ -365,18 +313,23 @@ fun HudHomeScreen(
     }
 
     fun launchLiveSoulSafely(fromEmpathyBanner: Boolean) {
-        if (hudState.liveSoul.isActive && !fromEmpathyBanner) {
-            onStopLiveSoul()
-            return
-        }
         val hasMic = ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
-        if (hasMic) {
-            if (fromEmpathyBanner) onEmpathyStartLiveSoul() else onStartLiveSoul()
+        if (fromEmpathyBanner) {
+            if (hasMic) {
+                onEmpathyStartLiveSoul()
+            } else {
+                pendingLiveSoulWithMood = true
+                liveSoulMicPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+            return
+        }
+        if (hudState.liveSoul.isActive || hasMic) {
+            onToggleLiveSoulCenter()
         } else {
-            pendingLiveSoulWithMood = fromEmpathyBanner
+            pendingLiveSoulWithMood = false
             liveSoulMicPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
     }
@@ -482,7 +435,7 @@ fun HudHomeScreen(
             }
 
             // 1b-call. Live Incoming Call Voice Answer Banner when phone is ringing
-            if (commsState.isIncomingCallRinging || lockScreenState.isPhoneRinging) {
+            if (commsState.isIncomingCallRinging) {
                 item(key = "incoming_call_voice_banner") {
                     IncomingCallVoiceBanner(
                         autoSpeakerphone = settings.autoSpeakerphoneOnVoiceAnswer,
@@ -570,17 +523,7 @@ fun HudHomeScreen(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        // Top tactical control strip: [HUD+FACE]  (Lock Icon) (Mood Icon)  [HANDS-FREE]
-                        val lockOn = settings.lockScreenListeningEnabled || lockScreenState.isServiceRunning
-                        val lockPaused = lockOn && (
-                            lockScreenState.status == BackgroundListenStatus.PAUSED_CALL ||
-                                lockScreenState.status == BackgroundListenStatus.PAUSED_OTHER_MIC_APP
-                            )
-                        val lockAccent = when {
-                            lockPaused -> palette.accentBright
-                            lockOn -> palette.statusActive
-                            else -> palette.primary
-                        }
+                        // Clean top tactical strip: [HUD+FACE] on left, [Mood Sensor] icon on right
                         val moodOn = settings.moodSensorEnabled
                         val moodPaused = moodOn && hudState.moodSensor.isPausedBySafety
                         val moodAccent = when {
@@ -626,59 +569,14 @@ fun HudHomeScreen(
                                 }
                             }
 
-                            // Two small compact glowing icon toggles: Lock-Screen Mode + Mood Sensor
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                HudMiniToggleIconButton(
-                                    icon = if (lockOn) Icons.Default.Lock else Icons.Default.LockOpen,
-                                    isActive = lockOn,
-                                    accentColor = lockAccent,
-                                    contentDescription = if (lockOn) "Lock-Screen Mode ON" else "Lock-Screen Mode OFF",
-                                    testTagName = "lock_screen_mode_switch",
-                                    onClick = { handleLockScreenToggle(!lockOn) }
-                                )
-
-                                HudMiniToggleIconButton(
-                                    icon = Icons.Default.Psychology,
-                                    isActive = moodOn,
-                                    accentColor = moodAccent,
-                                    contentDescription = if (moodOn) "Mood Sensor ON" else "Mood Sensor OFF",
-                                    testTagName = "mood_sensor_home_switch",
-                                    onClick = { handleMoodSensorToggle(!moodOn) }
-                                )
-                            }
-
-                            Surface(
-                                shape = RoundedCornerShape(20.dp),
-                                color = if (settings.handsFreeEnabled) palette.statusActive.copy(alpha = 0.2f) else palette.panelDark,
-                                border = BorderStroke(1.dp, if (settings.handsFreeEnabled) palette.statusActive else palette.borderAccent),
-                                modifier = Modifier
-                                    .testTag("toggle_handsfree_button")
-                                    .clickable { requestMicThen(handsFree = true) }
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Hearing,
-                                        contentDescription = stringResource(R.string.cd_toggle_handsfree),
-                                        tint = if (settings.handsFreeEnabled) palette.statusActive else palette.accent,
-                                        modifier = Modifier.size(14.dp)
-                                    )
-                                    Spacer(Modifier.width(4.dp))
-                                    Text(
-                                        text = if (settings.handsFreeEnabled) "WAKE ON" else "HANDS-FREE",
-                                        style = MaterialTheme.typography.labelSmall.copy(
-                                            color = if (settings.handsFreeEnabled) palette.statusActive else palette.accentBright,
-                                            fontSize = 10.sp
-                                        ),
-                                        maxLines = 1
-                                    )
-                                }
-                            }
+                            HudMiniToggleIconButton(
+                                icon = Icons.Default.Psychology,
+                                isActive = moodOn,
+                                accentColor = moodAccent,
+                                contentDescription = if (moodOn) "Mood Sensor ON" else "Mood Sensor OFF",
+                                testTagName = "mood_sensor_home_switch",
+                                onClick = { handleMoodSensorToggle(!moodOn) }
+                            )
                         }
 
                         Spacer(Modifier.height(2.dp))
@@ -977,7 +875,7 @@ fun HudHomeScreen(
                         isListening = hudState.voiceState == VoiceState.LISTENING,
                         isBangla = isBangla,
                         onSelectPair = onSelectTranslatorPair,
-                        onStartSpeakToTranslate = { requestMicThen(handsFree = false) },
+                        onStartSpeakToTranslate = { requestOneShotMic() },
                         onTranslateTypedText = onTranslateTypedText,
                         onSpeakTranslation = onSpeakText,
                         onClose = { onToggleTranslatorMode(false) },
@@ -1045,7 +943,7 @@ fun HudHomeScreen(
                         onPickGallery = { launchHoloGallery() },
                         onCaptureCamera = { launchHoloCamera() },
                         onAskFollowUp = onAskHologramFollowUp,
-                        onStartVoiceFollowUp = { requestMicThen(handsFree = false) },
+                        onStartVoiceFollowUp = { requestOneShotMic() },
                         onSpeakSummary = onSpeakText,
                         onClose = onCloseHologramScanner,
                         modifier = Modifier
@@ -1226,7 +1124,7 @@ fun HudHomeScreen(
             }
         }
 
-        // 7. Signature Metallic-Ringed Circular Voice Mic Button + Command Input Dock
+        // 7. Single Merged Silent Center LIVE SOUL Circular Toggle + Command Input Dock
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1238,33 +1136,11 @@ fun HudHomeScreen(
                 .padding(horizontal = 14.dp, vertical = 6.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            val isListening = hudState.voiceState == VoiceState.LISTENING
-            Box(
-                modifier = Modifier.fillMaxWidth(),
-                contentAlignment = Alignment.Center
-            ) {
-                VoiceMicGoldButton(
-                    isListening = isListening,
-                    wakeWord = settings.wakeWord,
-                    audioLevel = hudState.audioLevel,
-                    onClick = {
-                        if (hudState.liveSoul.isActive) {
-                            onStopLiveSoul()
-                        } else if (isListening) {
-                            onStopVoice()
-                        } else {
-                            requestMicThen(handsFree = false)
-                        }
-                    }
-                )
-                LiveSoulDockButton(
-                    state = hudState.liveSoul,
-                    onClick = { launchLiveSoulSafely(fromEmpathyBanner = false) },
-                    modifier = Modifier
-                        .align(Alignment.CenterEnd)
-                        .padding(end = 2.dp)
-                )
-            }
+            VoiceMicGoldButton(
+                liveSoulState = hudState.liveSoul,
+                audioLevel = hudState.audioLevel,
+                onClick = { launchLiveSoulSafely(fromEmpathyBanner = false) }
+            )
 
             Spacer(Modifier.height(8.dp))
 
@@ -1295,7 +1171,12 @@ fun HudHomeScreen(
 
                 OutlinedTextField(
                     value = commandText,
-                    onValueChange = { commandText = it },
+                    onValueChange = {
+                        commandText = it
+                        if (it.isNotEmpty()) {
+                            onPauseLiveSoulForTyping()
+                        }
+                    },
                     placeholder = {
                         Text(
                             text = stringResource(R.string.command_hint),
@@ -1326,6 +1207,11 @@ fun HudHomeScreen(
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 50.dp)
+                        .onFocusChanged { focusState ->
+                            if (focusState.isFocused) {
+                                onPauseLiveSoulForTyping()
+                            }
+                        }
                         .testTag("command_input_field")
                 )
 

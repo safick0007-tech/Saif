@@ -102,10 +102,16 @@ class DirectGeminiRestClient(
                 }
                 if (resp.code == 400 || resp.code == 401 || resp.code == 403) {
                     val msg = extractApiErrorMessage(raw)
-                    return@withContext GeminiKeyVerificationResult.Invalid(
-                        resp.code,
+                    val isKeyInvalid = resp.code == 401 || resp.code == 403 ||
+                        raw.contains("API_KEY_INVALID", ignoreCase = true) ||
+                        msg.contains("API_KEY_INVALID", ignoreCase = true) ||
+                        msg.contains("API key not valid", ignoreCase = true)
+                    val reason = if (isKeyInvalid) {
                         "HTTP ${resp.code}: Invalid API key ($msg)"
-                    )
+                    } else {
+                        "HTTP ${resp.code}: $msg"
+                    }
+                    return@withContext GeminiKeyVerificationResult.Invalid(resp.code, reason)
                 }
                 // If specific model returned 404, verify the key itself via lightweight models list
                 if (resp.code == 404) {
@@ -446,8 +452,7 @@ class DirectGeminiRestClient(
         partsArray: JSONArray,
         enableGoogleSearch: Boolean,
         responseMimeType: String?,
-        temperature: Float,
-        includeZeroThinkingBudget: Boolean = true
+        temperature: Float
     ): AiResult {
         val cleanKey = apiKey.trim()
         val cleanModel = modelName.trim().removePrefix("models/").trim()
@@ -465,9 +470,7 @@ class DirectGeminiRestClient(
                 "generationConfig",
                 JSONObject().apply {
                     put("temperature", temperature.toDouble())
-                    if (includeZeroThinkingBudget) {
-                        put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
-                    }
+                    put("maxOutputTokens", if (responseMimeType.isNullOrBlank()) 1024 else 2048)
                     if (!responseMimeType.isNullOrBlank()) {
                         put("responseMimeType", responseMimeType)
                     }
@@ -492,21 +495,6 @@ class DirectGeminiRestClient(
             val raw = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
                 val apiMessage = extractApiErrorMessage(raw)
-                // If an older fallback model rejects thinkingConfig with HTTP 400, immediately retry without it
-                if (response.code == 400 && includeZeroThinkingBudget &&
-                    (apiMessage.contains("thinking", ignoreCase = true) || apiMessage.contains("Unknown name", ignoreCase = true))
-                ) {
-                    Log.w(REST_TAG, "Model $cleanModel does not accept thinkingConfig — retrying without thinkingBudget")
-                    return executeSingleModelCall(
-                        apiKey = apiKey,
-                        modelName = modelName,
-                        partsArray = partsArray,
-                        enableGoogleSearch = enableGoogleSearch,
-                        responseMimeType = responseMimeType,
-                        temperature = temperature,
-                        includeZeroThinkingBudget = false
-                    )
-                }
                 if (response.code == 429) {
                     throw RateLimitException("HTTP 429: $apiMessage")
                 }
@@ -523,9 +511,14 @@ class DirectGeminiRestClient(
                 ) {
                     throw ModelNotFoundOrUnsupportedException("HTTP ${response.code}: $apiMessage")
                 }
-                val friendlyMsg = when (response.code) {
-                    400, 401, 403 -> "Invalid or unauthorized Gemini API key. Check your key in Control → LLM Brain. ($apiMessage)"
-                    else -> "Gemini REST error (HTTP ${response.code}): ${apiMessage.take(180)}"
+                val isKeyInvalid = response.code == 401 || response.code == 403 ||
+                    raw.contains("API_KEY_INVALID", ignoreCase = true) ||
+                    apiMessage.contains("API_KEY_INVALID", ignoreCase = true) ||
+                    apiMessage.contains("API key not valid", ignoreCase = true)
+                val friendlyMsg = if (isKeyInvalid) {
+                    "Invalid or unauthorized Gemini API key. Check your key in Control → LLM Brain. ($apiMessage)"
+                } else {
+                    "Gemini REST error (HTTP ${response.code}): ${apiMessage.take(220)}"
                 }
                 throw IllegalStateException(friendlyMsg)
             }

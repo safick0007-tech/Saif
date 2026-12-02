@@ -661,6 +661,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     fun toggleLiveSoulCenterButton() {
         val current = liveSoulEngine.state.value
         when {
+            current.isActive && current.status == LiveSoulStatus.CONNECTING -> {
+                stopLiveSoulMode(null)
+            }
             current.isActive && current.status == LiveSoulStatus.PAUSED -> {
                 userManuallyPausedLiveSoul = false
                 voiceEngine.stopListening()
@@ -686,8 +689,13 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
      */
     fun pauseLiveSoulSilently(reason: String = "Paused • Tap to Resume") {
         val current = liveSoulEngine.state.value
-        if (current.isActive && current.status != LiveSoulStatus.PAUSED) {
-            liveSoulEngine.pauseListening(reason)
+        when {
+            current.isActive && current.status == LiveSoulStatus.CONNECTING -> {
+                liveSoulEngine.stopSession(null)
+            }
+            current.isActive && current.status != LiveSoulStatus.PAUSED -> {
+                liveSoulEngine.pauseListening(reason)
+            }
         }
     }
 

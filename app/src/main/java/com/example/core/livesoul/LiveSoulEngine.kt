@@ -57,12 +57,17 @@ import kotlin.math.sqrt
 private const val TAG = "LiveSoulEngine"
 private const val INPUT_SAMPLE_RATE = 16_000
 private const val OUTPUT_SAMPLE_RATE = 24_000
-private const val CONNECT_TIMEOUT_MS = 25_000L
+private const val CONNECT_ATTEMPT_TIMEOUT_MS = 8_000L
+private const val SETUP_COMPLETE_TIMEOUT_MS = 6_000L
 
-// Gemini 3.8 Live WebSocket models (primary) with seamless native-audio fallback chain
-private const val GEMINI_38_LIVE_MODEL = "gemini-3.8-flash-live-preview"
-private const val PRIMARY_LIVE_MODEL = "gemini-3.1-flash-live-preview"
-private const val FALLBACK_LIVE_MODEL = "gemini-2.5-flash-native-audio-preview-12-2025"
+// Ordered Gemini Live WebSocket fallback models (native audio first for lowest latency)
+private val DIRECT_LIVE_MODEL_CHAIN = listOf(
+    "models/gemini-2.5-flash-native-audio-preview-12-2025",
+    "models/gemini-3.1-flash-live-preview",
+    "models/gemini-3.8-live"
+)
+private const val PRIMARY_LIVE_MODEL = "gemini-2.5-flash-native-audio-preview-12-2025"
+private const val FALLBACK_LIVE_MODEL = "gemini-3.1-flash-live-preview"
 
 /**
  * Bidirectional real-time native audio engine for Mark-LVII "Live Soul Mode".
@@ -168,9 +173,9 @@ class LiveSoulEngine(
             return
         }
 
-        val savedOrPassedKey = directGeminiApiKey.trim()
-            .ifBlank { com.example.data.PermanentKeyStore.getGeminiApiKey(context) }
-        val resolvedApiKey = FirebaseSafeGuard.resolveDirectGeminiApiKey(savedOrPassedKey)
+        val savedOrPassedKey = directGeminiApiKey.replace("\\s+".toRegex(), "")
+            .ifBlank { com.example.data.PermanentKeyStore.getGeminiApiKey(context).replace("\\s+".toRegex(), "") }
+        val resolvedApiKey = FirebaseSafeGuard.resolveDirectGeminiApiKey(savedOrPassedKey).replace("\\s+".toRegex(), "")
         val canUseFirebase = FirebaseSafeGuard.isFirebaseAvailable(context)
         if (resolvedApiKey.isBlank() && !canUseFirebase) {
             if (!silentAutoStart) {
@@ -306,12 +311,14 @@ class LiveSoulEngine(
             } catch (e: Exception) {
                 Log.e(TAG, "Live Soul session connection failed", e)
                 val rawMsg = e.localizedMessage.orEmpty()
-                val userMsg = if (rawMsg.contains("FirebaseApp", ignoreCase = true)) {
-                    "Add your Direct Gemini API Key in Control → LLM Brain to activate Live Soul Mode."
-                } else {
-                    "Live Soul connection failed: ${rawMsg.ifBlank { "Check your Gemini API key or internet connection." }}"
+                val userMsg = when {
+                    e is LiveWebSocketException -> e.message ?: formatLiveErrorMessage(e.code, e.rawReason)
+                    rawMsg.contains("FirebaseApp", ignoreCase = true) ->
+                        "Add your Direct Gemini API Key in Control → LLM Brain to activate Live Soul Mode."
+                    else -> formatLiveErrorMessage(null, rawMsg.ifBlank { "Check your Gemini API key or internet connection." })
                 }
-                stopSessionInternal(notifyUnexpected = !silentAutoStart, reason = if (silentAutoStart) null else userMsg)
+                // Always reset immediately out of CONNECTING and display exact Live Error code/reason on HUD
+                stopSessionInternal(notifyUnexpected = true, reason = userMsg)
             }
         }
     }
@@ -389,34 +396,56 @@ class LiveSoulEngine(
         voiceName: String,
         systemPrompt: String
     ): DirectGeminiLiveSession {
-        val liveModels = listOf(
-            GEMINI_38_LIVE_MODEL,
-            PRIMARY_LIVE_MODEL,
-            FALLBACK_LIVE_MODEL
-        )
         var lastErr: Exception? = null
-        for ((index, modelName) in liveModels.withIndex()) {
-            try {
-                if (index > 0) {
-                    _state.update {
-                        it.copy(statusDetail = "Connecting Gemini Live channel ($modelName)...")
-                    }
+        for ((index, modelPath) in DIRECT_LIVE_MODEL_CHAIN.withIndex()) {
+            if (!isRunning.get()) throw CancellationException("Live Soul cancelled while connecting")
+            val shortModel = modelPath.removePrefix("models/")
+            if (index > 0) {
+                _state.update {
+                    if (it.isActive) it.copy(statusDetail = "Switching Live channel ($shortModel)...") else it
                 }
+            }
+            try {
                 return DirectGeminiLiveSession.connect(
                     apiKey = apiKey,
-                    modelName = modelName,
+                    modelName = modelPath,
                     voiceName = voiceName,
                     systemPrompt = systemPrompt,
-                    timeoutMs = CONNECT_TIMEOUT_MS
+                    includeRealtimeInputConfig = true,
+                    connectTimeoutMs = CONNECT_ATTEMPT_TIMEOUT_MS,
+                    setupCompleteTimeoutMs = SETUP_COMPLETE_TIMEOUT_MS
                 )
             } catch (e: CancellationException) {
                 throw e
+            } catch (err: LiveWebSocketException) {
+                lastErr = err
+                Log.w(TAG, "Direct Live ($modelPath) failed [code=${err.code}]: ${err.rawReason}")
+                // If model rejected realtimeInputConfig with WebSocket code 1007, immediately retry SAME model without realtimeInputConfig
+                if (err.code == 1007 && isRunning.get()) {
+                    Log.w(TAG, "Retrying $modelPath setup without realtimeInputConfig after code 1007")
+                    try {
+                        return DirectGeminiLiveSession.connect(
+                            apiKey = apiKey,
+                            modelName = modelPath,
+                            voiceName = voiceName,
+                            systemPrompt = systemPrompt,
+                            includeRealtimeInputConfig = false,
+                            connectTimeoutMs = CONNECT_ATTEMPT_TIMEOUT_MS,
+                            setupCompleteTimeoutMs = SETUP_COMPLETE_TIMEOUT_MS
+                        )
+                    } catch (retryCancel: CancellationException) {
+                        throw retryCancel
+                    } catch (retryErr: Exception) {
+                        lastErr = retryErr
+                        Log.w(TAG, "Direct Live ($modelPath without realtimeInputConfig) failed: ${retryErr.message}")
+                    }
+                }
             } catch (err: Exception) {
                 lastErr = err
-                Log.w(TAG, "Direct Live model ($modelName) failed: ${err.message}")
+                Log.w(TAG, "Direct Live model ($modelPath) failed: ${err.message}")
             }
         }
-        throw lastErr ?: IllegalStateException("Could not connect to Gemini 3.8 Live WebSocket.")
+        throw lastErr ?: LiveWebSocketException(null, "All Gemini Live channels failed to respond.")
     }
 
     private suspend fun connectWithModelFallback(
@@ -424,7 +453,7 @@ class LiveSoulEngine(
         systemPrompt: String
     ): LiveSession {
         if (!FirebaseSafeGuard.isFirebaseAvailable(context)) {
-            throw IllegalStateException("Add your Direct Gemini API Key in Control → LLM Brain to activate Live Soul Mode.")
+            throw LiveWebSocketException(401, "Add your Direct Gemini API Key in Control → LLM Brain to activate Live Soul Mode.")
         }
         val config = liveGenerationConfig {
             temperature = 0.85f
@@ -436,7 +465,7 @@ class LiveSoulEngine(
         val sysContent = content { text(systemPrompt) }
 
         return try {
-            withTimeout(CONNECT_TIMEOUT_MS) {
+            withTimeout(CONNECT_ATTEMPT_TIMEOUT_MS) {
                 Firebase.ai.liveModel(
                     modelName = PRIMARY_LIVE_MODEL,
                     generationConfig = config,
@@ -449,7 +478,7 @@ class LiveSoulEngine(
             _state.update {
                 it.copy(statusDetail = "Switching to native-audio fallback channel...")
             }
-            withTimeout(CONNECT_TIMEOUT_MS) {
+            withTimeout(CONNECT_ATTEMPT_TIMEOUT_MS) {
                 Firebase.ai.liveModel(
                     modelName = FALLBACK_LIVE_MODEL,
                     generationConfig = config,
@@ -499,7 +528,7 @@ class LiveSoulEngine(
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(4800)
 
-        val track = AudioTrack.Builder()
+        val trackBuilder = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
@@ -514,9 +543,13 @@ class LiveSoulEngine(
                     .build()
             )
             .setTransferMode(AudioTrack.MODE_STREAM)
-            .setBufferSizeInBytes(minPlayBuf * 2)
+            .setBufferSizeInBytes(minPlayBuf)
             .setSessionId(sessionId)
-            .build()
+
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            trackBuilder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+        }
+        val track = trackBuilder.build()
 
         audioTrack = track
         track.play()
@@ -528,8 +561,8 @@ class LiveSoulEngine(
         directSession: DirectGeminiLiveSession?
     ) {
         val record = audioRecord ?: return
-        // 80ms frame at 16kHz 16-bit mono = 1280 samples = 2560 bytes (sweet spot for low latency & smooth streaming)
-        val frameBytes = ByteArray(2560)
+        // Low-latency 60ms PCM chunk at 16kHz 16-bit mono = 960 samples = 1920 bytes (40ms-80ms window)
+        val frameBytes = ByteArray(1920)
         var sustainedSpeechFrames = 0
 
         try {
@@ -655,7 +688,7 @@ class LiveSoulEngine(
                         if (isRunning.get()) {
                             stopSessionInternal(
                                 notifyUnexpected = true,
-                                reason = "Live Soul stream disconnected (${event.error ?: "connection closed"})."
+                                reason = event.error ?: "Live Error: WebSocket stream closed."
                             )
                         }
                         break
@@ -796,9 +829,9 @@ class LiveSoulEngine(
                     } else it
                 }
 
-                // Write in responsive sub-chunks (~40ms = 1920 bytes at 24kHz mono) so barge-in stops instantaneously
+                // Stream immediately in 20ms sub-chunks (960 bytes at 24kHz mono) for zero-delay playback, 50Hz lip-sync & instant barge-in
                 var offset = 0
-                val step = 1920
+                val step = 960
                 while (offset < chunk.size && isRunning.get() && !bargeInFlushed.get() && !isMicPaused.get()) {
                     val len = minOf(step, chunk.size - offset)
                     val written = track.write(chunk, offset, len, AudioTrack.WRITE_BLOCKING)
@@ -1036,7 +1069,7 @@ class LiveSoulEngine(
             2. **Natural Laughter & Humor:** When the user cracks a joke, laughs, or shares joyful news, laugh genuinely and warmly (a real natural chuckle/laugh) and respond with charming wit.
             3. **Expressive Poetry & Recitation (কবিতা আবৃত্তি):** Whenever the user asks for a poem or recitation (e.g. "একটা কবিতা শোনাও", "আবৃত্তি করো", "Recite a poem"), recite an original or classic Bangla or English poem with genuine poetic rhythm, expressive pauses, rising-and-falling cadence, and deep emotion — never rush it like plain prose.
             4. **Gentle Acapella Singing & Humming:** Whenever the user asks you to sing in your own voice to cheer them up or soothe them (e.g. "তোমার নিজের গলায় একটা গান শোনাও", "Sing me a song"), gently sing or hum a short, original, soothing melodic tune (4–8 sweet lines) in Bangla or English directly with musical pitch and warmth.
-            5. **Natural Conversation Flow:** Keep regular conversational replies concise, warm, and natural (1–3 crisp spoken sentences unless asked for details) so the user can speak back or interrupt you effortlessly at any moment. Never output markdown symbols, bullet points, or stage-direction text out loud.
+            5. **Ultra-Fast Natural Conversation Flow:** Respond immediately once the user finishes speaking. Keep regular spoken Bengali or English replies crisp, warm, and naturally concise (1–2 short spoken sentences unless the user explicitly asks for details, a poem, or a song) so back-and-forth conversation feels instant and effortless. Never output markdown symbols, bullet points, or stage-direction text out loud.
         """.trimIndent()
     }
 

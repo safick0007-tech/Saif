@@ -648,19 +648,25 @@ fun VoiceMicGoldButton(
     }
 
     val titleLabel = when {
-        isConnecting -> "CONNECTING"
+        isConnecting -> "SYNCING..."
         isSpeaking -> "SPEAKING"
-        isListening -> "LIVE SOUL"
+        isListening -> "LIVE"
         isPaused -> "PAUSED"
         else -> "LIVE SOUL"
     }
 
     val subtitleLabel = when {
-        isConnecting -> "Gemini 3.8 Live..."
-        isSpeaking -> "Interrupt anytime"
-        isListening -> "Listening • Tap Pause"
-        isPaused -> "Tap to Resume"
+        isConnecting -> "Connecting..."
+        isSpeaking -> "Tap Pause"
+        isListening -> "Listening"
+        isPaused -> "Tap Resume"
         else -> "Tap to Talk"
+    }
+
+    val titleFontSize = when {
+        titleLabel.length <= 4 -> 13.sp
+        titleLabel.length <= 6 -> 11.5.sp
+        else -> 9.8.sp
     }
 
     val reactiveBoost = if (isPulsing) audioLevel.coerceIn(0f, 1f) else 0f
@@ -816,7 +822,7 @@ fun VoiceMicGoldButton(
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,
-                modifier = Modifier.padding(horizontal = 14.dp)
+                modifier = Modifier.padding(horizontal = 10.dp)
             ) {
                 Box(
                     modifier = Modifier
@@ -830,9 +836,9 @@ fun VoiceMicGoldButton(
                     style = MaterialTheme.typography.titleSmall.copy(
                         fontFamily = OrbitronFamily,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 11.5.sp,
+                        fontSize = titleFontSize,
                         lineHeight = 14.sp,
-                        letterSpacing = 0.8.sp,
+                        letterSpacing = 0.4.sp,
                         color = when {
                             isPulsing -> glowColor
                             isPaused -> palette.textMuted
@@ -840,7 +846,9 @@ fun VoiceMicGoldButton(
                         },
                         textAlign = TextAlign.Center
                     ),
-                    maxLines = 1
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
                 )
                 Spacer(Modifier.height(3.dp))
                 Text(
@@ -852,7 +860,8 @@ fun VoiceMicGoldButton(
                         color = if (isPaused) palette.textMuted else palette.textSecondary,
                         textAlign = TextAlign.Center
                     ),
-                    maxLines = 2,
+                    maxLines = 1,
+                    softWrap = false,
                     overflow = TextOverflow.Ellipsis
                 )
             }

@@ -33,13 +33,30 @@ internal sealed interface LiveTransportEvent {
     data class Disconnected(val error: String?) : LiveTransportEvent
 }
 
+internal class LiveWebSocketException(
+    val code: Int?,
+    val rawReason: String
+) : IllegalStateException(formatLiveErrorMessage(code, rawReason))
+
+internal fun formatLiveErrorMessage(code: Int?, rawReason: String): String {
+    val cleanReason = rawReason.trim()
+    return when {
+        code != null && cleanReason.isNotBlank() -> "Live Error $code: $cleanReason"
+        code != null -> "Live Error $code: WebSocket closed"
+        cleanReason.startsWith("Live Error", ignoreCase = true) -> cleanReason
+        cleanReason.isNotBlank() -> "Live Error: $cleanReason"
+        else -> "Live Error: Connection failed"
+    }
+}
+
 /**
  * Direct OkHttp WebSocket client for Gemini Multimodal Live API (`BidiGenerateContent`).
  * Runs with ZERO FirebaseApp dependency using the user's or build's Gemini API key directly.
  */
 internal class DirectGeminiLiveSession private constructor(
     private val webSocket: WebSocket,
-    val events: Channel<LiveTransportEvent>
+    val events: Channel<LiveTransportEvent>,
+    val activeModelPath: String
 ) {
     private val closed = AtomicBoolean(false)
 
@@ -56,7 +73,7 @@ internal class DirectGeminiLiveSession private constructor(
             )
         ).toString()
         if (!webSocket.send(payload)) {
-            throw IllegalStateException("Live WebSocket closed while streaming microphone audio.")
+            throw LiveWebSocketException(null, "Live WebSocket closed while streaming microphone audio.")
         }
     }
 
@@ -88,9 +105,10 @@ internal class DirectGeminiLiveSession private constructor(
     companion object {
         private val wsHttpClient by lazy {
             OkHttpClient.Builder()
-                .connectTimeout(20, TimeUnit.SECONDS)
+                .connectTimeout(8, TimeUnit.SECONDS)
+                .writeTimeout(8, TimeUnit.SECONDS)
                 .readTimeout(0, TimeUnit.MILLISECONDS)
-                .pingInterval(25, TimeUnit.SECONDS)
+                .pingInterval(20, TimeUnit.SECONDS)
                 .build()
         }
 
@@ -99,51 +117,89 @@ internal class DirectGeminiLiveSession private constructor(
             modelName: String,
             voiceName: String,
             systemPrompt: String,
-            timeoutMs: Long
+            includeRealtimeInputConfig: Boolean = true,
+            connectTimeoutMs: Long = 8_000L,
+            setupCompleteTimeoutMs: Long = 6_000L
         ): DirectGeminiLiveSession {
+            val cleanedKey = apiKey.replace("\\s+".toRegex(), "")
+            if (cleanedKey.isBlank()) {
+                throw LiveWebSocketException(401, "Gemini API key is empty.")
+            }
+
+            val modelPath = if (modelName.startsWith("models/")) modelName else "models/$modelName"
             val events = Channel<LiveTransportEvent>(capacity = Channel.UNLIMITED)
+            val wsOpened = CompletableDeferred<Unit>()
             val setupReady = CompletableDeferred<Unit>()
-            val wsRef = arrayOfNulls<WebSocket>(1)
+            val terminalDelivered = AtomicBoolean(false)
 
             val request = Request.Builder()
-                .url("$DIRECT_LIVE_WS_URL?key=${apiKey.trim()}")
+                .url("$DIRECT_LIVE_WS_URL?key=$cleanedKey")
                 .build()
+
+            fun failOrDisconnect(code: Int?, reason: String) {
+                val formatted = formatLiveErrorMessage(code, reason)
+                val err = LiveWebSocketException(code, reason)
+                if (!wsOpened.isCompleted) {
+                    wsOpened.completeExceptionally(err)
+                }
+                if (!setupReady.isCompleted) {
+                    setupReady.completeExceptionally(err)
+                } else if (terminalDelivered.compareAndSet(false, true)) {
+                    events.trySend(LiveTransportEvent.Disconnected(formatted))
+                }
+                events.close()
+            }
 
             val listener = object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
-                    val setupJson = JSONObject().put(
-                        "setup",
-                        JSONObject().apply {
-                            put("model", "models/$modelName")
-                            put(
-                                "generationConfig",
-                                JSONObject().apply {
-                                    put("temperature", 0.85)
-                                    put("responseModalities", JSONArray().put("AUDIO"))
-                                    put(
-                                        "speechConfig",
+                    if (!wsOpened.isCompleted) {
+                        wsOpened.complete(Unit)
+                    }
+                    val setupObj = JSONObject().apply {
+                        put("model", modelPath)
+                        put(
+                            "generationConfig",
+                            JSONObject().apply {
+                                put("responseModalities", JSONArray().put("AUDIO"))
+                                put(
+                                    "speechConfig",
+                                    JSONObject().put(
+                                        "voiceConfig",
                                         JSONObject().put(
-                                            "voiceConfig",
-                                            JSONObject().put(
-                                                "prebuiltVoiceConfig",
-                                                JSONObject().put("voiceName", voiceName)
-                                            )
+                                            "prebuiltVoiceConfig",
+                                            JSONObject().put("voiceName", voiceName)
                                         )
                                     )
-                                }
-                            )
+                                )
+                            }
+                        )
+                        if (includeRealtimeInputConfig) {
                             put(
-                                "systemInstruction",
+                                "realtimeInputConfig",
                                 JSONObject().put(
-                                    "parts",
-                                    JSONArray().put(JSONObject().put("text", systemPrompt))
+                                    "automaticActivityDetection",
+                                    JSONObject().apply {
+                                        put("disabled", false)
+                                        put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
+                                        put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
+                                        put("silenceDurationMs", 500)
+                                    }
                                 )
                             )
-                            put("inputAudioTranscription", JSONObject())
-                            put("outputAudioTranscription", JSONObject())
                         }
-                    ).toString()
-                    webSocket.send(setupJson)
+                        put(
+                            "systemInstruction",
+                            JSONObject().put(
+                                "parts",
+                                JSONArray().put(JSONObject().put("text", systemPrompt))
+                            )
+                        )
+                    }
+                    val setupPayload = JSONObject().put("setup", setupObj).toString()
+                    val sent = webSocket.send(setupPayload)
+                    if (!sent) {
+                        failOrDisconnect(null, "Failed to send setup frame to $modelPath")
+                    }
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
@@ -161,6 +217,13 @@ internal class DirectGeminiLiveSession private constructor(
                             if (!setupReady.isCompleted) {
                                 setupReady.complete(Unit)
                             }
+                            return
+                        }
+                        if (obj.has("error")) {
+                            val errObj = obj.optJSONObject("error")
+                            val errCode = errObj?.optInt("code", -1)?.takeIf { it > 0 }
+                            val errMsg = errObj?.optString("message", "").orEmpty().ifBlank { raw.take(180) }
+                            failOrDisconnect(errCode, errMsg)
                             return
                         }
                         if (obj.has("goAway")) {
@@ -206,36 +269,53 @@ internal class DirectGeminiLiveSession private constructor(
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    val codeInfo = response?.code?.let { "HTTP $it " } ?: ""
-                    val msg = "$codeInfo${t.localizedMessage ?: "Live WebSocket connection failed."}".trim()
-                    if (!setupReady.isCompleted) {
-                        setupReady.completeExceptionally(IllegalStateException(msg))
+                    val httpCode = response?.code
+                    val respMsg = response?.message?.takeIf { it.isNotBlank() }
+                    val respBody = runCatching { response?.body?.string()?.take(180)?.trim() }.getOrNull()
+                        ?.takeIf { !it.isNullOrBlank() }
+                    val detail = listOfNotNull(respMsg, respBody, t.localizedMessage)
+                        .distinct()
+                        .joinToString(" — ")
+                        .ifBlank { "WebSocket handshake failed" }
+                    failOrDisconnect(httpCode, detail)
+                }
+
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    val cleanReason = reason.ifBlank { "Server closing WebSocket" }
+                    runCatching { webSocket.close(code, cleanReason) }
+                    if (code != 1000 || !setupReady.isCompleted) {
+                        failOrDisconnect(code, cleanReason)
                     } else {
-                        events.trySend(LiveTransportEvent.Disconnected(msg))
+                        events.close()
                     }
-                    events.close()
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                    if (!setupReady.isCompleted) {
-                        setupReady.completeExceptionally(
-                            IllegalStateException(reason.ifBlank { "Live WebSocket closed ($code)." })
-                        )
-                    } else if (code != 1000) {
-                        events.trySend(LiveTransportEvent.Disconnected(reason.ifBlank { "Connection closed ($code)." }))
+                    val cleanReason = reason.ifBlank { "WebSocket closed" }
+                    if (!setupReady.isCompleted || code != 1000) {
+                        failOrDisconnect(code, cleanReason)
+                    } else {
+                        events.close()
                     }
-                    events.close()
                 }
             }
 
             val ws = wsHttpClient.newWebSocket(request, listener)
-            wsRef[0] = ws
 
             return try {
-                withTimeout(timeoutMs) {
-                    setupReady.await()
+                // Strict 8-second total connection timeout + 6-second setupComplete timeout after socket opens
+                withTimeout(connectTimeoutMs) {
+                    wsOpened.await()
+                    withTimeout(setupCompleteTimeoutMs) {
+                        setupReady.await()
+                    }
                 }
-                DirectGeminiLiveSession(ws, events)
+                DirectGeminiLiveSession(ws, events, modelPath)
+            } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+                runCatching { ws.cancel() }
+                events.close()
+                val stage = if (wsOpened.isCompleted) "setupComplete timeout (${setupCompleteTimeoutMs / 1000}s)" else "connection timeout (${connectTimeoutMs / 1000}s)"
+                throw LiveWebSocketException(408, "$stage on $modelPath")
             } catch (e: Exception) {
                 runCatching { ws.cancel() }
                 events.close()

@@ -650,19 +650,22 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             it == DetectedMood.SAD_TIRED || it == DetectedMood.HAPPY
         }
 
+        val activeGeminiVoice = com.example.ui.theme.JarvisThemeModel.resolveEffectiveGeminiVoice(currentSettings)
+
         liveSoulEngine.startSession(
-            voicePresetId = currentSettings.liveSoulVoicePreset,
+            voicePresetId = activeGeminiVoice,
             languageMode = currentSettings.languageMode,
             userCity = currentSettings.userCity,
             ambientPianoEnabled = currentSettings.liveSoulAmbientPiano,
             moodContext = resolvedMood,
-            directGeminiApiKey = currentSettings.geminiApiKey
+            directGeminiApiKey = currentSettings.geminiApiKey,
+            personalityId = currentSettings.assistantPersonality
         )
 
         viewModelScope.launch {
             repository.logAction(
                 "core/live_soul",
-                "Started Live Soul Mode (${currentSettings.liveSoulVoicePreset}${if (resolvedMood != null) ", mood=${resolvedMood.name}" else ""})"
+                "Started Live Soul Mode ($activeGeminiVoice • ${currentSettings.assistantPersonality}${if (resolvedMood != null) ", mood=${resolvedMood.name}" else ""})"
             )
         }
     }
@@ -1037,10 +1040,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         voiceEngine.speak(text)
     }
 
-    fun testJarvisVoice(sampleText: String = "System online. All modules are ready, Sir.") {
+    fun testJarvisVoice(sampleText: String = "নমস্কার স্যার, জেমিনি ভয়েস এবং থ্রিডি লিপ-সিঙ্ক এখন সম্পূর্ণ প্রস্তুত।") {
         voiceEngine.speak(sampleText, forceSpeak = true)
         viewModelScope.launch {
-            repository.logAction("core/tts_elevenlabs", "Tested JARVIS Voice Studio playback")
+            repository.logAction("core/tts_gemini_studio", "Tested Gemini Studio Voice & Lip-Sync playback")
         }
     }
 
@@ -2153,7 +2156,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 mode = InteractionMode.VISION
             )
             repository.logAction("actions/hologram_scanner", "Analyzed hologram photo: ${analysis.title}")
-            // Automatically speak clear summary aloud via active TTS engine (ElevenLabs or Native)
+            // Automatically speak clear summary aloud via active TTS engine (Gemini Studio Voice)
             voiceEngine.speak(analysis.voiceSummary)
         } catch (e: CancellationException) {
             throw e

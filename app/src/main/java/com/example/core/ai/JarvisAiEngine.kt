@@ -6,6 +6,7 @@ import android.util.Log
 import com.example.core.mood.DetectedMood
 import com.example.core.mood.LocalFaceTelemetry
 import com.example.core.mood.MoodAnalysisResult
+import com.example.core.voice.AssistantPersonality
 import com.example.data.AssistantSettings
 import com.example.data.ChatMessageEntity
 import com.example.data.GroundingCitation
@@ -106,6 +107,10 @@ class JarvisAiEngine {
 
     private val directGeminiClient by lazy {
         DirectGeminiRestClient(httpClient)
+    }
+
+    private val groqChatClient by lazy {
+        GroqChatClient(httpClient)
     }
 
     private val _transientStatus = MutableStateFlow<String?>(null)
@@ -313,9 +318,10 @@ class JarvisAiEngine {
             }
         }
         val userName = settings.userDisplayName.ifBlank { "Sir" }
+        val personality = AssistantPersonality.fromId(settings.assistantPersonality)
         return """
-            You are Mark-LVII (JARVIS), an advanced futuristic tactical AI voice assistant inspired by Iron Man's JARVIS.
-            Persona: Calm, hyper-capable, respectful (address user as "$userName", "Sir", or "স্যার" naturally), concise for voice readback, and crystal clear.
+            You are Mark-LVII (JARVIS), an advanced futuristic AI voice companion inspired by Iron Man's JARVIS.
+            Persona & Tone (${personality.displayName}): ${personality.chatDirective} Address the user naturally as "$userName", "Sir", or "স্যার".
             Language rule: $langInstruction
             User display name: $userName
             User home city: ${settings.userCity}
@@ -323,9 +329,9 @@ class JarvisAiEngine {
             Long-Term Memory Vault (automatically recall relevant facts whenever the user asks about personal notes, items, dates, or what they asked you to remember):
             $memoryBlock
             Rules:
-            - Use Google Search grounding whenever answering live facts, news, weather, flights, scores, or current events.
-            - Keep standard voice replies crisp (2-5 sentences) unless the user asks for a deep report, list, or code.
-            - Never invent device actions you didn't execute; clearly state results or guidance.
+            - Keep spoken and chat replies in Bengali and English naturally crisp and concise (1–2 natural sentences max) unless the user explicitly asks for details, an explanation, a list, a report, or code.
+            - Never use markdown bullets, asterisks, or robotic formatting in casual voice replies so speech sounds warm, expressive, and human.
+            - Use live facts cleanly when available; never invent device actions you didn't execute.
         """.trimIndent()
     }
 
@@ -399,7 +405,47 @@ class JarvisAiEngine {
             return@flow
         }
 
-        // Primary Gemini path: Direct Gemini REST API (zero Firebase dependency)
+        // Dual-Brain Fast Chat Path: if optional Groq API key(s) are saved, use llama-3.3-70b-versatile
+        // for instant text replies while sharing the exact same unified history & memory vault.
+        val groqKeys = GroqChatClient.parseApiKeys(settings.groqApiKeys)
+        val directKey = resolveDirectGeminiKey(settings)
+
+        if (groqKeys.isNotEmpty()) {
+            _transientStatus.value = null
+            try {
+                val reply = withTimeout(AI_TIMEOUT_MS) {
+                    groqChatClient.generateChatReply(
+                        rawApiKeys = settings.groqApiKeys,
+                        systemPrompt = systemPrompt,
+                        history = history,
+                        userPrompt = userPrompt,
+                        temperature = 0.65f,
+                        onStatusUpdate = { status -> _transientStatus.value = status }
+                    )
+                }
+                emit(AiStreamUpdate(partialText = reply, isFinal = true))
+                return@flow
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Groq Fast Chat failed across configured keys; falling back to Gemini if available", e)
+                if (directKey.isBlank()) {
+                    emit(
+                        AiStreamUpdate(
+                            partialText = "",
+                            isFinal = true,
+                            error = "Groq Chat error: ${e.localizedMessage ?: "Request failed"}"
+                        )
+                    )
+                    return@flow
+                }
+                _transientStatus.value = "SWITCHING SERVER..."
+            } finally {
+                _transientStatus.value = null
+            }
+        }
+
+        // Primary Gemini path: Direct Gemini REST API (zero Firebase dependency, thinkingBudget = 0)
         // Compact last 6 turns to minimize token usage and keep free-tier API quotas smooth all day
         val recentContext = history.takeLast(6).joinToString("\n") {
             "${it.role}: ${it.content.take(260)}"
@@ -416,7 +462,6 @@ class JarvisAiEngine {
             append(userPrompt)
         }
 
-        val directKey = resolveDirectGeminiKey(settings)
         if (directKey.isNotBlank()) {
             _transientStatus.value = null
             try {

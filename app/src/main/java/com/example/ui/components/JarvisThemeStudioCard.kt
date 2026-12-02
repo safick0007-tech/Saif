@@ -31,20 +31,12 @@ import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -55,6 +47,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.core.voice.GeminiStudioVoice
 import com.example.data.AssistantSettings
 import com.example.ui.theme.JarvisModelGender
 import com.example.ui.theme.JarvisThemeModel
@@ -65,8 +58,8 @@ import com.example.ui.theme.OrbitronFamily
 import java.util.Locale
 
 /**
- * Unified 7-Model Animated Theme Studio + ElevenLabs Voice Mode & Custom Voice ID Controller +
- * Live Caption Size Slider + Instant HUD Test Voice Launcher.
+ * Unified 7-Model Animated Theme Studio + Auto-Matched Gemini Studio Voice Mapping +
+ * Live Caption Size Slider + Instant HUD Test Voice & Lip-Sync Launcher.
  */
 @Composable
 fun JarvisThemeStudioCard(
@@ -78,11 +71,7 @@ fun JarvisThemeStudioCard(
     val palette = LocalJarvisPalette.current
     val activeModel = JarvisThemeModel.fromId(settings.selectedThemeModelId)
     val activeVoiceMode = JarvisVoiceMode.fromId(settings.voiceGenderMode)
-    val effectiveVoiceId = JarvisThemeModel.resolveEffectiveVoiceId(settings)
-
-    var customMaleId by remember(settings.customMaleVoiceId) { mutableStateOf(settings.customMaleVoiceId) }
-    var customFemaleId by remember(settings.customFemaleVoiceId) { mutableStateOf(settings.customFemaleVoiceId) }
-    var activeDirectId by remember(settings.elevenLabsVoiceId) { mutableStateOf(settings.elevenLabsVoiceId) }
+    val effectiveVoiceName = JarvisThemeModel.resolveEffectiveGeminiVoice(settings)
 
     val captionSizeSp = settings.holographicCaptionSizeSp.coerceIn(11f, 16f)
     val captionTier = when {
@@ -137,7 +126,7 @@ fun JarvisThemeStudioCard(
 
         Spacer(Modifier.height(6.dp))
         Text(
-            text = "Switch live animated HUD models (3 Male + 4 Female) with real-time lip-sync, flowing holographic hair physics, and auto-matched ElevenLabs v2 voices.",
+            text = "Switch live animated HUD models (3 Male + 4 Female) with real-time 3D lip-sync, flowing holographic hair physics, and auto-matched Gemini Studio native voices.",
             style = MaterialTheme.typography.bodySmall.copy(color = palette.textSecondary)
         )
 
@@ -163,11 +152,12 @@ fun JarvisThemeStudioCard(
                         .width(146.dp)
                         .testTag("theme_model_${model.id.lowercase()}")
                         .clickable {
-                            activeDirectId = model.defaultElevenLabsVoiceId
                             onUpdateSettings {
                                 it.copy(
                                     selectedThemeModelId = model.id,
-                                    elevenLabsVoiceId = model.defaultElevenLabsVoiceId
+                                    geminiVoiceOverride = "",
+                                    voiceGenderMode = JarvisVoiceMode.AUTO.id,
+                                    liveSoulVoicePreset = model.defaultGeminiVoiceName
                                 )
                             }
                         }
@@ -202,12 +192,13 @@ fun JarvisThemeStudioCard(
                                 }
                             ) {
                                 Text(
-                                    text = model.gender.label,
+                                    text = "${model.gender.label} • ${model.defaultGeminiVoiceName}",
                                     style = MaterialTheme.typography.labelSmall.copy(
-                                        fontSize = 9.sp,
+                                        fontSize = 8.5.sp,
                                         fontWeight = FontWeight.Bold,
                                         color = if (model.gender == JarvisModelGender.FEMALE) model.swatchPrimary else model.swatchAccent
                                     ),
+                                    maxLines = 1,
                                     modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
                                 )
                             }
@@ -250,7 +241,7 @@ fun JarvisThemeStudioCard(
 
         Spacer(Modifier.height(10.dp))
 
-        // Active Model ElevenLabs Voice Telemetry Bar
+        // Active Model Gemini Studio Voice Telemetry Bar
         Surface(
             shape = RoundedCornerShape(8.dp),
             color = palette.bgDeep,
@@ -259,14 +250,14 @@ fun JarvisThemeStudioCard(
         ) {
             Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)) {
                 Text(
-                    text = "VOICE: ${activeModel.voiceDescription}",
+                    text = "MAPPED GEMINI VOICE: $effectiveVoiceName — ${GeminiStudioVoice.descriptionFor(effectiveVoiceName)}",
                     style = MaterialTheme.typography.labelSmall.copy(
                         color = palette.primaryBright,
                         fontWeight = FontWeight.SemiBold
                     )
                 )
                 Text(
-                    text = "ID: $effectiveVoiceId • MODE: ${activeVoiceMode.label} • $ttsEngineStatus",
+                    text = "MODE: ${activeVoiceMode.label}${if (settings.geminiVoiceOverride.isNotBlank()) " (Manual Override)" else " (Theme Auto)"} • $ttsEngineStatus",
                     style = MaterialTheme.typography.labelSmall.copy(
                         fontFamily = JetBrainsMonoFamily,
                         color = palette.textSecondary,
@@ -280,7 +271,7 @@ fun JarvisThemeStudioCard(
 
         Spacer(Modifier.height(10.dp))
 
-        // Voice Mode Toggle (Auto Match Theme | Male | Female)
+        // Voice Match Mode Toggle (Auto Match Theme | Male | Female)
         Row(verticalAlignment = Alignment.CenterVertically) {
             Icon(
                 imageVector = Icons.Default.RecordVoiceOver,
@@ -290,7 +281,7 @@ fun JarvisThemeStudioCard(
             )
             Spacer(Modifier.width(6.dp))
             Text(
-                text = "ELEVENLABS VOICE MODE",
+                text = "THEME VOICE MATCHING",
                 style = MaterialTheme.typography.labelMedium.copy(color = palette.accentBright)
             )
         }
@@ -304,7 +295,14 @@ fun JarvisThemeStudioCard(
             JarvisVoiceMode.entries.forEach { mode ->
                 FilterChip(
                     selected = activeVoiceMode == mode,
-                    onClick = { onUpdateSettings { it.copy(voiceGenderMode = mode.id) } },
+                    onClick = {
+                        onUpdateSettings {
+                            it.copy(
+                                voiceGenderMode = mode.id,
+                                geminiVoiceOverride = ""
+                            )
+                        }
+                    },
                     label = { Text(mode.label) },
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = palette.primary.copy(alpha = 0.24f),
@@ -315,92 +313,7 @@ fun JarvisThemeStudioCard(
             }
         }
 
-        Spacer(Modifier.height(8.dp))
-
-        // Editable Custom ElevenLabs Voice IDs
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            OutlinedTextField(
-                value = activeDirectId,
-                onValueChange = { activeDirectId = it },
-                label = { Text("Active Model ElevenLabs Voice ID") },
-                singleLine = true,
-                colors = themeStudioTextFieldColors(),
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("theme_studio_active_voice_id_input")
-            )
-            OutlinedButton(
-                onClick = {
-                    onUpdateSettings { it.copy(elevenLabsVoiceId = activeDirectId.trim()) }
-                },
-                border = BorderStroke(1.dp, palette.primary),
-                modifier = Modifier.testTag("theme_studio_apply_active_voice_btn")
-            ) {
-                Text("Set", color = palette.primaryBright)
-            }
-        }
-
         Spacer(Modifier.height(6.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            OutlinedTextField(
-                value = customMaleId,
-                onValueChange = {
-                    customMaleId = it
-                    onUpdateSettings { s -> s.copy(customMaleVoiceId = it.trim()) }
-                },
-                label = { Text("Custom Male Voice ID") },
-                placeholder = { Text("Optional") },
-                singleLine = true,
-                colors = themeStudioTextFieldColors(),
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("custom_male_voice_id_input")
-            )
-            OutlinedTextField(
-                value = customFemaleId,
-                onValueChange = {
-                    customFemaleId = it
-                    onUpdateSettings { s -> s.copy(customFemaleVoiceId = it.trim()) }
-                },
-                label = { Text("Custom Female Voice ID") },
-                placeholder = { Text("Optional") },
-                singleLine = true,
-                colors = themeStudioTextFieldColors(),
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("custom_female_voice_id_input")
-            )
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = "Built-in Android Google TTS Fallback (${if (settings.androidTtsFallbackEnabled) "ON" else "OFF"})",
-                style = MaterialTheme.typography.labelSmall.copy(color = palette.textSecondary),
-                modifier = Modifier.weight(1f)
-            )
-            Switch(
-                checked = settings.androidTtsFallbackEnabled,
-                onCheckedChange = { enabled ->
-                    onUpdateSettings { it.copy(androidTtsFallbackEnabled = enabled) }
-                },
-                colors = SwitchDefaults.colors(
-                    checkedThumbColor = palette.bgDeep,
-                    checkedTrackColor = palette.primary
-                ),
-                modifier = Modifier.testTag("android_tts_fallback_switch")
-            )
-        }
 
         // Caption Font Size Slider synced directly inside Theme Studio
         Row(
@@ -414,15 +327,11 @@ fun JarvisThemeStudioCard(
             )
             TextButton(
                 onClick = {
-                    activeDirectId = activeModel.defaultElevenLabsVoiceId
-                    customMaleId = ""
-                    customFemaleId = ""
                     onUpdateSettings {
                         it.copy(
-                            elevenLabsVoiceId = activeModel.defaultElevenLabsVoiceId,
-                            customMaleVoiceId = "",
-                            customFemaleVoiceId = "",
-                            voiceGenderMode = JarvisVoiceMode.AUTO.id
+                            geminiVoiceOverride = "",
+                            voiceGenderMode = JarvisVoiceMode.AUTO.id,
+                            liveSoulVoicePreset = activeModel.defaultGeminiVoiceName
                         )
                     }
                 }
@@ -451,18 +360,14 @@ fun JarvisThemeStudioCard(
 
         Spacer(Modifier.height(4.dp))
 
-        // Test Voice Button (Jumps to HUD so user watches Live Lip-Sync + Flowing Hair + Curved Arch Captions!)
+        // Test Voice & Lip-Sync Button (Jumps to HUD so user watches Live Lip-Sync + Flowing Hair + Curved Arch Captions!)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Button(
                 onClick = {
-                    val sample = if (settings.languageMode == "EN") {
-                        "${activeModel.displayName} protocol online. All systems ready, Sir."
-                    } else {
-                        "${activeModel.displayName} মডেল অনলাইন স্যার। আপনার সকল সিস্টেম সম্পূর্ণ প্রস্তুত।"
-                    }
+                    val sample = "নমস্কার স্যার, আমি ${activeModel.displayName}। আমার জেমিনি ভয়েস এবং থ্রিডি লিপ-সিঙ্ক এখন সম্পূর্ণ প্রস্তুত।"
                     onTestVoiceOnHud(sample)
                 },
                 colors = ButtonDefaults.buttonColors(
@@ -470,7 +375,7 @@ fun JarvisThemeStudioCard(
                     contentColor = palette.bgDeep
                 ),
                 modifier = Modifier
-                    .weight(1.4f)
+                    .weight(1.45f)
                     .testTag("theme_studio_test_voice_button")
             ) {
                 Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -479,11 +384,11 @@ fun JarvisThemeStudioCard(
             }
             OutlinedButton(
                 onClick = {
-                    onTestVoiceOnHud("Hello Sir, ${activeModel.displayName} ElevenLabs voice and holographic animation are active.")
+                    onTestVoiceOnHud("Hello Sir, ${activeModel.displayName} Gemini Studio voice and holographic lip-sync are online.")
                 },
                 border = BorderStroke(1.dp, palette.accent),
                 modifier = Modifier
-                    .weight(0.85f)
+                    .weight(0.8f)
                     .testTag("theme_studio_test_voice_en_button")
             ) {
                 Text("EN Test", color = palette.accentBright, fontWeight = FontWeight.SemiBold)
@@ -491,14 +396,3 @@ fun JarvisThemeStudioCard(
         }
     }
 }
-
-@Composable
-private fun themeStudioTextFieldColors() = OutlinedTextFieldDefaults.colors(
-    focusedBorderColor = LocalJarvisPalette.current.primary,
-    unfocusedBorderColor = LocalJarvisPalette.current.borderPrimary,
-    focusedLabelColor = LocalJarvisPalette.current.primaryBright,
-    unfocusedLabelColor = LocalJarvisPalette.current.textSecondary,
-    cursorColor = LocalJarvisPalette.current.primaryBright,
-    focusedTextColor = LocalJarvisPalette.current.textPrimary,
-    unfocusedTextColor = LocalJarvisPalette.current.textPrimary
-)

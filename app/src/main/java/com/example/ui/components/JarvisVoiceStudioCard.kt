@@ -1,8 +1,11 @@
 package com.example.ui.components
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -14,29 +17,25 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.RestartAlt
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -46,29 +45,40 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.example.core.voice.EdgeTtsClient
-import com.example.core.voice.ElevenLabsTtsClient
-import com.example.core.voice.JarvisVoicePreset
+import androidx.compose.ui.unit.sp
+import com.example.core.ai.FirebaseSafeGuard
+import com.example.core.voice.AssistantPersonality
+import com.example.core.voice.GeminiStudioVoice
 import com.example.data.AssistantSettings
 import com.example.ui.theme.ArcCyan
 import com.example.ui.theme.ArcCyanBright
 import com.example.ui.theme.HudBorderCyan
 import com.example.ui.theme.HudDeepSpace
 import com.example.ui.theme.HudEmerald
+import com.example.ui.theme.HudPanelDark
 import com.example.ui.theme.HudTextPrimary
 import com.example.ui.theme.HudTextSecondary
 import com.example.ui.theme.JarvisGold
 import com.example.ui.theme.JarvisGoldBright
+import com.example.ui.theme.JarvisThemeModel
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.LocalJarvisPalette
-import java.util.Locale
+import com.example.ui.theme.OrbitronFamily
 
-private const val TEST_VOICE_EN = "System online. All modules are ready, Sir."
-private const val TEST_VOICE_BN = "সিস্টেম অনলাইন স্যার। আপনার সকল মডিউল এখন সম্পূর্ণ প্রস্তুত।"
-
+/**
+ * Clean "GEMINI STUDIO VOICE ENGINE" Control Card powered exclusively by the user's
+ * existing saved Direct Gemini API Key (zero extra key needed for voice).
+ *
+ * Includes:
+ * - Active 7-Theme mapped Gemini voice readout
+ * - Manual Voice Override dropdown (Auto Match Theme + all 10 Gemini native voices)
+ * - Personality / Tone selector (Friendly, Funny, Companion, Normal, Professional)
+ * - Cinematic JARVIS Helmet HUD Audio FX toggle
+ * - Built-in Android Google TTS Fallback switch (OFF by default)
+ * - Bengali "Test Voice & Lip-Sync" button
+ */
 @Composable
 fun JarvisVoiceStudioCard(
     settings: AssistantSettings,
@@ -77,25 +87,24 @@ fun JarvisVoiceStudioCard(
     onTestVoice: (String) -> Unit
 ) {
     val palette = LocalJarvisPalette.current
-    var apiKeyInput by remember(settings.elevenLabsApiKey) { mutableStateOf(settings.elevenLabsApiKey) }
-    var voiceIdInput by remember(settings.elevenLabsVoiceId) { mutableStateOf(settings.elevenLabsVoiceId) }
-    var showApiKey by remember { mutableStateOf(false) }
+    val activeModel = JarvisThemeModel.fromId(settings.selectedThemeModelId)
+    val effectiveVoiceName = JarvisThemeModel.resolveEffectiveGeminiVoice(settings)
+    val activePersonality = AssistantPersonality.fromId(settings.assistantPersonality)
+    val hasGeminiKey = FirebaseSafeGuard.resolveDirectGeminiApiKey(settings.geminiApiKey).isNotBlank()
 
-    val activePreset = JarvisVoicePreset.fromVoiceId(settings.elevenLabsVoiceId)
-    val isEdgeBanglaSelected = settings.ttsProvider == EdgeTtsClient.PROVIDER_EDGE_BANGLA_NEURAL
-    val isAndroidNativeSelected = settings.ttsProvider == "ANDROID_NATIVE"
-    val isElevenLabsSelected = !isEdgeBanglaSelected && !isAndroidNativeSelected
-    val isElevenLabsArmed = isElevenLabsSelected && settings.elevenLabsApiKey.isNotBlank()
-    val edgeVoiceProfile = EdgeTtsClient.resolveVoiceProfile(settings)
+    var voiceDropdownExpanded by remember { mutableStateOf(false) }
 
     HudGlassCard(accentGold = true) {
-        // Header + Live Engine Mode Badge
+        // Header + Active Gemini Voice Badge
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f)
+            ) {
                 Icon(
                     imageVector = Icons.Default.GraphicEq,
                     contentDescription = null,
@@ -104,28 +113,28 @@ fun JarvisVoiceStudioCard(
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = "VOICE ENGINE STUDIO",
-                    style = MaterialTheme.typography.labelLarge.copy(color = palette.accentBright)
+                    text = "GEMINI STUDIO VOICE ENGINE",
+                    style = MaterialTheme.typography.labelLarge.copy(
+                        fontFamily = OrbitronFamily,
+                        color = palette.accentBright
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
-            val badgeActive = isEdgeBanglaSelected || isElevenLabsArmed
+            Spacer(Modifier.width(6.dp))
             Surface(
                 shape = RoundedCornerShape(10.dp),
-                color = if (badgeActive) palette.statusActive.copy(alpha = 0.2f) else palette.primary.copy(alpha = 0.16f),
-                border = BorderStroke(1.dp, if (badgeActive) palette.statusActive else palette.primary),
+                color = if (hasGeminiKey) HudEmerald.copy(alpha = 0.20f) else JarvisGold.copy(alpha = 0.18f),
+                border = BorderStroke(1.dp, if (hasGeminiKey) HudEmerald else JarvisGold),
                 modifier = Modifier.testTag("voice_studio_engine_badge")
             ) {
                 Text(
-                    text = when {
-                        isEdgeBanglaSelected -> "BANGLA NEURAL • FREE"
-                        isElevenLabsArmed -> "ELEVENLABS V2"
-                        isAndroidNativeSelected -> "ANDROID TTS"
-                        settings.androidTtsFallbackEnabled -> "NATIVE ENABLED"
-                        else -> "KEY NEEDED (TTS OFF)"
-                    },
+                    text = if (hasGeminiKey) "GEMINI • ${effectiveVoiceName.uppercase()}" else "GEMINI KEY NEEDED",
                     style = MaterialTheme.typography.labelSmall.copy(
-                        color = if (badgeActive) palette.statusActive else palette.primaryBright,
-                        fontWeight = FontWeight.Bold
+                        color = if (hasGeminiKey) HudEmerald else JarvisGoldBright,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 10.sp
                     ),
                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                 )
@@ -134,211 +143,200 @@ fun JarvisVoiceStudioCard(
 
         Spacer(Modifier.height(6.dp))
         Text(
-            text = if (isEdgeBanglaSelected) {
-                "Free zero-API-key Indian Bangla Neural voice (${edgeVoiceProfile.voiceName}, pitch ${edgeVoiceProfile.pitch}, rate ${edgeVoiceProfile.rate}) synced with 3D lip-sync & Arc Reactor. Silent Android TTS fallback if offline."
-            } else {
-                "Choose free Indian Bangla Neural (Edge TTS), ElevenLabs (${ElevenLabsTtsClient.MODEL_MULTILINGUAL_V2}), or Android TTS — auto-synced with all 7 animated models."
-            },
+            text = "Powered directly by your saved Gemini API Key — zero extra voice key needed. Auto-maps all 7 animated HUD themes to expressive Gemini native voices synced with 3D lip-sync & Live Soul Mode.",
             style = MaterialTheme.typography.bodySmall.copy(color = palette.textSecondary)
         )
 
         Spacer(Modifier.height(8.dp))
-        // Live Active Telemetry Line
+
+        // Live Telemetry & Active Theme Voice Card
         Surface(
             shape = RoundedCornerShape(8.dp),
             color = palette.bgDeep,
             border = BorderStroke(1.dp, palette.borderPrimary),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Text(
-                text = "ACTIVE LINK: $ttsEngineStatus",
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontFamily = JetBrainsMonoFamily,
-                    color = palette.primaryBright
-                ),
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-            )
+            Column(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = "ACTIVE LINK: $ttsEngineStatus",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = JetBrainsMonoFamily,
+                        color = palette.primaryBright
+                    )
+                )
+                Text(
+                    text = "${activeModel.displayName} → $effectiveVoiceName (${GeminiStudioVoice.descriptionFor(effectiveVoiceName)})",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        color = palette.textSecondary,
+                        fontSize = 10.5.sp
+                    )
+                )
+            }
         }
 
         Spacer(Modifier.height(10.dp))
 
-        // Primary Voice Engine Selector: Indian Bangla Neural (Free) • ElevenLabs • Android TTS
-        Text(
-            text = "PRIMARY VOICE ENGINE",
-            style = MaterialTheme.typography.labelMedium.copy(color = ArcCyanBright)
-        )
-        Spacer(Modifier.height(4.dp))
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            FilterChip(
-                selected = isEdgeBanglaSelected,
-                onClick = {
-                    onUpdateSettings {
-                        it.copy(ttsProvider = EdgeTtsClient.PROVIDER_EDGE_BANGLA_NEURAL)
-                    }
-                },
-                label = { Text("Indian Bangla Neural (Free)") },
-                colors = FilterChipDefaults.filterChipColors(
-                    selectedContainerColor = HudEmerald.copy(alpha = 0.24f),
-                    selectedLabelColor = HudEmerald
-                ),
-                modifier = Modifier.testTag("voice_mode_edge_bangla_chip")
+        // Manual Voice Override Dropdown (Auto Match Theme + All 10 Voices)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                imageVector = Icons.Default.AutoAwesome,
+                contentDescription = null,
+                tint = ArcCyanBright,
+                modifier = Modifier.size(16.dp)
             )
-            FilterChip(
-                selected = isElevenLabsSelected,
-                onClick = {
-                    onUpdateSettings {
-                        it.copy(
-                            ttsProvider = "ELEVENLABS_CUSTOM",
-                            androidTtsFallbackEnabled = false
-                        )
-                    }
-                },
-                label = { Text("ElevenLabs") },
-                colors = FilterChipDefaults.filterChipColors(
-                    selectedContainerColor = palette.accent.copy(alpha = 0.22f),
-                    selectedLabelColor = palette.accentBright
-                ),
-                modifier = Modifier.testTag("voice_mode_elevenlabs_chip")
-            )
-            FilterChip(
-                selected = isAndroidNativeSelected,
-                onClick = {
-                    onUpdateSettings {
-                        it.copy(
-                            ttsProvider = "ANDROID_NATIVE",
-                            androidTtsFallbackEnabled = true
-                        )
-                    }
-                },
-                label = { Text("Android TTS") },
-                colors = FilterChipDefaults.filterChipColors(
-                    selectedContainerColor = palette.primary.copy(alpha = 0.22f),
-                    selectedLabelColor = palette.primaryBright
-                ),
-                modifier = Modifier.testTag("voice_mode_native_chip")
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = "VOICE OVERRIDE (10 GEMINI VOICES)",
+                style = MaterialTheme.typography.labelMedium.copy(color = ArcCyanBright)
             )
         }
+        Spacer(Modifier.height(5.dp))
 
-        if (isEdgeBanglaSelected) {
-            Spacer(Modifier.height(6.dp))
+        Box(modifier = Modifier.fillMaxWidth()) {
+            val isAuto = settings.geminiVoiceOverride.isBlank()
+            val selectedLabel = if (isAuto) {
+                "Auto Match Theme (${activeModel.defaultGeminiVoiceName} — ${activeModel.displayName})"
+            } else {
+                val matched = GeminiStudioVoice.fromName(settings.geminiVoiceOverride)
+                if (matched != null) {
+                    "${matched.voiceName} (${matched.genderLabel}) — ${matched.description}"
+                } else {
+                    settings.geminiVoiceOverride
+                }
+            }
+
             Surface(
-                shape = RoundedCornerShape(8.dp),
-                color = HudEmerald.copy(alpha = 0.12f),
-                border = BorderStroke(1.dp, HudEmerald.copy(alpha = 0.65f)),
+                shape = RoundedCornerShape(10.dp),
+                color = HudDeepSpace,
+                border = BorderStroke(1.dp, if (isAuto) HudBorderCyan else JarvisGold),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .testTag("edge_bangla_active_profile_banner")
+                    .testTag("gemini_voice_override_dropdown")
+                    .clickable { voiceDropdownExpanded = true }
             ) {
-                Text(
-                    text = "Active Neural Voice: ${edgeVoiceProfile.voiceName} (${if (edgeVoiceProfile.isFemale) "Female Theme" else "Male Theme"}) • Pitch ${edgeVoiceProfile.pitch} • Rate ${edgeVoiceProfile.rate} • Zero API Key",
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        color = HudEmerald,
-                        fontWeight = FontWeight.SemiBold
-                    ),
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
-                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 11.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = selectedLabel,
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            color = HudTextPrimary,
+                            fontWeight = FontWeight.SemiBold
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Icon(
+                        imageVector = Icons.Default.ArrowDropDown,
+                        contentDescription = "Select Gemini voice",
+                        tint = ArcCyanBright
+                    )
+                }
             }
-        } else if (isElevenLabsSelected) {
-            Spacer(Modifier.height(4.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(
-                    selected = settings.androidTtsFallbackEnabled,
-                    onClick = {
-                        onUpdateSettings {
-                            it.copy(androidTtsFallbackEnabled = !it.androidTtsFallbackEnabled)
+
+            DropdownMenu(
+                expanded = voiceDropdownExpanded,
+                onDismissRequest = { voiceDropdownExpanded = false },
+                modifier = Modifier
+                    .fillMaxWidth(0.86f)
+                    .background(HudPanelDark)
+            ) {
+                DropdownMenuItem(
+                    text = {
+                        Column {
+                            Text(
+                                text = "Auto Match Theme (${activeModel.defaultGeminiVoiceName})",
+                                color = if (isAuto) HudEmerald else HudTextPrimary,
+                                fontWeight = FontWeight.Bold,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            Text(
+                                text = "Automatically switches voice when changing HUD themes",
+                                color = HudTextSecondary,
+                                style = MaterialTheme.typography.labelSmall
+                            )
                         }
                     },
-                    label = {
-                        Text(if (settings.androidTtsFallbackEnabled) "Android Fallback: ON" else "Android Fallback: OFF")
+                    trailingIcon = {
+                        if (isAuto) {
+                            Icon(Icons.Default.Check, contentDescription = null, tint = HudEmerald, modifier = Modifier.size(16.dp))
+                        }
                     },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = palette.primary.copy(alpha = 0.22f),
-                        selectedLabelColor = palette.primaryBright
-                    ),
-                    modifier = Modifier.testTag("voice_mode_native_fallback_chip")
-                )
-            }
-        }
-
-        Spacer(Modifier.height(8.dp))
-
-        // ElevenLabs API Key Input (Saved Securely in DataStore)
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            OutlinedTextField(
-                value = apiKeyInput,
-                onValueChange = { apiKeyInput = it },
-                label = { Text("ElevenLabs API Key") },
-                placeholder = { Text("sk_...") },
-                visualTransformation = if (showApiKey) VisualTransformation.None else PasswordVisualTransformation(),
-                trailingIcon = {
-                    IconButton(onClick = { showApiKey = !showApiKey }) {
-                        Icon(
-                            imageVector = if (showApiKey) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                            contentDescription = if (showApiKey) "Hide API Key" else "Show API Key",
-                            tint = ArcCyanBright
-                        )
-                    }
-                },
-                singleLine = true,
-                colors = studioTextFieldColors(),
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("elevenlabs_api_key_input")
-            )
-            Button(
-                onClick = {
-                    val trimmed = apiKeyInput.trim()
-                    onUpdateSettings {
-                        it.copy(
-                            elevenLabsApiKey = trimmed,
-                            ttsProvider = if (trimmed.isNotBlank()) "ELEVENLABS_CUSTOM" else it.ttsProvider
-                        )
-                    }
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = JarvisGold, contentColor = HudDeepSpace),
-                modifier = Modifier.testTag("save_elevenlabs_key_button")
-            ) {
-                Icon(Icons.Default.Check, contentDescription = "Save ElevenLabs API Key", modifier = Modifier.size(18.dp))
-            }
-        }
-
-        if (settings.elevenLabsApiKey.isNotBlank()) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Key stored locally in DataStore (end-to-end HTTPS)",
-                    style = MaterialTheme.typography.labelSmall.copy(color = HudEmerald)
-                )
-                TextButton(
                     onClick = {
-                        apiKeyInput = ""
-                        onUpdateSettings { it.copy(elevenLabsApiKey = "") }
+                        voiceDropdownExpanded = false
+                        onUpdateSettings {
+                            it.copy(
+                                geminiVoiceOverride = "",
+                                ttsProvider = "GEMINI_STUDIO",
+                                liveSoulVoicePreset = activeModel.defaultGeminiVoiceName
+                            )
+                        }
                     }
-                ) {
-                    Text("Clear Key", color = JarvisGoldBright, style = MaterialTheme.typography.labelSmall)
+                )
+
+                GeminiStudioVoice.entries.forEach { voice ->
+                    val isSelected = settings.geminiVoiceOverride.equals(voice.voiceName, ignoreCase = true)
+                    DropdownMenuItem(
+                        text = {
+                            Column {
+                                Text(
+                                    text = "${voice.voiceName} (${voice.genderLabel})",
+                                    color = if (isSelected) JarvisGoldBright else HudTextPrimary,
+                                    fontWeight = FontWeight.SemiBold,
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                Text(
+                                    text = voice.description,
+                                    color = HudTextSecondary,
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                        },
+                        trailingIcon = {
+                            if (isSelected) {
+                                Icon(Icons.Default.Check, contentDescription = null, tint = JarvisGoldBright, modifier = Modifier.size(16.dp))
+                            }
+                        },
+                        onClick = {
+                            voiceDropdownExpanded = false
+                            onUpdateSettings {
+                                it.copy(
+                                    geminiVoiceOverride = voice.voiceName,
+                                    ttsProvider = "GEMINI_STUDIO",
+                                    liveSoulVoicePreset = voice.voiceName
+                                )
+                            }
+                        },
+                        modifier = Modifier.testTag("gemini_voice_option_${voice.voiceName.lowercase()}")
+                    )
                 }
             }
         }
 
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(10.dp))
 
-        // Voice Preset Selector (George, Daniel, Custom)
-        Text(
-            text = "VOICE PRESET SELECTOR",
-            style = MaterialTheme.typography.labelMedium.copy(color = ArcCyanBright)
-        )
+        // Personality / Tone Selector (Friendly, Funny, Companion, Normal, Professional)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                imageVector = Icons.Default.Psychology,
+                contentDescription = null,
+                tint = JarvisGoldBright,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = "PERSONALITY / TONE (${activePersonality.displayName.uppercase()})",
+                style = MaterialTheme.typography.labelMedium.copy(color = JarvisGoldBright)
+            )
+        }
         Spacer(Modifier.height(4.dp))
         Row(
             modifier = Modifier
@@ -346,74 +344,25 @@ fun JarvisVoiceStudioCard(
                 .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            JarvisVoicePreset.entries.forEach { preset ->
+            AssistantPersonality.entries.forEach { personality ->
+                val selected = personality == activePersonality
                 FilterChip(
-                    selected = activePreset == preset,
+                    selected = selected,
                     onClick = {
-                        voiceIdInput = preset.voiceId
-                        onUpdateSettings { it.copy(elevenLabsVoiceId = preset.voiceId) }
+                        onUpdateSettings { it.copy(assistantPersonality = personality.id) }
                     },
-                    label = { Text(preset.displayName) },
+                    label = { Text(personality.displayName) },
                     colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = ArcCyan.copy(alpha = 0.25f),
-                        selectedLabelColor = ArcCyanBright
+                        selectedContainerColor = JarvisGold.copy(alpha = 0.24f),
+                        selectedLabelColor = JarvisGoldBright
                     ),
-                    modifier = Modifier.testTag("voice_preset_${preset.name.lowercase()}")
+                    modifier = Modifier.testTag("personality_chip_${personality.id.lowercase()}")
                 )
             }
-            FilterChip(
-                selected = activePreset == null,
-                onClick = { /* Keeps custom field active */ },
-                label = { Text("Custom Voice ID") },
-                colors = FilterChipDefaults.filterChipColors(
-                    selectedContainerColor = JarvisGold.copy(alpha = 0.22f),
-                    selectedLabelColor = JarvisGoldBright
-                ),
-                modifier = Modifier.testTag("voice_preset_custom")
-            )
         }
-
-        activePreset?.let { preset ->
-            Text(
-                text = preset.subtitle,
-                style = MaterialTheme.typography.labelSmall.copy(color = HudTextSecondary)
-            )
-        }
-
-        Spacer(Modifier.height(6.dp))
-
-        // Custom Voice ID Input Field
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            OutlinedTextField(
-                value = voiceIdInput,
-                onValueChange = { voiceIdInput = it },
-                label = { Text("ElevenLabs Voice ID (Preset or Custom)") },
-                singleLine = true,
-                colors = studioTextFieldColors(),
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("elevenlabs_voice_id_input")
-            )
-            OutlinedButton(
-                onClick = { onUpdateSettings { it.copy(elevenLabsVoiceId = voiceIdInput) } },
-                border = BorderStroke(1.dp, ArcCyan),
-                modifier = Modifier.testTag("apply_voice_id_button")
-            ) {
-                Text("Apply", color = ArcCyanBright)
-            }
-        }
-
-        Spacer(Modifier.height(6.dp))
         Text(
-            text = "Tuned Profile: stability 0.55 • similarity 0.80 • style 0.35 • speaker_boost ON",
-            style = MaterialTheme.typography.labelSmall.copy(
-                fontFamily = JetBrainsMonoFamily,
-                color = HudTextSecondary
-            )
+            text = activePersonality.chatDirective,
+            style = MaterialTheme.typography.labelSmall.copy(color = HudTextSecondary)
         )
 
         Spacer(Modifier.height(10.dp))
@@ -444,7 +393,7 @@ fun JarvisVoiceStudioCard(
                         )
                     )
                     Text(
-                        text = "Iron Man Helmet HUD Equalizer + subtle room reverb + live Arc Reactor & lip-sync waveform.",
+                        text = "Helmet HUD Equalizer + subtle room presence + live Arc Reactor & 3D lip-sync waveform.",
                         style = MaterialTheme.typography.labelSmall.copy(color = HudTextSecondary)
                     )
                 }
@@ -463,89 +412,89 @@ fun JarvisVoiceStudioCard(
             }
         }
 
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(8.dp))
 
-        // Native Fallback Pitch & Speed Tuning
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+        // Built-in Android Google TTS Fallback Switch (OFF by default — strict error banner when OFF)
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = HudDeepSpace,
+            border = BorderStroke(
+                1.dp,
+                if (settings.androidTtsFallbackEnabled) JarvisGold else HudBorderCyan
+            ),
+            modifier = Modifier.fillMaxWidth()
         ) {
-            Text(
-                text = "NATIVE FALLBACK TUNING",
-                style = MaterialTheme.typography.labelMedium.copy(color = HudTextSecondary)
-            )
-            TextButton(
-                onClick = {
-                    onUpdateSettings { it.copy(ttsPitch = 0.85f, ttsSpeed = 0.95f) }
-                }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(Icons.Default.RestartAlt, contentDescription = null, tint = ArcCyanBright, modifier = Modifier.size(15.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("JARVIS Default (0.85 / 0.95)", color = ArcCyanBright, style = MaterialTheme.typography.labelSmall)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Built-in Android Google TTS Fallback (${if (settings.androidTtsFallbackEnabled) "ON" else "OFF"})",
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            color = if (settings.androidTtsFallbackEnabled) JarvisGoldBright else HudTextPrimary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    )
+                    Text(
+                        text = if (settings.androidTtsFallbackEnabled) {
+                            "Falls back to Android TTS if Gemini TTS encounters an error."
+                        } else {
+                            "Recommended OFF: Never uses robotic Android TTS; displays exact Gemini HTTP error on HUD if TTS fails."
+                        },
+                        style = MaterialTheme.typography.labelSmall.copy(color = HudTextSecondary)
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Switch(
+                    checked = settings.androidTtsFallbackEnabled,
+                    onCheckedChange = { enabled ->
+                        onUpdateSettings { it.copy(androidTtsFallbackEnabled = enabled) }
+                    },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = HudDeepSpace,
+                        checkedTrackColor = JarvisGold
+                    ),
+                    modifier = Modifier.testTag("android_tts_fallback_switch")
+                )
             }
         }
 
-        Text(
-            text = String.format(Locale.US, "Fallback Pitch: %.2fx (Deep British JARVIS: 0.85x)", settings.ttsPitch),
-            style = MaterialTheme.typography.labelSmall.copy(color = HudTextPrimary)
-        )
-        Slider(
-            value = settings.ttsPitch,
-            onValueChange = { v -> onUpdateSettings { it.copy(ttsPitch = v) } },
-            valueRange = 0.6f..1.4f,
-            colors = SliderDefaults.colors(thumbColor = JarvisGold, activeTrackColor = ArcCyan)
-        )
+        Spacer(Modifier.height(10.dp))
 
-        Text(
-            text = String.format(Locale.US, "Fallback Speech Rate: %.2fx (Calm Cadence: 0.95x)", settings.ttsSpeed),
-            style = MaterialTheme.typography.labelSmall.copy(color = HudTextPrimary)
-        )
-        Slider(
-            value = settings.ttsSpeed,
-            onValueChange = { v -> onUpdateSettings { it.copy(ttsSpeed = v) } },
-            valueRange = 0.6f..1.4f,
-            colors = SliderDefaults.colors(thumbColor = JarvisGold, activeTrackColor = ArcCyan)
-        )
-
-        Spacer(Modifier.height(6.dp))
-
-        // Test JARVIS Voice Button + Quick Bangla Test
+        // Bengali Test Voice & Lip-Sync Button + Quick EN Test
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Button(
-                onClick = { onTestVoice(TEST_VOICE_EN) },
+                onClick = {
+                    val sampleBn = "নমস্কার স্যার, আমি ${activeModel.displayName}। আমার জেমিনি ভয়েস $effectiveVoiceName এবং থ্রিডি লিপ-সিঙ্ক এখন সম্পূর্ণ প্রস্তুত।"
+                    onTestVoice(sampleBn)
+                },
                 colors = ButtonDefaults.buttonColors(containerColor = ArcCyan, contentColor = HudDeepSpace),
                 modifier = Modifier
-                    .weight(1.4f)
+                    .weight(1.45f)
                     .testTag("test_jarvis_voice_button")
             ) {
                 Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
-                Text("Test JARVIS Voice", fontWeight = FontWeight.Bold)
+                Text("Test Voice & Lip-Sync", fontWeight = FontWeight.Bold)
             }
             OutlinedButton(
-                onClick = { onTestVoice(TEST_VOICE_BN) },
+                onClick = {
+                    onTestVoice("System online, Sir. ${activeModel.displayName} with Gemini Studio voice $effectiveVoiceName is ready.")
+                },
                 border = BorderStroke(1.dp, JarvisGold),
                 modifier = Modifier
-                    .weight(0.9f)
-                    .testTag("test_jarvis_voice_bn_button")
+                    .weight(0.8f)
+                    .testTag("test_jarvis_voice_en_button")
             ) {
-                Text("বাংলা টেস্ট", color = JarvisGoldBright, fontWeight = FontWeight.SemiBold)
+                Text("EN Test", color = JarvisGoldBright, fontWeight = FontWeight.SemiBold)
             }
         }
     }
 }
-
-@Composable
-private fun studioTextFieldColors() = OutlinedTextFieldDefaults.colors(
-    focusedBorderColor = ArcCyan,
-    unfocusedBorderColor = HudBorderCyan,
-    focusedLabelColor = ArcCyanBright,
-    unfocusedLabelColor = HudTextSecondary,
-    cursorColor = ArcCyanBright,
-    focusedTextColor = HudTextPrimary,
-    unfocusedTextColor = HudTextPrimary
-)

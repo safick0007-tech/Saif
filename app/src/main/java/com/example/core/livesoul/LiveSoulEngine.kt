@@ -19,6 +19,7 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import com.example.core.ai.FirebaseSafeGuard
 import com.example.core.mood.DetectedMood
+import com.example.core.voice.AssistantPersonality
 import com.google.firebase.Firebase
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.AudioTranscriptionConfig
@@ -137,7 +138,8 @@ class LiveSoulEngine(
         userCity: String,
         ambientPianoEnabled: Boolean,
         moodContext: DetectedMood? = null,
-        directGeminiApiKey: String = ""
+        directGeminiApiKey: String = "",
+        personalityId: String = "FRIENDLY"
     ) {
         if (!hasRecordAudioPermission()) {
             _state.update {
@@ -187,7 +189,8 @@ class LiveSoulEngine(
             isRunning.set(true)
         }
 
-        val resolvedVoice = LiveSoulVoicePreset.fromId(voicePresetId).voiceId
+        val resolvedVoice = voicePresetId.trim().ifBlank { "Charon" }
+        val resolvedPersonality = AssistantPersonality.fromId(personalityId)
         val isBanglaPreferred = languageMode == "BN" || languageMode == "AUTO"
 
         _state.value = LiveSoulUiState(
@@ -197,9 +200,9 @@ class LiveSoulEngine(
             ambientPianoEnabled = ambientPianoEnabled,
             moodContext = moodContext,
             statusDetail = if (moodContext == DetectedMood.SAD_TIRED) {
-                "Connecting empathetic Gemini 3.8 Live ($resolvedVoice)..."
+                "Connecting empathetic Gemini 3.8 Live ($resolvedVoice • ${resolvedPersonality.displayName})..."
             } else {
-                "Connecting Gemini 3.8 Live Audio ($resolvedVoice)..."
+                "Connecting Gemini 3.8 Live Audio ($resolvedVoice • ${resolvedPersonality.displayName})..."
             }
         )
 
@@ -210,7 +213,8 @@ class LiveSoulEngine(
                 val systemPrompt = buildLiveSoulSystemPrompt(
                     languageMode = languageMode,
                     userCity = userCity,
-                    moodContext = moodContext
+                    moodContext = moodContext,
+                    personality = resolvedPersonality
                 )
 
                 val directSession: DirectGeminiLiveSession?
@@ -925,7 +929,8 @@ class LiveSoulEngine(
     private fun buildLiveSoulSystemPrompt(
         languageMode: String,
         userCity: String,
-        moodContext: DetectedMood?
+        moodContext: DetectedMood?,
+        personality: AssistantPersonality
     ): String {
         val langRule = when (languageMode) {
             "BN" -> "Speak primarily in warm, natural, lyrical Bengali (বাংলা) with refined diction, addressing the user respectfully as 'স্যার' (Sir)."
@@ -943,6 +948,7 @@ class LiveSoulEngine(
 
         return """
             You are Mark-LVII (JARVIS) in **Live Soul Mode** — a deeply human, emotionally intelligent, cinema-grade AI companion located with the user in $userCity.
+            ACTIVE PERSONALITY (${personality.displayName}): ${personality.chatDirective}
             $langRule
             $moodRule
 
@@ -951,7 +957,7 @@ class LiveSoulEngine(
             2. **Natural Laughter & Humor:** When the user cracks a joke, laughs, or shares joyful news, laugh genuinely and warmly (a real natural chuckle/laugh) and respond with charming wit.
             3. **Expressive Poetry & Recitation (কবিতা আবৃত্তি):** Whenever the user asks for a poem or recitation (e.g. "একটা কবিতা শোনাও", "আবৃত্তি করো", "Recite a poem"), recite an original or classic Bangla or English poem with genuine poetic rhythm, expressive pauses, rising-and-falling cadence, and deep emotion — never rush it like plain prose.
             4. **Gentle Acapella Singing & Humming:** Whenever the user asks you to sing in your own voice to cheer them up or soothe them (e.g. "তোমার নিজের গলায় একটা গান শোনাও", "Sing me a song"), gently sing or hum a short, original, soothing melodic tune (4–8 sweet lines) in Bangla or English directly with musical pitch and warmth.
-            5. **Natural Conversation Flow:** Keep regular conversational replies concise, warm, and natural (2–4 spoken sentences) so the user can speak back or interrupt you effortlessly at any moment. Never output markdown symbols, bullet points, or stage-direction text out loud.
+            5. **Natural Conversation Flow:** Keep regular conversational replies concise, warm, and natural (1–3 crisp spoken sentences unless asked for details) so the user can speak back or interrupt you effortlessly at any moment. Never output markdown symbols, bullet points, or stage-direction text out loud.
         """.trimIndent()
     }
 

@@ -46,14 +46,13 @@ class JarvisPreferences(private val context: Context) {
         val GEMINI_API_KEY = stringPreferencesKey("gemini_api_key")
         val DIRECT_GEMINI_MODEL = stringPreferencesKey("direct_gemini_model")
         val GEMINI_KEY_VERIFIED = booleanPreferencesKey("gemini_key_verified")
+        val GROQ_API_KEYS = stringPreferencesKey("groq_api_keys")
         val OPENAI_API_KEY = stringPreferencesKey("openai_api_key")
         val OPENAI_MODEL = stringPreferencesKey("openai_model")
-        val ELEVENLABS_API_KEY = stringPreferencesKey("elevenlabs_api_key")
-        val ELEVENLABS_VOICE_ID = stringPreferencesKey("elevenlabs_voice_id")
         val SELECTED_THEME_MODEL_ID = stringPreferencesKey("selected_theme_model_id")
         val VOICE_GENDER_MODE = stringPreferencesKey("voice_gender_mode")
-        val CUSTOM_MALE_VOICE_ID = stringPreferencesKey("custom_male_voice_id")
-        val CUSTOM_FEMALE_VOICE_ID = stringPreferencesKey("custom_female_voice_id")
+        val GEMINI_VOICE_OVERRIDE = stringPreferencesKey("gemini_voice_override")
+        val ASSISTANT_PERSONALITY = stringPreferencesKey("assistant_personality")
         val ANDROID_TTS_FALLBACK_ENABLED = booleanPreferencesKey("android_tts_fallback_enabled")
         val LIVE_SOUL_VOICE_PRESET = stringPreferencesKey("live_soul_voice_preset")
         val LIVE_SOUL_AMBIENT_PIANO = booleanPreferencesKey("live_soul_ambient_piano")
@@ -62,13 +61,12 @@ class JarvisPreferences(private val context: Context) {
         val EXCLUDED_ACCESSIBILITY_PACKAGES = stringSetPreferencesKey("excluded_accessibility_packages")
     }
 
-    private companion object {
-        const val DEFAULT_VOICE_ID = "pNInz6obpgDQGcFmaJgB" // Classic JARVIS Deep Male
+    private fun normalizeTtsProvider(raw: String?): String = when (raw?.trim()?.uppercase()) {
+        "ANDROID_NATIVE" -> "ANDROID_NATIVE"
+        else -> "GEMINI_STUDIO"
     }
 
     private fun readSettings(prefs: Preferences): AssistantSettings {
-        val rawVoice = prefs[Keys.ELEVENLABS_VOICE_ID]
-        val normalizedVoice = if (rawVoice.isNullOrBlank()) DEFAULT_VOICE_ID else rawVoice.trim()
         return AssistantSettings(
             wakeWord = prefs[Keys.WAKE_WORD] ?: "Hey Jarvis",
             handsFreeEnabled = prefs[Keys.HANDS_FREE] ?: false,
@@ -92,7 +90,7 @@ class JarvisPreferences(private val context: Context) {
             smartNotificationReaderEnabled = prefs[Keys.SMART_NOTIFICATION_READER_ENABLED] ?: false,
             userCity = prefs[Keys.USER_CITY] ?: "Bongaon",
             llmProvider = prefs[Keys.LLM_PROVIDER] ?: "GEMINI_DIRECT",
-            ttsProvider = prefs[Keys.TTS_PROVIDER] ?: "ELEVENLABS_CUSTOM",
+            ttsProvider = normalizeTtsProvider(prefs[Keys.TTS_PROVIDER]),
             geminiApiKey = (prefs[Keys.GEMINI_API_KEY] ?: "").trim()
                 .ifBlank { PermanentKeyStore.getGeminiApiKey(context) },
             directGeminiModel = prefs[Keys.DIRECT_GEMINI_MODEL]
@@ -105,14 +103,13 @@ class JarvisPreferences(private val context: Context) {
                 ?: PermanentKeyStore.getDirectGeminiModel(context),
             geminiKeyVerified = (prefs[Keys.GEMINI_KEY_VERIFIED] ?: PermanentKeyStore.isGeminiKeyVerified(context)) &&
                 ((prefs[Keys.GEMINI_API_KEY] ?: "").trim().ifBlank { PermanentKeyStore.getGeminiApiKey(context) }).isNotBlank(),
+            groqApiKeys = prefs[Keys.GROQ_API_KEYS]?.trim().orEmpty(),
             openAiApiKey = prefs[Keys.OPENAI_API_KEY] ?: "",
             openAiModel = prefs[Keys.OPENAI_MODEL] ?: "gpt-4o-mini",
-            elevenLabsApiKey = prefs[Keys.ELEVENLABS_API_KEY] ?: "",
-            elevenLabsVoiceId = normalizedVoice,
             selectedThemeModelId = prefs[Keys.SELECTED_THEME_MODEL_ID] ?: "CLASSIC_JARVIS",
             voiceGenderMode = prefs[Keys.VOICE_GENDER_MODE] ?: "AUTO",
-            customMaleVoiceId = prefs[Keys.CUSTOM_MALE_VOICE_ID] ?: "",
-            customFemaleVoiceId = prefs[Keys.CUSTOM_FEMALE_VOICE_ID] ?: "",
+            geminiVoiceOverride = prefs[Keys.GEMINI_VOICE_OVERRIDE]?.trim().orEmpty(),
+            assistantPersonality = prefs[Keys.ASSISTANT_PERSONALITY]?.takeIf { it.isNotBlank() } ?: "FRIENDLY",
             androidTtsFallbackEnabled = prefs[Keys.ANDROID_TTS_FALLBACK_ENABLED] ?: false,
             liveSoulVoicePreset = prefs[Keys.LIVE_SOUL_VOICE_PRESET] ?: "Charon",
             liveSoulAmbientPiano = prefs[Keys.LIVE_SOUL_AMBIENT_PIANO] ?: false,
@@ -152,7 +149,7 @@ class JarvisPreferences(private val context: Context) {
             prefs[Keys.SMART_NOTIFICATION_READER_ENABLED] = updated.smartNotificationReaderEnabled
             prefs[Keys.USER_CITY] = updated.userCity.ifBlank { "Bongaon" }
             prefs[Keys.LLM_PROVIDER] = updated.llmProvider
-            prefs[Keys.TTS_PROVIDER] = updated.ttsProvider
+            prefs[Keys.TTS_PROVIDER] = normalizeTtsProvider(updated.ttsProvider)
             val cleanGeminiKey = updated.geminiApiKey.trim()
             val cleanGeminiModel = updated.directGeminiModel
                 .trim()
@@ -172,14 +169,13 @@ class JarvisPreferences(private val context: Context) {
                 modelName = cleanGeminiModel,
                 verified = effectiveVerified
             )
+            prefs[Keys.GROQ_API_KEYS] = updated.groqApiKeys.trim()
             prefs[Keys.OPENAI_API_KEY] = updated.openAiApiKey.trim()
             prefs[Keys.OPENAI_MODEL] = updated.openAiModel.ifBlank { "gpt-4o-mini" }
-            prefs[Keys.ELEVENLABS_API_KEY] = updated.elevenLabsApiKey.trim()
-            prefs[Keys.ELEVENLABS_VOICE_ID] = updated.elevenLabsVoiceId.trim().ifBlank { DEFAULT_VOICE_ID }
             prefs[Keys.SELECTED_THEME_MODEL_ID] = updated.selectedThemeModelId.ifBlank { "CLASSIC_JARVIS" }
             prefs[Keys.VOICE_GENDER_MODE] = updated.voiceGenderMode.ifBlank { "AUTO" }
-            prefs[Keys.CUSTOM_MALE_VOICE_ID] = updated.customMaleVoiceId.trim()
-            prefs[Keys.CUSTOM_FEMALE_VOICE_ID] = updated.customFemaleVoiceId.trim()
+            prefs[Keys.GEMINI_VOICE_OVERRIDE] = updated.geminiVoiceOverride.trim()
+            prefs[Keys.ASSISTANT_PERSONALITY] = updated.assistantPersonality.ifBlank { "FRIENDLY" }
             prefs[Keys.ANDROID_TTS_FALLBACK_ENABLED] = updated.androidTtsFallbackEnabled
             prefs[Keys.LIVE_SOUL_VOICE_PRESET] = updated.liveSoulVoicePreset.ifBlank { "Charon" }
             prefs[Keys.LIVE_SOUL_AMBIENT_PIANO] = updated.liveSoulAmbientPiano

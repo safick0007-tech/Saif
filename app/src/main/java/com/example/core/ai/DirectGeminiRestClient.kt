@@ -446,7 +446,8 @@ class DirectGeminiRestClient(
         partsArray: JSONArray,
         enableGoogleSearch: Boolean,
         responseMimeType: String?,
-        temperature: Float
+        temperature: Float,
+        includeZeroThinkingBudget: Boolean = true
     ): AiResult {
         val cleanKey = apiKey.trim()
         val cleanModel = modelName.trim().removePrefix("models/").trim()
@@ -464,6 +465,9 @@ class DirectGeminiRestClient(
                 "generationConfig",
                 JSONObject().apply {
                     put("temperature", temperature.toDouble())
+                    if (includeZeroThinkingBudget) {
+                        put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+                    }
                     if (!responseMimeType.isNullOrBlank()) {
                         put("responseMimeType", responseMimeType)
                     }
@@ -488,6 +492,21 @@ class DirectGeminiRestClient(
             val raw = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
                 val apiMessage = extractApiErrorMessage(raw)
+                // If an older fallback model rejects thinkingConfig with HTTP 400, immediately retry without it
+                if (response.code == 400 && includeZeroThinkingBudget &&
+                    (apiMessage.contains("thinking", ignoreCase = true) || apiMessage.contains("Unknown name", ignoreCase = true))
+                ) {
+                    Log.w(REST_TAG, "Model $cleanModel does not accept thinkingConfig — retrying without thinkingBudget")
+                    return executeSingleModelCall(
+                        apiKey = apiKey,
+                        modelName = modelName,
+                        partsArray = partsArray,
+                        enableGoogleSearch = enableGoogleSearch,
+                        responseMimeType = responseMimeType,
+                        temperature = temperature,
+                        includeZeroThinkingBudget = false
+                    )
+                }
                 if (response.code == 429) {
                     throw RateLimitException("HTTP 429: $apiMessage")
                 }

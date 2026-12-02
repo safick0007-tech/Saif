@@ -63,7 +63,8 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.example.core.livesoul.LiveSoulStatus
 import com.example.core.livesoul.LiveSoulUiState
-import com.example.core.livesoul.LiveSoulVoicePreset
+import com.example.core.voice.AssistantPersonality
+import com.example.core.voice.GeminiStudioVoice
 import com.example.data.AssistantSettings
 import com.example.ui.theme.ArcCyan
 import com.example.ui.theme.ArcCyanBright
@@ -77,6 +78,7 @@ import com.example.ui.theme.HudTextPrimary
 import com.example.ui.theme.HudTextSecondary
 import com.example.ui.theme.JarvisGold
 import com.example.ui.theme.JarvisGoldBright
+import com.example.ui.theme.JarvisThemeModel
 import com.example.ui.theme.OrbitronFamily
 
 /**
@@ -384,7 +386,9 @@ fun LiveSoulSettingsCard(
     onStopLiveSoul: () -> Unit
 ) {
     val context = LocalContext.current
-    val activeVoice = LiveSoulVoicePreset.fromId(settings.liveSoulVoicePreset)
+    val activeModel = JarvisThemeModel.fromId(settings.selectedThemeModelId)
+    val syncedVoiceName = JarvisThemeModel.resolveEffectiveGeminiVoice(settings)
+    val activePersonality = AssistantPersonality.fromId(settings.assistantPersonality)
     val micPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -406,7 +410,7 @@ fun LiveSoulSettingsCard(
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = "LIVE SOUL MODE (GEMINI LIVE)",
+                    text = "LIVE SOUL (GEMINI 3.8 LIVE)",
                     style = MaterialTheme.typography.labelLarge.copy(color = JarvisGoldBright)
                 )
             }
@@ -417,7 +421,7 @@ fun LiveSoulSettingsCard(
                 modifier = Modifier.testTag("live_soul_settings_status_badge")
             ) {
                 Text(
-                    text = if (liveSoulState.isActive) "LIVE" else activeVoice.voiceId.uppercase(),
+                    text = if (liveSoulState.isActive) "LIVE" else syncedVoiceName.uppercase(),
                     style = MaterialTheme.typography.labelSmall.copy(
                         color = if (liveSoulState.isActive) HudEmerald else ArcCyanBright,
                         fontWeight = FontWeight.Bold
@@ -429,49 +433,34 @@ fun LiveSoulSettingsCard(
 
         Spacer(Modifier.height(6.dp))
         Text(
-            text = "Real-time bidirectional native audio powered by Firebase AI Logic (zero manual API key). Supports natural Bangla & English emotion, genuine laughter, poetic recitation, gentle acapella humming/singing, and instant mid-sentence barge-in with hardware AEC & Noise Suppression.",
+            text = "Real-time bidirectional Gemini 3.8 Live WebSocket audio using your saved Gemini API Key (bypasses Groq). Automatically syncs with your active theme's voice, Bengali language, and personality with instant barge-in.",
             style = MaterialTheme.typography.bodySmall.copy(color = HudTextSecondary)
         )
 
         Spacer(Modifier.height(10.dp))
 
-        Text(
-            text = "NATIVE VOICE PRESET (${activeVoice.titleEn})",
-            style = MaterialTheme.typography.labelMedium.copy(color = ArcCyanBright)
-        )
-        Spacer(Modifier.height(4.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = HudDeepSpace,
+            border = BorderStroke(1.dp, HudBorderCyan),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("live_soul_synced_voice_card")
         ) {
-            LiveSoulVoicePreset.entries.forEach { preset ->
-                val selected = activeVoice == preset
-                FilterChip(
-                    selected = selected,
-                    onClick = {
-                        onUpdateSettings { it.copy(liveSoulVoicePreset = preset.voiceId) }
-                    },
-                    label = {
-                        Text(
-                            text = preset.voiceId,
-                            textAlign = TextAlign.Center,
-                            maxLines = 1
-                        )
-                    },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = JarvisGold.copy(alpha = 0.26f),
-                        selectedLabelColor = JarvisGoldBright
-                    ),
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("live_soul_voice_${preset.voiceId.lowercase()}_chip")
+            Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                Text(
+                    text = "SYNCED THEME VOICE: $syncedVoiceName (${activeModel.displayName})",
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        color = ArcCyanBright,
+                        fontWeight = FontWeight.Bold
+                    )
+                )
+                Text(
+                    text = "${GeminiStudioVoice.descriptionFor(syncedVoiceName)} • Tone: ${activePersonality.displayName}",
+                    style = MaterialTheme.typography.labelSmall.copy(color = HudTextMuted)
                 )
             }
         }
-        Text(
-            text = "${activeVoice.titleEn} • ${activeVoice.subtitleBn}",
-            style = MaterialTheme.typography.labelSmall.copy(color = HudTextMuted)
-        )
 
         Spacer(Modifier.height(10.dp))
 
@@ -539,7 +528,7 @@ fun LiveSoulSettingsCard(
             ) {
                 Icon(Icons.Default.GraphicEq, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
-                Text("Launch Live Soul Mode (${activeVoice.voiceId})", fontWeight = FontWeight.Bold)
+                Text("Launch Live Soul ($syncedVoiceName)", fontWeight = FontWeight.Bold)
             }
         }
     }

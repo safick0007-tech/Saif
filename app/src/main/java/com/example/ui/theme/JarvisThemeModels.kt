@@ -71,14 +71,14 @@ data class JarvisThemePalette(
 
 /**
  * The 7 Live Animated Mark-LVII HUD Models (3 Male + 4 Female) with exact color palettes
- * and auto-matched ElevenLabs Multilingual v2 Voice IDs.
+ * and dedicated Gemini Studio native voices.
  */
 enum class JarvisThemeModel(
     val id: String,
     val displayName: String,
     val tagline: String,
     val gender: JarvisModelGender,
-    val defaultElevenLabsVoiceId: String,
+    val defaultGeminiVoiceName: String,
     val voiceDescription: String,
     val swatchPrimary: Color,
     val swatchAccent: Color
@@ -88,8 +88,8 @@ enum class JarvisThemeModel(
         displayName = "Classic JARVIS",
         tagline = "Tech Blue & Brushed Gold",
         gender = JarvisModelGender.MALE,
-        defaultElevenLabsVoiceId = "pNInz6obpgDQGcFmaJgB",
-        voiceDescription = "Deep, authoritative Iron Man JARVIS tone",
+        defaultGeminiVoiceName = "Charon",
+        voiceDescription = "Charon — Calm, deep JARVIS male voice",
         swatchPrimary = Color(0xFF00F0FF),
         swatchAccent = Color(0xFFFFD700)
     ),
@@ -98,8 +98,8 @@ enum class JarvisThemeModel(
         displayName = "Crimson Armor",
         tagline = "Fiery Iron Red & Armored Gold",
         gender = JarvisModelGender.MALE,
-        defaultElevenLabsVoiceId = "VR6AewLTigWG4xSOukaG",
-        voiceDescription = "Powerful, commanding deep male armor AI",
+        defaultGeminiVoiceName = "Fenrir",
+        voiceDescription = "Fenrir — Bold, strong male voice",
         swatchPrimary = Color(0xFFFF0909),
         swatchAccent = Color(0xFFFFB000)
     ),
@@ -108,8 +108,8 @@ enum class JarvisThemeModel(
         displayName = "Stealth Shadow",
         tagline = "Obsidian & Neon Emerald Matrix",
         gender = JarvisModelGender.MALE,
-        defaultElevenLabsVoiceId = "TxGEqnHWrfWFTfGW9XjX",
-        voiceDescription = "Deep, calm tactical stealth male voice",
+        defaultGeminiVoiceName = "Orus",
+        voiceDescription = "Orus — Sharp, smart male voice",
         swatchPrimary = Color(0xFF00FF66),
         swatchAccent = Color(0xFF9BB83E)
     ),
@@ -118,8 +118,8 @@ enum class JarvisThemeModel(
         displayName = "FRIDAY Rose",
         tagline = "Rose Gold & Pink Neon Crystal",
         gender = JarvisModelGender.FEMALE,
-        defaultElevenLabsVoiceId = "EXAVITQu4vr4xnSDxMaL",
-        voiceDescription = "Warm, enchanting FRIDAY female voice",
+        defaultGeminiVoiceName = "Kore",
+        voiceDescription = "Kore — Warm, melodic, lively female voice",
         swatchPrimary = Color(0xFFFF007F),
         swatchAccent = Color(0xFFE2A19E)
     ),
@@ -128,8 +128,8 @@ enum class JarvisThemeModel(
         displayName = "Nova Violet",
         tagline = "Cosmic Violet & Cyber Cyan Galaxy",
         gender = JarvisModelGender.FEMALE,
-        defaultElevenLabsVoiceId = "21m00Tcm4TlvDq8ikWAM",
-        voiceDescription = "Crisp, expressive futuristic female voice",
+        defaultGeminiVoiceName = "Achernar",
+        voiceDescription = "Achernar — Very soft, gentle female voice",
         swatchPrimary = Color(0xFF8A2BE2),
         swatchAccent = Color(0xFF00FFFF)
     ),
@@ -138,8 +138,8 @@ enum class JarvisThemeModel(
         displayName = "Aurora Pearl",
         tagline = "Frost Silver, Ice Blue & Diamond",
         gender = JarvisModelGender.FEMALE,
-        defaultElevenLabsVoiceId = "AZnzlk1XvdvUeBnXmlld",
-        voiceDescription = "Soft, serene crystalline female voice",
+        defaultGeminiVoiceName = "Vindemiatrix",
+        voiceDescription = "Vindemiatrix — Calm, sweet female voice",
         swatchPrimary = Color(0xFFA5F3FC),
         swatchAccent = Color(0xFFEAF4FF)
     ),
@@ -148,8 +148,8 @@ enum class JarvisThemeModel(
         displayName = "Aero Glow",
         tagline = "Rose Gold, Sapphire & Glossy Bubbles",
         gender = JarvisModelGender.FEMALE,
-        defaultElevenLabsVoiceId = "MF3mGyEYCl7XYWbV9V6O",
-        voiceDescription = "Lively, sweet, enchanting iridescent voice",
+        defaultGeminiVoiceName = "Sulafat",
+        voiceDescription = "Sulafat — Warm, expressive female voice",
         swatchPrimary = Color(0xFF007FFF),
         swatchAccent = Color(0xFFE8A4A0)
     );
@@ -462,33 +462,29 @@ enum class JarvisThemeModel(
         fun fromId(id: String): JarvisThemeModel =
             entries.firstOrNull { it.id.equals(id.trim(), ignoreCase = true) } ?: CLASSIC_JARVIS
 
-        fun resolveEffectiveVoiceId(settings: AssistantSettings): String {
+        fun resolveEffectiveGeminiVoice(settings: AssistantSettings): String {
+            val manualOverride = settings.geminiVoiceOverride.trim()
+            if (manualOverride.isNotBlank()) return manualOverride
+
             val activeModel = fromId(settings.selectedThemeModelId)
             val mode = JarvisVoiceMode.fromId(settings.voiceGenderMode)
 
             return when (mode) {
                 JarvisVoiceMode.MALE -> {
-                    val customMale = settings.customMaleVoiceId.trim()
-                    if (customMale.isNotBlank()) customMale
-                    else if (activeModel.gender == JarvisModelGender.MALE) {
-                        settings.elevenLabsVoiceId.trim().ifBlank { activeModel.defaultElevenLabsVoiceId }
+                    if (activeModel.gender == JarvisModelGender.MALE) {
+                        activeModel.defaultGeminiVoiceName
                     } else {
-                        CLASSIC_JARVIS.defaultElevenLabsVoiceId
+                        CLASSIC_JARVIS.defaultGeminiVoiceName
                     }
                 }
                 JarvisVoiceMode.FEMALE -> {
-                    val customFemale = settings.customFemaleVoiceId.trim()
-                    if (customFemale.isNotBlank()) customFemale
-                    else if (activeModel.gender == JarvisModelGender.FEMALE) {
-                        settings.elevenLabsVoiceId.trim().ifBlank { activeModel.defaultElevenLabsVoiceId }
+                    if (activeModel.gender == JarvisModelGender.FEMALE) {
+                        activeModel.defaultGeminiVoiceName
                     } else {
-                        FRIDAY_ROSE.defaultElevenLabsVoiceId
+                        FRIDAY_ROSE.defaultGeminiVoiceName
                     }
                 }
-                JarvisVoiceMode.AUTO -> {
-                    val direct = settings.elevenLabsVoiceId.trim()
-                    if (direct.isNotBlank()) direct else activeModel.defaultElevenLabsVoiceId
-                }
+                JarvisVoiceMode.AUTO -> activeModel.defaultGeminiVoiceName
             }
         }
     }

@@ -218,20 +218,19 @@ data class AssistantSettings(
     val smartNotificationReaderEnabled: Boolean = false, // Hands-free notification reader defaults OFF
     val userCity: String = "Bongaon",
     val llmProvider: String = "GEMINI_DIRECT", // GEMINI_DIRECT (Direct REST / Auto), GEMINI_FIREBASE, or OPENAI_CUSTOM
-    val ttsProvider: String = "ELEVENLABS_CUSTOM", // ELEVENLABS_CUSTOM (auto-fallback) or ANDROID_NATIVE
+    val ttsProvider: String = "GEMINI_STUDIO", // GEMINI_STUDIO (Native Gemini Voice) or ANDROID_NATIVE
     val geminiApiKey: String = "", // Direct Gemini API key (permanently stored, zero Firebase dependency)
     val directGeminiModel: String = "gemini-3.8-flash", // Primary chat model (auto-fallback to gemini-2.5-flash-lite on 429)
     val geminiKeyVerified: Boolean = false, // Persisted green "Verified" badge status for Gemini key
+    val groqApiKeys: String = "", // Optional comma-separated Groq API keys for ultra-fast llama-3.3-70b-versatile chat
     val openAiApiKey: String = "",
     val openAiModel: String = "gpt-4o-mini",
-    val elevenLabsApiKey: String = "",
-    val elevenLabsVoiceId: String = "pNInz6obpgDQGcFmaJgB", // Auto-synced to active theme model (Classic JARVIS default)
     val selectedThemeModelId: String = "CLASSIC_JARVIS", // 1 of 7 animated models
     val voiceGenderMode: String = "AUTO", // AUTO (Auto Match Theme), MALE, FEMALE
-    val customMaleVoiceId: String = "", // Optional custom ElevenLabs Male Voice ID override
-    val customFemaleVoiceId: String = "", // Optional custom ElevenLabs Female Voice ID override
+    val geminiVoiceOverride: String = "", // Blank = Auto Match Theme; or manual Gemini voice name (Kore, Charon, etc.)
+    val assistantPersonality: String = "FRIENDLY", // FRIENDLY, FUNNY, COMPANION, NORMAL, PROFESSIONAL
     val androidTtsFallbackEnabled: Boolean = false, // Built-in robotic Android TTS disabled by default
-    val liveSoulVoicePreset: String = "Charon", // Charon, Fenrir, or Puck
+    val liveSoulVoicePreset: String = "Charon", // Synced with active theme Gemini voice
     val liveSoulAmbientPiano: Boolean = false,
     val holographicArchCaptionsEnabled: Boolean = true, // Glossy Curved Holographic Live Captions (Default ON)
     val holographicCaptionSizeSp: Float = 13.5f, // Small (11sp) to Medium (16sp)

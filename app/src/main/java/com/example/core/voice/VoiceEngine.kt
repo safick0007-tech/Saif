@@ -13,7 +13,9 @@ import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
+import com.example.core.ai.FirebaseSafeGuard
 import com.example.data.AssistantSettings
+import com.example.data.PermanentKeyStore
 import com.example.ui.theme.JarvisThemeModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -49,8 +51,7 @@ class VoiceEngine(
     private val onVoiceError: (String) -> Unit
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val elevenLabsClient = ElevenLabsTtsClient()
-    private val edgeTtsClient = EdgeTtsClient()
+    private val geminiTtsClient = GeminiStudioTtsClient()
     private val audioFxController = JarvisAudioFxController()
 
     private var speechRecognizer: SpeechRecognizer? = null
@@ -103,19 +104,20 @@ class VoiceEngine(
 
     private fun buildIdleStatusSummary(settings: AssistantSettings): String {
         val fxTag = if (settings.cinematicFilterEnabled) "HUD FX ON" else "HUD FX OFF"
-        if (settings.ttsProvider == EdgeTtsClient.PROVIDER_EDGE_BANGLA_NEURAL) {
-            val profile = EdgeTtsClient.resolveVoiceProfile(settings)
-            return "Indian Bangla Neural (Free) • ${profile.shortName} • $fxTag"
-        }
-        val resolvedId = JarvisThemeModel.resolveEffectiveVoiceId(settings)
-        val preset = JarvisVoicePreset.labelFor(resolvedId)
+        val voiceName = JarvisThemeModel.resolveEffectiveGeminiVoice(settings)
+        val personality = AssistantPersonality.fromId(settings.assistantPersonality).displayName
+        val resolvedKey = FirebaseSafeGuard.resolveDirectGeminiApiKey(
+            settings.geminiApiKey.trim().ifBlank { PermanentKeyStore.getGeminiApiKey(context) }
+        )
         return when {
-            settings.ttsProvider != "ANDROID_NATIVE" && settings.elevenLabsApiKey.isNotBlank() ->
-                "ElevenLabs v2 • $preset • $fxTag"
-            settings.ttsProvider == "ANDROID_NATIVE" || settings.androidTtsFallbackEnabled ->
-                "Native Android TTS (${String.format(Locale.US, "%.2fx", settings.ttsPitch)}) • $fxTag"
+            settings.ttsProvider == "ANDROID_NATIVE" ->
+                "Android TTS (${String.format(Locale.US, "%.2fx", settings.ttsPitch)}) • $fxTag"
+            resolvedKey.isNotBlank() ->
+                "Gemini Studio Voice • $voiceName ($personality) • $fxTag"
+            settings.androidTtsFallbackEnabled ->
+                "Gemini Key Needed ($voiceName) • Android Fallback ON"
             else ->
-                "ElevenLabs v2 Ready ($preset) • Add API Key in Control • Android TTS OFF"
+                "Gemini Studio Voice ($voiceName) • Add Gemini Key in Control"
         }
     }
 
@@ -361,9 +363,11 @@ class VoiceEngine(
     }
 
     /**
-     * Speaks using ElevenLabs (`eleven_multilingual_v2`) when an API key is configured,
-     * with optional Iron Man Helmet HUD AudioEffect processing and zero-crash automatic
-     * fallback to tuned Android native TTS (0.85x pitch, 0.95x speed).
+     * Speaks asynchronously using Gemini Studio Voice (powered by the user's saved Direct Gemini API Key),
+     * playing the cached `.wav` file through Android `MediaPlayer` + real-time 3D lip-sync & Arc Reactor waveform.
+     *
+     * Strict Fallback Rule: Built-in Android Google TTS is OFF by default and is NEVER used silently when OFF;
+     * if Gemini TTS returns an error while fallback is OFF, the exact HTTP error banner is displayed on the HUD.
      */
     fun speak(rawText: String, forceSpeak: Boolean = false) {
         if (!currentSettings.ttsEnabled && !forceSpeak) return
@@ -381,164 +385,130 @@ class VoiceEngine(
 
         speakJob = scope.launch {
             try {
-                val resolvedVoiceId = JarvisThemeModel.resolveEffectiveVoiceId(settingsSnapshot)
-                val useEdgeBangla = settingsSnapshot.ttsProvider == EdgeTtsClient.PROVIDER_EDGE_BANGLA_NEURAL
-                val useElevenLabs = !useEdgeBangla &&
-                    settingsSnapshot.ttsProvider != "ANDROID_NATIVE" &&
-                    settingsSnapshot.elevenLabsApiKey.isNotBlank()
-                val allowNativeFallback = settingsSnapshot.ttsProvider == "ANDROID_NATIVE" ||
-                    settingsSnapshot.androidTtsFallbackEnabled
+                val voiceName = JarvisThemeModel.resolveEffectiveGeminiVoice(settingsSnapshot)
+                val useAndroidNativeOnly = settingsSnapshot.ttsProvider == "ANDROID_NATIVE"
+                val allowNativeFallback = useAndroidNativeOnly || settingsSnapshot.androidTtsFallbackEnabled
 
-                if (useEdgeBangla) {
-                    val profile = EdgeTtsClient.resolveVoiceProfile(settingsSnapshot)
-                    _ttsEngineStatus.value = "Indian Bangla Neural • ${profile.shortName}..."
-
-                    when (
-                        val result = edgeTtsClient.synthesizeToFile(
-                            context = context,
-                            settings = settingsSnapshot,
-                            text = cleanText
-                        )
-                    ) {
-                        is EdgeTtsSynthesisResult.Success -> {
-                            val started = playAudioFileWithFx(
-                                audioFile = result.audioFile,
-                                settings = settingsSnapshot,
-                                statusLabel = result.voiceLabel,
-                                wavEnvelope = null,
-                                onPlaybackFailed = { _ ->
-                                    scope.launch {
-                                        speakNativeAndroidTts(
-                                            cleanText = cleanText,
-                                            settings = settingsSnapshot,
-                                            fallbackReason = "Indian Bangla Neural (Offline Fallback • Android TTS)"
-                                        )
-                                    }
-                                }
-                            )
-                            if (started) return@launch
-                            speakNativeAndroidTts(
-                                cleanText = cleanText,
-                                settings = settingsSnapshot,
-                                fallbackReason = "Indian Bangla Neural (Fallback • Android TTS)"
-                            )
-                        }
-
-                        is EdgeTtsSynthesisResult.NetworkError -> {
-                            // Silent fallback to Android Google TTS when Edge Neural network request fails
-                            Log.w(TAG, "Edge Bangla Neural network fallback: ${result.reason}")
-                            speakNativeAndroidTts(
-                                cleanText = cleanText,
-                                settings = settingsSnapshot,
-                                fallbackReason = "Offline Fallback • Android TTS"
-                            )
-                        }
-                    }
-                    return@launch
-                }
-
-                if (useElevenLabs) {
-                    val presetName = JarvisVoicePreset.labelFor(resolvedVoiceId)
-                    _ttsEngineStatus.value = "ElevenLabs v2 • $presetName..."
-
-                    when (
-                        val result = elevenLabsClient.synthesizeToFile(
-                            context = context,
-                            apiKey = settingsSnapshot.elevenLabsApiKey,
-                            voiceId = resolvedVoiceId,
-                            text = cleanText
-                        )
-                    ) {
-                        is ElevenLabsSynthesisResult.Success -> {
-                            val started = playAudioFileWithFx(
-                                audioFile = result.audioFile,
-                                settings = settingsSnapshot,
-                                statusLabel = "ElevenLabs v2 • ${result.voiceLabel}",
-                                wavEnvelope = null,
-                                onPlaybackFailed = { errDetail ->
-                                    scope.launch {
-                                        if (allowNativeFallback) {
-                                            speakNativeAndroidTts(
-                                                cleanText = cleanText,
-                                                settings = settingsSnapshot,
-                                                fallbackReason = "ElevenLabs playback fallback — Native TTS active"
-                                            )
-                                        } else {
-                                            _ttsEngineStatus.value = "ElevenLabs audio playback error"
-                                            onVoiceError("ElevenLabs audio playback failed: $errDetail")
-                                            onSpeechCompleted()
-                                        }
-                                    }
-                                }
-                            )
-                            if (started) return@launch
-                            if (allowNativeFallback) {
-                                speakNativeAndroidTts(
-                                    cleanText = cleanText,
-                                    settings = settingsSnapshot,
-                                    fallbackReason = "MediaPlayer fallback — Native TTS active"
-                                )
-                            } else {
-                                _ttsEngineStatus.value = "ElevenLabs MediaPlayer setup failed"
-                                onVoiceError("ElevenLabs audio could not initialize MediaPlayer.")
-                                onSpeechCompleted()
-                            }
-                        }
-
-                        is ElevenLabsSynthesisResult.HttpError -> {
-                            val warning = "ElevenLabs HTTP ${result.httpCode}: ${result.reason}"
-                            _ttsEngineStatus.value = warning
-                            onVoiceError(warning)
-                            if (allowNativeFallback) {
-                                speakNativeAndroidTts(
-                                    cleanText = cleanText,
-                                    settings = settingsSnapshot,
-                                    fallbackReason = warning
-                                )
-                            } else {
-                                // Do NOT move lip-sync silently when ElevenLabs returns an HTTP error
-                                onSpeechCompleted()
-                            }
-                        }
-
-                        is ElevenLabsSynthesisResult.FallbackRequired -> {
-                            _ttsEngineStatus.value = result.reason
-                            if (allowNativeFallback) {
-                                speakNativeAndroidTts(
-                                    cleanText = cleanText,
-                                    settings = settingsSnapshot,
-                                    fallbackReason = result.reason
-                                )
-                            } else {
-                                onVoiceError(result.reason)
-                                onSpeechCompleted()
-                            }
-                        }
-                    }
-                } else if (allowNativeFallback) {
+                if (useAndroidNativeOnly) {
                     speakNativeAndroidTts(
                         cleanText = cleanText,
                         settings = settingsSnapshot,
                         fallbackReason = null
                     )
-                } else {
-                    // Android built-in TTS is disabled and no ElevenLabs key is set:
-                    // keep curved captions visible cleanly without fake silent mouth movement
-                    val presetName = JarvisVoicePreset.labelFor(resolvedVoiceId)
-                    _ttsEngineStatus.value = "ElevenLabs API key needed for $presetName (Android TTS OFF)"
-                    onSpeechCompleted()
+                    return@launch
+                }
+
+                val resolvedGeminiKey = FirebaseSafeGuard.resolveDirectGeminiApiKey(
+                    settingsSnapshot.geminiApiKey.trim()
+                        .ifBlank { PermanentKeyStore.getGeminiApiKey(context) }
+                )
+
+                if (resolvedGeminiKey.isBlank()) {
+                    val missingMsg = "Gemini Studio Voice ($voiceName) requires your Gemini API Key in Control → Direct Gemini AI."
+                    _ttsEngineStatus.value = "Gemini API Key Required ($voiceName)"
+                    if (allowNativeFallback) {
+                        speakNativeAndroidTts(
+                            cleanText = cleanText,
+                            settings = settingsSnapshot,
+                            fallbackReason = "Android TTS Fallback Active"
+                        )
+                    } else {
+                        onVoiceError(missingMsg)
+                        onSpeechCompleted()
+                    }
+                    return@launch
+                }
+
+                _ttsEngineStatus.value = "Gemini Studio Voice • $voiceName..."
+
+                when (
+                    val result = geminiTtsClient.synthesizeToWavFile(
+                        context = context,
+                        apiKey = resolvedGeminiKey,
+                        settings = settingsSnapshot,
+                        text = cleanText
+                    )
+                ) {
+                    is GeminiTtsSynthesisResult.Success -> {
+                        val envelope = if (result.isWav) {
+                            withContext(Dispatchers.IO) {
+                                audioFxController.extractWavAmplitudeEnvelope(result.audioFile, windowMs = 45)
+                            }
+                        } else null
+
+                        val started = playAudioFileWithFx(
+                            audioFile = result.audioFile,
+                            settings = settingsSnapshot,
+                            statusLabel = "Gemini Voice • ${result.voiceName}",
+                            wavEnvelope = envelope,
+                            onPlaybackFailed = { errDetail ->
+                                scope.launch {
+                                    if (allowNativeFallback) {
+                                        speakNativeAndroidTts(
+                                            cleanText = cleanText,
+                                            settings = settingsSnapshot,
+                                            fallbackReason = "Playback fallback — Android TTS active"
+                                        )
+                                    } else {
+                                        val err = "Gemini Voice playback failed: $errDetail"
+                                        _ttsEngineStatus.value = err
+                                        onVoiceError(err)
+                                        onSpeechCompleted()
+                                    }
+                                }
+                            }
+                        )
+                        if (started) return@launch
+                        if (allowNativeFallback) {
+                            speakNativeAndroidTts(
+                                cleanText = cleanText,
+                                settings = settingsSnapshot,
+                                fallbackReason = "MediaPlayer fallback — Android TTS active"
+                            )
+                        } else {
+                            val err = "Gemini Studio Voice could not initialize MediaPlayer."
+                            _ttsEngineStatus.value = err
+                            onVoiceError(err)
+                            onSpeechCompleted()
+                        }
+                    }
+
+                    is GeminiTtsSynthesisResult.HttpError -> {
+                        _ttsEngineStatus.value = result.reason
+                        onVoiceError(result.reason)
+                        if (allowNativeFallback) {
+                            speakNativeAndroidTts(
+                                cleanText = cleanText,
+                                settings = settingsSnapshot,
+                                fallbackReason = result.reason
+                            )
+                        } else {
+                            onSpeechCompleted()
+                        }
+                    }
+
+                    is GeminiTtsSynthesisResult.Failure -> {
+                        _ttsEngineStatus.value = result.reason
+                        onVoiceError(result.reason)
+                        if (allowNativeFallback) {
+                            speakNativeAndroidTts(
+                                cleanText = cleanText,
+                                settings = settingsSnapshot,
+                                fallbackReason = result.reason
+                            )
+                        } else {
+                            onSpeechCompleted()
+                        }
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (settingsSnapshot.ttsProvider == EdgeTtsClient.PROVIDER_EDGE_BANGLA_NEURAL ||
-                    settingsSnapshot.androidTtsFallbackEnabled ||
-                    settingsSnapshot.ttsProvider == "ANDROID_NATIVE"
-                ) {
+                if (settingsSnapshot.androidTtsFallbackEnabled || settingsSnapshot.ttsProvider == "ANDROID_NATIVE") {
                     Log.w(TAG, "Speech pipeline recovered via direct native TTS fallback", e)
-                    speakNativeDirect(cleanText, settingsSnapshot, "Recovered via Native TTS")
+                    speakNativeDirect(cleanText, settingsSnapshot, "Recovered via Android TTS")
                 } else {
-                    val errText = "ElevenLabs error: ${e.localizedMessage ?: "Audio link interrupted"}"
+                    val errText = "Gemini Voice error: ${e.localizedMessage ?: "Audio link interrupted"}"
                     _ttsEngineStatus.value = errText
                     onVoiceError(errText)
                     onSpeechCompleted()

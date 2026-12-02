@@ -24,6 +24,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.BatteryChargingFull
+import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteSweep
@@ -36,6 +38,8 @@ import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -66,6 +70,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.core.InstalledAppItem
 import com.example.core.accessibility.AccessibilitySafetyShield
@@ -154,6 +159,8 @@ fun ControlDashboardScreen(
     var cityInput by remember(settings.userCity) { mutableStateOf(settings.userCity) }
     var geminiKeyInput by remember(settings.geminiApiKey) { mutableStateOf(settings.geminiApiKey) }
     var geminiModelInput by remember(settings.directGeminiModel) { mutableStateOf(settings.directGeminiModel) }
+    var groqKeysInput by remember(settings.groqApiKeys) { mutableStateOf(settings.groqApiKeys) }
+    var showGroqKeys by remember { mutableStateOf(false) }
     var openAiKeyInput by remember(settings.openAiApiKey) { mutableStateOf(settings.openAiApiKey) }
     var openAiModelInput by remember(settings.openAiModel) { mutableStateOf(settings.openAiModel) }
     var customExcludePkgInput by remember { mutableStateOf("") }
@@ -177,12 +184,12 @@ fun ControlDashboardScreen(
                 )
             )
             Text(
-                text = "7-Model Theme Studio • ElevenLabs Voices • Safety Shield • Telemetry",
+                text = "7-Model Theme Studio • Gemini Studio Voices • Dual-Brain Chat • Safety Shield",
                 style = MaterialTheme.typography.bodySmall.copy(color = palette.textSecondary)
             )
         }
 
-        // 00. 7-Model Animated Theme Studio + ElevenLabs Voice Mode + Custom Voice IDs + Test Voice
+        // 00. 7-Model Animated Theme Studio + Auto-Matched Gemini Studio Voice Mapping + Test Voice
         item {
             JarvisThemeStudioCard(
                 settings = settings,
@@ -192,13 +199,13 @@ fun ControlDashboardScreen(
             )
         }
 
-        // 0A. Dedicated JARVIS Voice Studio Card (ElevenLabs API Key + Presets + Helmet HUD FX)
+        // 0A. Dedicated GEMINI STUDIO VOICE ENGINE Card (10 Native Voices + Personality + Helmet HUD FX)
         item {
             JarvisVoiceStudioCard(
                 settings = settings,
                 ttsEngineStatus = ttsEngineStatus,
                 onUpdateSettings = onUpdateSettings,
-                onTestVoice = onTestVoice
+                onTestVoice = onPreviewArchCaptions
             )
         }
 
@@ -625,26 +632,29 @@ fun ControlDashboardScreen(
                 Spacer(Modifier.height(8.dp))
                 val resolvedDirectGeminiKey = com.example.core.ai.FirebaseSafeGuard.resolveDirectGeminiApiKey(settings.geminiApiKey)
                 val firebaseReady = com.example.core.ai.FirebaseSafeGuard.isFirebaseAvailable()
+                val groqKeysCount = com.example.core.ai.GroqChatClient.parseApiKeys(settings.groqApiKeys).size
+                val activeGeminiVoice = com.example.ui.theme.JarvisThemeModel.resolveEffectiveGeminiVoice(settings)
                 val isGeminiVerified = geminiKeyVerifyState.isVerified ||
                     (settings.geminiKeyVerified && resolvedDirectGeminiKey.isNotBlank())
                 val modules = listOf(
-                    "Gemini AI Engine (3.8 Flash & Live)" to (
+                    "Dual-Brain Chat (Groq Fast / Gemini 3.8)" to (
                         when {
                             settings.llmProvider == "OPENAI_CUSTOM" && settings.openAiApiKey.isNotBlank() -> "OPENAI"
+                            groqKeysCount > 0 -> "GROQ FAST (${groqKeysCount}K)"
                             isGeminiVerified -> "VERIFIED • 3.8"
-                            resolvedDirectGeminiKey.isNotBlank() -> "DIRECT REST"
+                            resolvedDirectGeminiKey.isNotBlank() -> "GEMINI REST"
                             firebaseReady -> "AUTO ONLINE"
                             else -> "ADD API KEY"
                         }
                     ),
                     "Google Search Grounding Tool" to "ONLINE",
                     "Accessibility & Financial Safety Shield" to (if (accessibilityState.isOperational) "ENABLED" else "DISABLED"),
-                    "Voice Engine (Edge Bangla / ElevenLabs / HUD FX)" to (
+                    "Gemini Studio Voice & Lip-Sync Engine" to (
                         when {
                             !settings.ttsEnabled -> "MUTED"
-                            settings.ttsProvider == com.example.core.voice.EdgeTtsClient.PROVIDER_EDGE_BANGLA_NEURAL -> "EDGE BANGLA"
-                            settings.ttsProvider != "ANDROID_NATIVE" && settings.elevenLabsApiKey.isNotBlank() -> "ELEVENLABS"
-                            else -> "NATIVE"
+                            resolvedDirectGeminiKey.isNotBlank() -> "GEMINI • ${activeGeminiVoice.uppercase()}"
+                            settings.androidTtsFallbackEnabled -> "ANDROID TTS"
+                            else -> "ADD GEMINI KEY"
                         }
                     ),
                     "Lock-Screen Standby Service (mic FGS)" to (
@@ -1044,6 +1054,120 @@ fun ControlDashboardScreen(
                         Icon(Icons.Default.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("Save OpenAI Key Locally", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
+        // 4B. Optional Fast Chat — Groq API Key(s) (Ultra-Fast Dual-Brain with Multi-Key Rotation)
+        item {
+            val savedGroqKeys = com.example.core.ai.GroqChatClient.parseApiKeys(settings.groqApiKeys)
+            val isGroqArmed = savedGroqKeys.isNotEmpty()
+            HudGlassCard(accentGold = isGroqArmed) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Bolt,
+                            contentDescription = null,
+                            tint = if (isGroqArmed) HudEmerald else JarvisGoldBright,
+                            modifier = Modifier.size(19.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "FAST CHAT — GROQ API KEY(S)",
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                color = if (isGroqArmed) HudEmerald else JarvisGoldBright
+                            )
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (isGroqArmed) HudEmerald.copy(alpha = 0.20f) else HudPanelDark,
+                        border = BorderStroke(1.dp, if (isGroqArmed) HudEmerald else HudBorderCyan),
+                        modifier = Modifier.testTag("groq_fast_chat_status_badge")
+                    ) {
+                        Text(
+                            text = if (isGroqArmed) "ACTIVE • ${savedGroqKeys.size} KEY${if (savedGroqKeys.size > 1) "S" else ""}" else "OPTIONAL",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                color = if (isGroqArmed) HudEmerald else ArcCyanBright,
+                                fontWeight = FontWeight.Bold
+                            ),
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "Optional: Add one or more comma-separated Groq API keys (gsk_...) for ultra-fast Llama 3.3 70B text replies, automatically spoken by Gemini Studio Voice with shared conversation memory. Multiple keys auto-rotate on rate limits. Live Soul Mode always uses Gemini 3.8 Live directly.",
+                    style = MaterialTheme.typography.bodySmall.copy(color = HudTextSecondary)
+                )
+
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = groqKeysInput,
+                    onValueChange = { groqKeysInput = it },
+                    label = { Text("Fast Chat - Groq API Key(s) (comma-separated)") },
+                    placeholder = { Text("gsk_key1, gsk_key2...") },
+                    visualTransformation = if (showGroqKeys) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { showGroqKeys = !showGroqKeys }) {
+                            Icon(
+                                imageVector = if (showGroqKeys) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                contentDescription = if (showGroqKeys) "Hide Groq keys" else "Show Groq keys",
+                                tint = ArcCyanBright
+                            )
+                        }
+                    },
+                    maxLines = 2,
+                    colors = hudTextFieldColors(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("groq_api_keys_input")
+                )
+
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            val cleaned = com.example.core.ai.GroqChatClient
+                                .parseApiKeys(groqKeysInput)
+                                .joinToString(", ")
+                            groqKeysInput = cleaned
+                            onUpdateSettings { it.copy(groqApiKeys = cleaned) }
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (isGroqArmed) HudEmerald else JarvisGold,
+                            contentColor = HudDeepSpace
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("save_groq_api_keys_button")
+                    ) {
+                        Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Save Groq Key(s)", fontWeight = FontWeight.Bold)
+                    }
+                    if (isGroqArmed) {
+                        OutlinedButton(
+                            onClick = {
+                                groqKeysInput = ""
+                                onUpdateSettings { it.copy(groqApiKeys = "") }
+                            },
+                            modifier = Modifier.testTag("clear_groq_api_keys_button")
+                        ) {
+                            Text("Clear", color = JarvisGoldBright)
+                        }
                     }
                 }
             }

@@ -5,28 +5,45 @@ import com.example.data.ChatMessageEntity
 import com.example.data.MessageRole
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 private const val GROQ_TAG = "GroqChatClient"
 private const val GROQ_CHAT_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
+private const val GROQ_TOTAL_DEADLINE_MS = 6_000L
 
 /**
- * Ultra-fast Groq Chat client (`llama-3.3-70b-versatile`) with automatic multi-key rotation.
+ * Ultra-fast Groq Chat client (`llama-3.3-70b-versatile`) with strict 6-second timeout
+ * and automatic multi-key rotation.
  *
  * Supports comma-separated (or newline-separated) Groq API keys saved in DataStore.
- * If one key hits HTTP 429 (rate limit), 401/403, or 5xx, it seamlessly rotates to the next key
- * while preserving the unified conversation history & memory prompt.
+ * If Groq stalls past 6 seconds, hits HTTP 429, or errors out, it aborts immediately
+ * so the caller can seamlessly fall back to Gemini.
  */
 class GroqChatClient(
-    private val httpClient: OkHttpClient
+    httpClient: OkHttpClient
 ) {
+    private val groqHttpClient: OkHttpClient = httpClient.newBuilder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .writeTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(6, TimeUnit.SECONDS)
+        .callTimeout(6, TimeUnit.SECONDS)
+        .build()
+
     companion object {
         const val DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
 
@@ -97,9 +114,15 @@ class GroqChatClient(
         }.toString()
 
         val startIndex = (rotationCounter.get() and 0x7FFFFFFF) % keys.size
+        val deadlineMs = System.currentTimeMillis() + GROQ_TOTAL_DEADLINE_MS
         var lastError: Exception? = null
 
         for (attempt in keys.indices) {
+            val remainingMs = deadlineMs - System.currentTimeMillis()
+            if (remainingMs <= 300L) {
+                throw lastError ?: IllegalStateException("Groq request timed out after 6 seconds.")
+            }
+
             val keyIndex = (startIndex + attempt) % keys.size
             val apiKey = keys[keyIndex]
 
@@ -115,10 +138,20 @@ class GroqChatClient(
                     .post(payloadJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
                     .build()
 
-                httpClient.newCall(request).execute().use { response ->
-                    val rawBody = response.body?.string().orEmpty()
-                    if (!response.isSuccessful) {
-                        val code = response.code
+                val callClient = if (attempt == 0) {
+                    groqHttpClient
+                } else {
+                    groqHttpClient.newBuilder()
+                        .callTimeout(remainingMs, TimeUnit.MILLISECONDS)
+                        .readTimeout(remainingMs, TimeUnit.MILLISECONDS)
+                        .build()
+                }
+
+                val response = executeCancellable(callClient.newCall(request))
+                response.use { resp ->
+                    val rawBody = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        val code = resp.code
                         val apiMsg = extractErrorMessage(rawBody)
                         Log.w(GROQ_TAG, "Groq key #${keyIndex + 1} failed with HTTP $code: $apiMsg")
                         lastError = IllegalStateException("Groq HTTP $code: $apiMsg")
@@ -159,6 +192,28 @@ class GroqChatClient(
 
         throw lastError ?: IllegalStateException("All configured Groq API keys failed.")
     }
+
+    private suspend fun executeCancellable(call: Call): Response =
+        suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation {
+                runCatching { call.cancel() }
+            }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) {
+                        cont.resumeWithException(e)
+                    }
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    if (cont.isActive) {
+                        cont.resume(response)
+                    } else {
+                        runCatching { response.close() }
+                    }
+                }
+            })
+        }
 
     private fun extractErrorMessage(raw: String): String {
         return try {

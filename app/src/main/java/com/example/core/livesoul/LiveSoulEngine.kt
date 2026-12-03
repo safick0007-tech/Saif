@@ -496,7 +496,7 @@ class LiveSoulEngine(
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(3200)
 
-        val record = AudioRecord(
+        var record = AudioRecord(
             MediaRecorder.AudioSource.VOICE_COMMUNICATION,
             INPUT_SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
@@ -505,11 +505,21 @@ class LiveSoulEngine(
         )
         if (record.state != AudioRecord.STATE_INITIALIZED) {
             record.release()
+            record = AudioRecord(
+                MediaRecorder.AudioSource.MIC,
+                INPUT_SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                minRecBuf * 2
+            )
+        }
+        if (record.state != AudioRecord.STATE_INITIALIZED) {
+            record.release()
             throw IllegalStateException("AudioRecord failed to initialize at 16kHz PCM.")
         }
         audioRecord = record
 
-        // Attach hardware Acoustic Echo Canceler & Noise Suppressor for crisp full-duplex barge-in
+        // Attach hardware Acoustic Echo Canceler & Noise Suppressor for crisp full-duplex capture
         val sessionId = record.audioSessionId
         runCatching {
             if (AcousticEchoCanceler.isAvailable()) {
@@ -528,10 +538,12 @@ class LiveSoulEngine(
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(4800)
 
+        // Use USAGE_MEDIA + CONTENT_TYPE_SPEECH (NOT USAGE_VOICE_COMMUNICATION) so 24kHz replies
+        // always play loudly through the main loudspeaker (or connected headset) instead of the quiet earpiece.
         val trackBuilder = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build()
             )
@@ -543,8 +555,7 @@ class LiveSoulEngine(
                     .build()
             )
             .setTransferMode(AudioTrack.MODE_STREAM)
-            .setBufferSizeInBytes(minPlayBuf)
-            .setSessionId(sessionId)
+            .setBufferSizeInBytes(minPlayBuf * 2)
 
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
             trackBuilder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
@@ -582,11 +593,11 @@ class LiveSoulEngine(
                 val chunk = if (readCount == frameBytes.size) frameBytes.copyOf() else frameBytes.copyOf(readCount)
                 val rms = computePcm16Rms(chunk)
 
-                // True client-side barge-in guard: if user speaks clearly over AI (AEC-cleaned), flush AudioTrack immediately
+                // True client-side barge-in guard: require clear sustained user voice over loudspeaker so playback never self-interrupts
                 if (isJarvisPlayingAudio.get()) {
-                    if (rms > 0.22f) {
+                    if (rms > 0.34f) {
                         sustainedSpeechFrames++
-                        if (sustainedSpeechFrames >= 2 && bargeInFlushed.compareAndSet(false, true)) {
+                        if (sustainedSpeechFrames >= 4 && bargeInFlushed.compareAndSet(false, true)) {
                             flushPlaybackImmediately("User interrupted")
                         }
                     } else {
@@ -829,6 +840,10 @@ class LiveSoulEngine(
                     } else it
                 }
 
+                if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                    runCatching { track.play() }
+                }
+
                 // Stream immediately in 20ms sub-chunks (960 bytes at 24kHz mono) for zero-delay playback, 50Hz lip-sync & instant barge-in
                 var offset = 0
                 val step = 960
@@ -889,17 +904,11 @@ class LiveSoulEngine(
             previousAudioMode = am.mode
             @Suppress("DEPRECATION")
             previousSpeakerphone = am.isSpeakerphoneOn
-            am.mode = AudioManager.MODE_IN_COMMUNICATION
-            // Route to speakerphone unless wired/Bluetooth headset is connected so hands-free conversation sounds rich
-            val hasExternalHeadset = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { dev ->
-                dev.type == android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET ||
-                    dev.type == android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
-                    dev.type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                    dev.type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
-                    dev.type == android.media.AudioDeviceInfo.TYPE_USB_HEADSET
+            // Keep MODE_NORMAL so USAGE_MEDIA AudioTrack plays loudly via the main loudspeaker
+            // (and never triggers earpiece routing or false telecom/in-call state detection).
+            if (am.mode != AudioManager.MODE_NORMAL) {
+                am.mode = AudioManager.MODE_NORMAL
             }
-            @Suppress("DEPRECATION")
-            am.isSpeakerphoneOn = !hasExternalHeadset
         }
     }
 

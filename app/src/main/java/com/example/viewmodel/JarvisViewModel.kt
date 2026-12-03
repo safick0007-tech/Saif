@@ -354,6 +354,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         // Sync Live Soul Mode (Gemini Live Native Audio) into HUD, Arc Reactor waveform & Holographic Avatar lip-sync
         viewModelScope.launch {
             liveSoulEngine.state.collect { soul ->
+                inAppCallMonitor.setJarvisOwnMicActive(soul.isActive && soul.status != LiveSoulStatus.PAUSED)
                 _hudState.update { state ->
                     if (soul.isActive) {
                         val isPaused = soul.status == LiveSoulStatus.PAUSED
@@ -2308,59 +2309,85 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     activeTaskLabel = taskLabel
                 )
             }
-            val history = repository.getRecentMessages(6)
-            val mems = repository.getAllMemoriesOnce()
-            val curSettings = settings.value
-            val telemetry = _hudState.value.telemetry.toPromptSummary()
+            try {
+                val history = repository.getRecentMessages(6)
+                val mems = repository.getAllMemoriesOnce()
+                val curSettings = settings.value
+                val telemetry = _hudState.value.telemetry.toPromptSummary()
 
-            aiEngine.streamConversation(
-                userPrompt = prompt,
-                history = history,
-                memories = mems,
-                settings = curSettings,
-                telemetrySummary = telemetry
-            ).collect { update ->
-                if (update.error != null) {
-                    val safeErr = sanitizeHudError(update.error)
-                    _hudState.update {
-                        it.copy(
-                            isAiThinking = false,
-                            streamingReply = "",
-                            errorBanner = safeErr,
-                            activeTaskLabel = if (safeErr != null) "ERROR // RETRY READY" else "STANDBY // ALL SYSTEMS NOMINAL"
-                        )
+                aiEngine.streamConversation(
+                    userPrompt = prompt,
+                    history = history,
+                    memories = mems,
+                    settings = curSettings,
+                    telemetrySummary = telemetry
+                ).collect { update ->
+                    if (update.error != null) {
+                        val safeErr = sanitizeHudError(update.error) ?: update.error
+                        _hudState.update {
+                            it.copy(
+                                isAiThinking = false,
+                                streamingReply = "",
+                                errorBanner = safeErr,
+                                activeTaskLabel = "ERROR // RETRY READY"
+                            )
+                        }
+                    } else if (!update.isFinal) {
+                        _hudState.update {
+                            it.copy(
+                                streamingReply = update.partialText,
+                                streamingCitations = update.citations,
+                                spokenCaptionText = if (update.partialText.isNotBlank()) update.partialText else it.spokenCaptionText,
+                                captionUpdatedAtMs = if (update.partialText.isNotBlank()) System.currentTimeMillis() else it.captionUpdatedAtMs
+                            )
+                        }
+                    } else {
+                        val finalText = update.partialText.trim()
+                        if (finalText.isNotBlank()) {
+                            // Render text reply on the HUD immediately BEFORE TTS audio generation starts
+                            _hudState.update {
+                                it.copy(
+                                    isAiThinking = false,
+                                    streamingReply = "",
+                                    streamingCitations = emptyList(),
+                                    errorBanner = null,
+                                    spokenCaptionText = finalText,
+                                    captionUpdatedAtMs = System.currentTimeMillis(),
+                                    activeTaskLabel = "STANDBY // ALL SYSTEMS NOMINAL"
+                                )
+                            }
+                            repository.addMessage(
+                                role = MessageRole.JARVIS,
+                                content = finalText,
+                                mode = InteractionMode.HUD,
+                                citations = update.citations
+                            )
+                            // Speak asynchronously so text display is never blocked by TTS synthesis
+                            voiceEngine.speak(finalText)
+                        } else {
+                            _hudState.update {
+                                it.copy(
+                                    isAiThinking = false,
+                                    streamingReply = "",
+                                    errorBanner = "Empty reply received from AI server. Please try again.",
+                                    activeTaskLabel = "ERROR // RETRY READY"
+                                )
+                            }
+                        }
                     }
-                } else if (!update.isFinal) {
-                    _hudState.update {
-                        it.copy(
-                            streamingReply = update.partialText,
-                            streamingCitations = update.citations,
-                            spokenCaptionText = if (update.partialText.isNotBlank()) update.partialText else it.spokenCaptionText,
-                            captionUpdatedAtMs = if (update.partialText.isNotBlank()) System.currentTimeMillis() else it.captionUpdatedAtMs
-                        )
-                    }
-                } else {
-                    val finalText = update.partialText
-                    // Display Gemini response on the HUD curved captions IMMEDIATELY without waiting for audio generation
-                    _hudState.update {
-                        it.copy(
-                            isAiThinking = false,
-                            streamingReply = "",
-                            streamingCitations = emptyList(),
-                            spokenCaptionText = if (finalText.isNotBlank()) finalText else it.spokenCaptionText,
-                            captionUpdatedAtMs = if (finalText.isNotBlank()) System.currentTimeMillis() else it.captionUpdatedAtMs,
-                            activeTaskLabel = "STANDBY // ALL SYSTEMS NOMINAL"
-                        )
-                    }
-                    if (finalText.isNotBlank()) {
-                        repository.addMessage(
-                            role = MessageRole.JARVIS,
-                            content = finalText,
-                            mode = InteractionMode.HUD,
-                            citations = update.citations
-                        )
-                        voiceEngine.speak(finalText)
-                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Typed chat request failed unexpectedly", e)
+                val errMsg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "AI request failed. Please retry."
+                _hudState.update {
+                    it.copy(
+                        isAiThinking = false,
+                        streamingReply = "",
+                        errorBanner = sanitizeHudError(errMsg) ?: errMsg,
+                        activeTaskLabel = "ERROR // RETRY READY"
+                    )
                 }
             }
         }

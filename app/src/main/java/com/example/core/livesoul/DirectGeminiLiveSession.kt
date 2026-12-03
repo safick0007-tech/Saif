@@ -66,10 +66,12 @@ internal class DirectGeminiLiveSession private constructor(
         val payload = JSONObject().put(
             "realtimeInput",
             JSONObject().put(
-                "audio",
-                JSONObject()
-                    .put("mimeType", "audio/pcm;rate=16000")
-                    .put("data", b64)
+                "mediaChunks",
+                JSONArray().put(
+                    JSONObject()
+                        .put("mimeType", "audio/pcm;rate=16000")
+                        .put("data", b64)
+                )
             )
         ).toString()
         if (!webSocket.send(payload)) {
@@ -247,7 +249,7 @@ internal class DirectGeminiLiveSession private constructor(
                                 val inlineData = parts.optJSONObject(i)?.optJSONObject("inlineData") ?: continue
                                 val mime = inlineData.optString("mimeType", "")
                                 val b64 = inlineData.optString("data", "")
-                                if (mime.startsWith("audio/", ignoreCase = true) && b64.isNotBlank()) {
+                                if (b64.isNotBlank() && (mime.isBlank() || mime.startsWith("audio/", ignoreCase = true))) {
                                     val decoded = Base64.decode(b64, Base64.DEFAULT)
                                     if (decoded.isNotEmpty()) pcmChunks.add(decoded)
                                 }

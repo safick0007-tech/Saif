@@ -40,6 +40,7 @@ private const val TAG = "JarvisAiEngine"
 private const val DEFAULT_MODEL = "gemini-3.8-flash"
 private const val DEFAULT_DIRECT_MODEL = "gemini-3.8-flash"
 private const val AI_TIMEOUT_MS = 60_000L
+private const val GROQ_CHAT_TIMEOUT_MS = 6_000L
 
 data class AiStreamUpdate(
     val partialText: String,
@@ -408,15 +409,16 @@ class JarvisAiEngine {
         }
 
         // Dual-Brain Fast Chat Path: if optional Groq API key(s) are saved, use llama-3.3-70b-versatile
-        // for instant text replies while sharing the exact same unified history & memory vault.
+        // with a strict 6-second timeout. If Groq times out, fails, or hits rate limit, IMMEDIATELY fall back to Gemini.
         val effectiveGroqKeysRaw = settings.groqApiKeys.trim().ifBlank { runtimeGroqApiKeys.get().trim() }
         val groqKeys = GroqChatClient.parseApiKeys(effectiveGroqKeysRaw)
         val directKey = resolveDirectGeminiKey(settings)
+        var groqFailureReason: String? = null
 
         if (groqKeys.isNotEmpty()) {
             _transientStatus.value = null
             try {
-                val reply = withTimeout(AI_TIMEOUT_MS) {
+                val reply = withTimeout(GROQ_CHAT_TIMEOUT_MS) {
                     groqChatClient.generateChatReply(
                         rawApiKeys = effectiveGroqKeysRaw,
                         systemPrompt = systemPrompt,
@@ -428,27 +430,40 @@ class JarvisAiEngine {
                 }
                 emit(AiStreamUpdate(partialText = reply, isFinal = true))
                 return@flow
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "Groq Fast Chat failed across configured keys; falling back to Gemini if available", e)
+            } catch (e: TimeoutCancellationException) {
+                groqFailureReason = "Groq timed out after 6s"
+                Log.w(TAG, "Groq Fast Chat timed out after 6s; immediately falling back to Gemini if available")
                 if (directKey.isBlank()) {
                     emit(
                         AiStreamUpdate(
                             partialText = "",
                             isFinal = true,
-                            error = "Groq Chat error: ${e.localizedMessage ?: "Request failed"}"
+                            error = "Groq Chat timed out after 6 seconds. Add a Gemini API key in Control for automatic fallback."
                         )
                     )
                     return@flow
                 }
                 _transientStatus.value = "SWITCHING SERVER..."
-            } finally {
-                _transientStatus.value = null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                groqFailureReason = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "Groq request failed"
+                Log.w(TAG, "Groq Fast Chat failed ($groqFailureReason); immediately falling back to Gemini if available")
+                if (directKey.isBlank()) {
+                    emit(
+                        AiStreamUpdate(
+                            partialText = "",
+                            isFinal = true,
+                            error = "Groq Chat error: $groqFailureReason"
+                        )
+                    )
+                    return@flow
+                }
+                _transientStatus.value = "SWITCHING SERVER..."
             }
         }
 
-        // Primary Gemini path: Direct Gemini REST API (clean standard generationConfig)
+        // Primary Gemini path (or immediate fallback from Groq): Direct Gemini REST API
         // Compact last 6 turns to minimize token usage and keep free-tier API quotas smooth all day
         val recentContext = history.takeLast(6).joinToString("\n") {
             "${it.role}: ${it.content.take(260)}"
@@ -466,16 +481,26 @@ class JarvisAiEngine {
         }
 
         if (directKey.isNotBlank()) {
-            _transientStatus.value = null
+            val fellBackFromGroq = groqFailureReason != null
+            if (!fellBackFromGroq) {
+                _transientStatus.value = null
+            }
             try {
+                // When falling back from Groq, prefer fast lightweight gemini-2.5-flash-lite first (or configured model)
+                val targetModel = if (fellBackFromGroq) {
+                    "gemini-2.5-flash-lite"
+                } else {
+                    resolveDirectModel(settings)
+                }
                 val res = withTimeout(AI_TIMEOUT_MS) {
                     directGeminiClient.generateContent(
                         apiKey = directKey,
-                        model = resolveDirectModel(settings),
+                        model = targetModel,
                         prompt = fullPrompt,
                         enableGoogleSearch = shouldUseLiveWebSearch(userPrompt),
                         temperature = 0.65f,
-                        onStatusUpdate = { status -> _transientStatus.value = status }
+                        onStatusUpdate = { status -> _transientStatus.value = status },
+                        skipDebounce = true
                     )
                 }
                 emit(
@@ -487,22 +512,33 @@ class JarvisAiEngine {
                 )
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "Direct Gemini REST timed out", e)
+                val combined = if (groqFailureReason != null) {
+                    "Groq failed ($groqFailureReason); Gemini fallback timed out. Check your connection and retry."
+                } else {
+                    "Gemini request timed out. Check your connection and retry."
+                }
                 emit(
                     AiStreamUpdate(
                         partialText = "",
                         isFinal = true,
-                        error = "Request timed out after 60 seconds. Check your connection and retry."
+                        error = combined
                     )
                 )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Direct Gemini REST failed", e)
+                val geminiErr = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "Direct Gemini REST request failed."
+                val combined = if (groqFailureReason != null) {
+                    "Groq failed ($groqFailureReason); Gemini fallback failed ($geminiErr)"
+                } else {
+                    geminiErr
+                }
                 emit(
                     AiStreamUpdate(
                         partialText = "",
                         isFinal = true,
-                        error = e.localizedMessage ?: "Direct Gemini REST request failed."
+                        error = combined
                     )
                 )
             } finally {

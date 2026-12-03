@@ -149,7 +149,8 @@ class DirectGeminiRestClient(
         enableGoogleSearch: Boolean = false,
         responseMimeType: String? = null,
         temperature: Float = 0.6f,
-        onStatusUpdate: ((String) -> Unit)? = null
+        onStatusUpdate: ((String) -> Unit)? = null,
+        skipDebounce: Boolean = false
     ): AiResult = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
         require(cleanKey.isNotBlank()) { "Gemini API key is missing." }
@@ -157,12 +158,16 @@ class DirectGeminiRestClient(
         val normalizedModel = normalizeModelName(model)
 
         // 2-second smart cooldown between sequential Gemini requests to protect free-tier RPM
-        debounceMutex.withLock {
-            val now = System.currentTimeMillis()
-            val elapsed = now - lastRequestTimestampMs.get()
-            if (lastRequestTimestampMs.get() > 0L && elapsed in 0 until MIN_REQUEST_INTERVAL_MS) {
-                delay(MIN_REQUEST_INTERVAL_MS - elapsed)
+        if (!skipDebounce) {
+            debounceMutex.withLock {
+                val now = System.currentTimeMillis()
+                val elapsed = now - lastRequestTimestampMs.get()
+                if (lastRequestTimestampMs.get() > 0L && elapsed in 0 until MIN_REQUEST_INTERVAL_MS) {
+                    delay(MIN_REQUEST_INTERVAL_MS - elapsed)
+                }
+                lastRequestTimestampMs.set(System.currentTimeMillis())
             }
+        } else {
             lastRequestTimestampMs.set(System.currentTimeMillis())
         }
 

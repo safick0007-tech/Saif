@@ -96,11 +96,19 @@ class AudioConflictMonitor(
 
     private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
         when (focusChange) {
-            AudioManager.AUDIOFOCUS_LOSS,
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                if (!jarvisSelfRecordingActive) {
+                    isAudioFocusLost = true
+                    recomputeAndNotify()
+                }
+            }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                isAudioFocusLost = true
-                recomputeAndNotify()
+                // Never treat transient audio focus changes triggered by our own AudioRecord/AudioTrack as a conflict
+                if (!jarvisSelfRecordingActive) {
+                    isAudioFocusLost = true
+                    recomputeAndNotify()
+                }
             }
             AudioManager.AUDIOFOCUS_GAIN -> {
                 isAudioFocusLost = false
@@ -166,7 +174,17 @@ class AudioConflictMonitor(
 
         // Periodic fallback poll for older devices or audio-mode-only transitions
         mainHandler.postDelayed(pollRunnable, 1_500L)
-        recomputeAndNotify()
+        // Seed initial state without triggering false callbacks on CALL_STATE_IDLE / initial registration
+        val initialCallState = currentCallState()
+        val initialConflict = currentConflict()
+        lastReportedCallState = initialCallState
+        lastReportedReason = initialConflict
+        if (initialCallState == PhoneCallState.RINGING || initialCallState == PhoneCallState.OFFHOOK) {
+            mainHandler.post { onCallStateChanged(initialCallState) }
+        }
+        if (initialConflict == AudioConflictReason.PHONE_CALL) {
+            mainHandler.post { onConflictChanged(initialConflict) }
+        }
     }
 
     fun refreshTelephonyRegistration() {
@@ -188,7 +206,10 @@ class AudioConflictMonitor(
             runCatching {
                 val cb = object : TelephonyCallback(), TelephonyCallback.CallStateListener {
                     override fun onCallStateChanged(state: Int) {
-                        telephonyCallState = mapTelephonyState(state)
+                        val mapped = mapTelephonyState(state)
+                        // Ignore redundant CALL_STATE_IDLE delivered immediately upon listener registration
+                        if (mapped == PhoneCallState.IDLE && telephonyCallState == PhoneCallState.IDLE) return
+                        telephonyCallState = mapped
                         recomputeAndNotify()
                     }
                 }
@@ -204,7 +225,10 @@ class AudioConflictMonitor(
                     val listener = object : PhoneStateListener() {
                         @Deprecated("Deprecated in Java")
                         override fun onCallStateChanged(state: Int, phoneNumber: String?) {
-                            telephonyCallState = mapTelephonyState(state)
+                            val mapped = mapTelephonyState(state)
+                            // Ignore redundant CALL_STATE_IDLE delivered immediately upon listener registration
+                            if (mapped == PhoneCallState.IDLE && telephonyCallState == PhoneCallState.IDLE) return
+                            telephonyCallState = mapped
                             recomputeAndNotify()
                         }
                     }
@@ -303,7 +327,9 @@ class AudioConflictMonitor(
     }
 
     private fun mapAudioModeToCallState(mode: Int): PhoneCallState {
-        if (mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION) {
+        // NEVER treat AudioManager.MODE_IN_COMMUNICATION as a phone call — VoIP / AudioRecord / Live Soul
+        // can set MODE_IN_COMMUNICATION when NO phone call is happening.
+        if (mode == AudioManager.MODE_IN_CALL) {
             return PhoneCallState.OFFHOOK
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && mode == AudioManager.MODE_CALL_SCREENING) {

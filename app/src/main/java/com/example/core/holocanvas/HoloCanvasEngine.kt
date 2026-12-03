@@ -45,15 +45,43 @@ class HoloCanvasEngine {
     private val geminiRestClient by lazy { DirectGeminiRestClient(httpClient) }
 
     companion object {
-        private val IMAGE_GEN_MODELS = listOf(
-            "gemini-2.5-flash-image",
-            "gemini-2.0-flash-exp-image-generation",
-            "gemini-2.5-flash-image-preview"
-        )
-        private const val IMAGEN_FALLBACK_MODEL = "imagen-3.0-generate-002"
+        private const val PRIMARY_GEMINI_IMAGE_MODEL = "gemini-2.5-flash-image"
+        private const val FALLBACK_1_IMAGEN4_FAST_MODEL = "imagen-4.0-fast-generate-001"
+        private const val FALLBACK_2_GEMINI20_IMAGE_MODEL = "gemini-2.0-flash-exp-image-generation"
+
+        fun isWakePhrase(rawText: String): Boolean {
+            val lower = rawText.trim().lowercase()
+            if (lower.isBlank()) return false
+            val wakePhrases = listOf(
+                "hey jarvis", "hello jarvis", "hi jarvis", "jarvis",
+                "হে জার্ভিস", "হে জারভিস", "হ্যালো জার্ভিস", "হ্যালো জারভিস", "জার্ভিস", "জারভিস"
+            )
+            return wakePhrases.any { lower.contains(it) }
+        }
+
+        fun stripWakePhrase(rawText: String): String {
+            return rawText
+                .replace(
+                    Regex(
+                        "(?i)\\b(hey\\s+jarvis|hello\\s+jarvis|hi\\s+jarvis|jarvis)\\b|হে\\s*জার্ভিস|হে\\s*জারভিস|হ্যালো\\s*জার্ভিস|হ্যালো\\s*জারভিস|জার্ভিস|জারভিস"
+                    ),
+                    ""
+                )
+                .trim(' ', ',', '.', '!', '?', '।', ':', '-')
+        }
+
+        fun isCloseHologramCommand(rawText: String): Boolean {
+            val lower = rawText.trim().lowercase()
+            val closeCues = listOf(
+                "বন্ধ করো", "বন্ধ কর", "হলোগ্রাম বন্ধ", "হলোগ্রাম সরাও", "ক্যানভাস বন্ধ",
+                "close hologram", "close holo", "hide hologram", "exit hologram", "dismiss hologram",
+                "close canvas", "close projection", "turn off hologram"
+            )
+            return closeCues.any { lower.contains(it) }
+        }
 
         /**
-         * Classifies whether a user's spoken or typed prompt should automatically open/update Holo-Canvas.
+         * Classifies whether a user's spoken or typed prompt should automatically open, update, or close Holo-Canvas.
          */
         fun detectHoloIntent(
             rawPrompt: String,
@@ -64,6 +92,22 @@ class HoloCanvasEngine {
             if (text.length < 3) return null
             val lower = text.lowercase()
 
+            // 0. Close Hologram / Return to Arc Reactor voice command
+            if (isCanvasOpen && isCloseHologramCommand(text)) {
+                return HoloIntent.CloseCanvas
+            }
+
+            // Check if the utterance starts with or contains a wake phrase ("Hey Jarvis" / "হে জার্ভিস")
+            val hadWakePhrase = isWakePhrase(text)
+            val cleanedText = if (hadWakePhrase) stripWakePhrase(text) else text
+            val evalText = cleanedText.ifBlank { text }
+            val evalLower = evalText.lowercase()
+
+            // Pure wake phrase ("Hey Jarvis" / "হে জার্ভিস") -> immediately morph center stage into armed Holo-Canvas!
+            if (hadWakePhrase && cleanedText.length < 3) {
+                return HoloIntent.WakeAndReady(text)
+            }
+
             // 1. Follow-up visual edit when Holo-Canvas is ALREADY open with a generated image/storyboard
             if (isCanvasOpen && hasExistingVisual) {
                 val editCues = listOf(
@@ -72,14 +116,14 @@ class HoloCanvasEngine {
                     "add ", "put ", "beside", "next to", "change ", "replace ", "make it ", "with a ",
                     "in the background", "turn it into", "edit "
                 )
-                val formulaExclusion = lower.contains("সূত্র") || lower.contains("formula") || lower.contains("equation")
-                if (!formulaExclusion && editCues.any { lower.contains(it) }) {
-                    return HoloIntent.EditCurrentProjection(text)
+                val formulaExclusion = evalLower.contains("সূত্র") || evalLower.contains("formula") || evalLower.contains("equation")
+                if (!formulaExclusion && editCues.any { evalLower.contains(it) }) {
+                    return HoloIntent.EditCurrentProjection(evalText)
                 }
             }
 
-            // 2. Formula / Math / Study Whiteboard trigger (Bangla + English)
-            val hasMathExpr = Regex("""[a-zA-Z]\s*\^\s*\d|\([a-zA-Z0-9\s+\-]+\)\s*\^|a²|b²|x²|√|π|sin\(|cos\(|tan\(|log\(""").containsMatchIn(text)
+            // 2. Formula / Math / Study Whiteboard trigger (Bangla + English) — instant, zero image API call!
+            val hasMathExpr = Regex("""[a-zA-Z]\s*\^\s*\d|\([a-zA-Z0-9\s+\-]+\)\s*\^|a²|b²|x²|√|π|sin\(|cos\(|tan\(|log\(""").containsMatchIn(evalText)
             val formulaKeywords = listOf(
                 "সূত্র", "ফর্মুলা", "সমীকরণ", "উপপাদ্য", "অংক", "অঙ্ক", "বীজগণিত", "জ্যামিতি",
                 "ত্রিকোণমিতি", "বোর্ডে দেখাও", "হোয়াইটবোর্ড", "হোয়াইটবোর্ড", "পড়াশোনা", "পড়াশোনা",
@@ -90,27 +134,25 @@ class HoloCanvasEngine {
             val showVerb = listOf(
                 "দেখাও", "বোঝাও", "লিখে দেখাও", "বোর্ডে", "ব্যাখ্যা", "প্রজেক্ট",
                 "show", "explain", "display", "write", "solve", "project", "teach"
-            ).any { lower.contains(it) }
+            ).any { evalLower.contains(it) }
 
-            if ((hasMathExpr && (showVerb || formulaKeywords.any { lower.contains(it) })) ||
-                formulaKeywords.any { lower.contains(it) && (showVerb || text.length <= 65) }
+            if ((hasMathExpr && (showVerb || formulaKeywords.any { evalLower.contains(it) })) ||
+                formulaKeywords.any { evalLower.contains(it) && (showVerb || evalText.length <= 65) }
             ) {
-                return HoloIntent.FormulaBoard(text)
+                return HoloIntent.FormulaBoard(evalText)
             }
 
-            // 3. Visual Projection / Hologram / Statue / Moving Storyboard trigger
+            // 3. Visual Projection / Hologram / Statue / Forest Animals / Moving Storyboard trigger
             val explicitVisualTrigger = listOf(
                 "মূর্তি", "মুর্তি", "হলোগ্রাম", "হলোগ্রাফিক", "প্রজেক্ট কর", "প্রজেকশন",
                 "ছবি দেখাও", "ছবি বানাও", "ছবি আঁক", "আঁকো", "আঁক ", "এঁকে দেখাও", "দৃশ্য দেখাও",
-                "ব্লুপ্রিন্ট", "মডেল দেখাও", "৩ডি", "3d ",
+                "ব্লুপ্রিন্ট", "মডেল দেখাও", "৩ডি", "3d ", "জঙ্গলের প্রাণী", "বনের পশু", "বন্যপ্রাণী",
                 "hologram", "holographic", "holo-canvas", "holo canvas", "project a ", "project an ",
                 "statue", "sculpture", "blueprint", "generate image", "generate a ", "create an image",
                 "draw ", "show me a ", "show me an ", "show a ", "show an ", "visualize ", "render ",
-                "storyboard", "animation of"
-            ).any { lower.contains(it) }
+                "storyboard", "animation of", "forest animals", "wildlife"
+            ).any { evalLower.contains(it) }
 
-            // Also match descriptive Bengali scene phrases ending in "দেখাও" (e.g., "একটা বাঘ ... দেখাও")
-            // OR vivid action scenes (e.g., "একটা বাঘ জঙ্গলের দিকে ছুটছে আর নদীতে জল খাচ্ছে")
             val motionActionCues = listOf(
                 "ছুটছে", "দৌড়াচ্ছে", "দৌড়াচ্ছে", "জল খাচ্ছে", "পানি খাচ্ছে", "খাচ্ছে",
                 "উড়ছে", "উড়ছে", "হাঁটছে", "সাঁতার কাটছে", "লাফাচ্ছে", "যুদ্ধ করছে", "হাঁকছে",
@@ -118,24 +160,26 @@ class HoloCanvasEngine {
                 "fighting", "hunting", "dancing", "riding", "moving", "flowing", "sprinting",
                 "storyboard", "story of", "scene where"
             )
-            val hasMotionCue = motionActionCues.any { lower.contains(it) }
+            val hasMotionCue = motionActionCues.any { evalLower.contains(it) }
 
-            val bengaliShowObject = (lower.contains("দেখাও") || lower.contains("বানিয়ে দাও") || lower.contains("বানিয়ে দাও")) &&
+            val bengaliShowObject = (evalLower.contains("দেখাও") || evalLower.contains("বানিয়ে দাও") || evalLower.contains("বানিয়ে দাও")) &&
                 !listOf("সময়", "সময়", "তারিখ", "ব্যাটারি", "আবহাওয়া", "আবহাওয়া", "খবর", "নিউজ", "অ্যাপ", "রিমাইন্ডার", "নোটিফিকেশন", "মেসেজ")
-                    .any { lower.contains(it) } &&
-                (lower.contains("একটা") || lower.contains("একটি") || lower.contains("বাঘ") || lower.contains("সিংহ") ||
-                    lower.contains("ড্রাগন") || lower.contains("পাহাড়") || lower.contains("পাহাড়") ||
-                    lower.contains("গাড়ি") || lower.contains("গাড়ি") || lower.contains("রোবট") ||
-                    lower.contains("মহাকাশ") || lower.contains("গ্রহ") || lower.contains("মানুষ") ||
-                    lower.contains("মন্দির") || lower.contains("তাজমহল") || lower.contains("ফুল") ||
-                    lower.contains("পাখি") || lower.contains("ঘোড়া") || lower.contains("ঘোড়া") ||
-                    lower.contains("রকেট") || lower.contains("জাহাজ") || lower.contains("জঙ্গল") ||
-                    lower.contains("নদী") || lower.contains("আয়রন ম্যান") || lower.contains("আয়রন ম্যান"))
+                    .any { evalLower.contains(it) } &&
+                (evalLower.contains("একটা") || evalLower.contains("একটি") || evalLower.contains("বাঘ") || evalLower.contains("সিংহ") ||
+                    evalLower.contains("হাতি") || evalLower.contains("হরিণ") || evalLower.contains("প্রাণী") || evalLower.contains("পশু") ||
+                    evalLower.contains("ড্রাগন") || evalLower.contains("পাহাড়") || evalLower.contains("পাহাড়") ||
+                    evalLower.contains("গাড়ি") || evalLower.contains("গাড়ি") || evalLower.contains("রোবট") ||
+                    evalLower.contains("মহাকাশ") || evalLower.contains("গ্রহ") || evalLower.contains("মানুষ") ||
+                    evalLower.contains("মন্দির") || evalLower.contains("তাজমহল") || evalLower.contains("ফুল") ||
+                    evalLower.contains("পাখি") || evalLower.contains("ঘোড়া") || evalLower.contains("ঘোড়া") ||
+                    evalLower.contains("রকেট") || evalLower.contains("জাহাজ") || evalLower.contains("জঙ্গল") ||
+                    evalLower.contains("নদী") || evalLower.contains("আয়রন ম্যান") || evalLower.contains("আয়রন ম্যান"))
 
             val vividBengaliStory = hasMotionCue && (
-                lower.contains("একটা") || lower.contains("একটি") || lower.contains("আর ") ||
-                    lower.contains("এবং") || lower.contains("দিকে") || lower.contains("নদীতে") ||
-                    lower.contains("জঙ্গল") || lower.contains("আকাশে")
+                evalLower.contains("একটা") || evalLower.contains("একটি") || evalLower.contains("আর ") ||
+                    evalLower.contains("এবং") || evalLower.contains("দিকে") || evalLower.contains("নদীতে") ||
+                    evalLower.contains("জঙ্গল") || evalLower.contains("আকাশে") || evalLower.contains("বাঘ") ||
+                    evalLower.contains("tiger") || evalLower.contains("river") || evalLower.contains("jungle")
                 )
 
             if (!explicitVisualTrigger && !bengaliShowObject && !vividBengaliStory) {
@@ -143,19 +187,19 @@ class HoloCanvasEngine {
             }
 
             val preferredStyle = when {
-                lower.contains("মূর্তি") || lower.contains("মুর্তি") || lower.contains("statue") || lower.contains("sculpture") ->
+                evalLower.contains("মূর্তি") || evalLower.contains("মুর্তি") || evalLower.contains("statue") || evalLower.contains("sculpture") ->
                     HoloStyle.STATUE_3D
-                lower.contains("blueprint") || lower.contains("ব্লুপ্রিন্ট") || lower.contains("schematic") ->
+                evalLower.contains("blueprint") || evalLower.contains("ব্লুপ্রিন্ট") || evalLower.contains("schematic") ->
                     HoloStyle.BLUEPRINT
-                lower.contains("4k") || lower.contains("realistic") || lower.contains("বাস্তব") ->
+                evalLower.contains("4k") || evalLower.contains("realistic") || evalLower.contains("বাস্তব") ->
                     HoloStyle.REALISTIC_4K
                 else -> null
             }
 
             return if (hasMotionCue) {
-                HoloIntent.MotionStoryboard(text, preferredStyle)
+                HoloIntent.MotionStoryboard(evalText, preferredStyle)
             } else {
-                HoloIntent.SingleProjection(text, preferredStyle)
+                HoloIntent.SingleProjection(evalText, preferredStyle)
             }
         }
     }
@@ -354,7 +398,10 @@ class HoloCanvasEngine {
 
     /**
      * Generates or edits a holographic image using the user's saved Direct Gemini API Key.
-     * Walks Gemini native image generation models first, then falls back to Imagen 3 predict endpoint.
+     * Ordered fallback chain (automatically advances on 404/400/429/5xx):
+     * 1) Primary: `gemini-2.5-flash-image:generateContent` (`responseModalities: ["IMAGE", "TEXT"]`)
+     * 2) Fallback 1: `imagen-4.0-fast-generate-001:predict` (`instances` / `predictions[0].bytesBase64Encoded`)
+     * 3) Fallback 2: `gemini-2.0-flash-exp-image-generation:generateContent` (`responseModalities: ["IMAGE", "TEXT"]`)
      */
     suspend fun generateHologramBitmap(
         apiKey: String,
@@ -376,27 +423,25 @@ class HoloCanvasEngine {
 
         var lastError: String? = null
 
-        // 1. Try Gemini native multimodal Image Generation models (`generateContent` with IMAGE modality)
-        for (modelName in IMAGE_GEN_MODELS) {
-            try {
-                val bmp = callGeminiGenerateImageModel(
-                    apiKey = cleanKey,
-                    modelName = modelName,
-                    prompt = styledPrompt,
-                    referenceBitmap = referenceBitmapForEdit
-                )
-                if (bmp != null) return@withContext bmp
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                lastError = e.localizedMessage ?: "Image generation failed on $modelName"
-                Log.w(HOLO_TAG, "Gemini image model $modelName failed: $lastError")
-            }
+        // 1) Primary: Gemini 2.5 Flash Image (`generateContent` with ["IMAGE", "TEXT"])
+        try {
+            val bmp = callGeminiGenerateImageModel(
+                apiKey = cleanKey,
+                modelName = PRIMARY_GEMINI_IMAGE_MODEL,
+                prompt = styledPrompt,
+                referenceBitmap = referenceBitmapForEdit
+            )
+            if (bmp != null) return@withContext bmp
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            lastError = e.localizedMessage ?: "Primary image model ($PRIMARY_GEMINI_IMAGE_MODEL) failed"
+            Log.w(HOLO_TAG, "Primary $PRIMARY_GEMINI_IMAGE_MODEL failed, trying Imagen 4 Fast: $lastError")
         }
 
-        // 2. Fallback to Imagen 3 REST `:predict` endpoint using the same Gemini API key
+        // 2) Fallback 1: Imagen 4 Fast (`predict` endpoint)
         try {
-            val bmp = callImagenPredictFallback(
+            val bmp = callImagen4FastPredict(
                 apiKey = cleanKey,
                 prompt = styledPrompt
             )
@@ -405,11 +450,27 @@ class HoloCanvasEngine {
             throw e
         } catch (e: Exception) {
             lastError = e.localizedMessage ?: lastError
-            Log.w(HOLO_TAG, "Imagen fallback failed: ${e.message}")
+            Log.w(HOLO_TAG, "Fallback 1 $FALLBACK_1_IMAGEN4_FAST_MODEL failed, trying Gemini 2.0 Flash Image: ${e.message}")
+        }
+
+        // 3) Fallback 2: Gemini 2.0 Flash Image (`generateContent` with ["IMAGE", "TEXT"])
+        try {
+            val bmp = callGeminiGenerateImageModel(
+                apiKey = cleanKey,
+                modelName = FALLBACK_2_GEMINI20_IMAGE_MODEL,
+                prompt = styledPrompt,
+                referenceBitmap = referenceBitmapForEdit
+            )
+            if (bmp != null) return@withContext bmp
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            lastError = e.localizedMessage ?: lastError
+            Log.w(HOLO_TAG, "Fallback 2 $FALLBACK_2_GEMINI20_IMAGE_MODEL failed: ${e.message}")
         }
 
         throw IllegalStateException(
-            lastError ?: "Gemini Image Generation could not create the hologram right now. Check your Gemini API key quota."
+            lastError ?: "All Gemini/Imagen 4 image models failed. Check your Gemini API key quota."
         )
     }
 
@@ -448,7 +509,7 @@ class HoloCanvasEngine {
                 "generationConfig",
                 JSONObject().put(
                     "responseModalities",
-                    JSONArray().put("TEXT").put("IMAGE")
+                    JSONArray().put("IMAGE").put("TEXT")
                 )
             )
         }.toString()
@@ -462,7 +523,7 @@ class HoloCanvasEngine {
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
                 val msg = extractError(raw)
-                throw IllegalStateException("Gemini Image HTTP ${resp.code}: $msg")
+                throw IllegalStateException("Gemini Image ($modelName) HTTP ${resp.code}: $msg")
             }
 
             val root = JSONObject(raw)
@@ -486,7 +547,7 @@ class HoloCanvasEngine {
         }
     }
 
-    private fun callImagenPredictFallback(
+    private fun callImagen4FastPredict(
         apiKey: String,
         prompt: String
     ): Bitmap? {
@@ -494,21 +555,19 @@ class HoloCanvasEngine {
             put("instances", JSONArray().put(JSONObject().put("prompt", prompt)))
             put(
                 "parameters",
-                JSONObject()
-                    .put("sampleCount", 1)
-                    .put("aspectRatio", "1:1")
+                JSONObject().put("sampleCount", 1)
             )
         }.toString()
 
         val req = Request.Builder()
-            .url("$GEMINI_API_BASE/$IMAGEN_FALLBACK_MODEL:predict?key=$apiKey")
+            .url("$GEMINI_API_BASE/$FALLBACK_1_IMAGEN4_FAST_MODEL:predict?key=$apiKey")
             .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
 
         httpClient.newCall(req).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
-                throw IllegalStateException("Imagen HTTP ${resp.code}: ${extractError(raw)}")
+                throw IllegalStateException("Imagen 4 Fast HTTP ${resp.code}: ${extractError(raw)}")
             }
             val preds = JSONObject(raw).optJSONArray("predictions") ?: return null
             val b64 = preds.optJSONObject(0)?.optString("bytesBase64Encoded", "").orEmpty()

@@ -1,7 +1,13 @@
 package com.example.ui.components
 
 import android.Manifest
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -398,7 +404,8 @@ fun LiveSoulSettingsCard(
     onUpdateSettings: ((AssistantSettings) -> AssistantSettings) -> Unit,
     onStartLiveSoul: () -> Unit,
     onStopLiveSoul: () -> Unit,
-    onCalibrateVoiceGate: () -> Unit = {}
+    onCalibrateVoiceGate: () -> Unit = {},
+    onToggleBackgroundWakeWord: (Boolean) -> Unit = {}
 ) {
     val context = LocalContext.current
     val activeModel = JarvisThemeModel.fromId(settings.selectedThemeModelId)
@@ -413,6 +420,29 @@ fun LiveSoulSettingsCard(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) onCalibrateVoiceGate()
+    }
+    fun launchBatteryOptimizationPrompt() {
+        runCatching {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            val alreadyIgnoring = pm?.isIgnoringBatteryOptimizations(context.packageName) == true
+            if (!alreadyIgnoring) {
+                val batteryIntent = Intent(
+                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:${context.packageName}")
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(batteryIntent)
+            }
+        }
+    }
+    val wakeWordPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val micOk = grants[Manifest.permission.RECORD_AUDIO] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (micOk) {
+            onToggleBackgroundWakeWord(true)
+            launchBatteryOptimizationPrompt()
+        }
     }
 
     HudGlassCard(accentGold = true) {
@@ -513,6 +543,94 @@ fun LiveSoulSettingsCard(
                 ),
                 modifier = Modifier.testTag("auto_start_live_soul_switch")
             )
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        // Background & Screen-Off "Hey Jarvis" Wake-Word Service Toggle + Battery Optimization Helper
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val isIgnoringBatteryOpt = pm?.isIgnoringBatteryOptimizations(context.packageName) == true
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = HudDeepSpace,
+            border = BorderStroke(
+                1.dp,
+                if (settings.lockScreenListeningEnabled) HudEmerald.copy(alpha = 0.7f) else HudBorderCyan
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("background_wake_word_panel")
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Background 'Hey Jarvis' Wake-Word (Screen-Off)",
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                color = HudTextPrimary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        )
+                        Text(
+                            text = "Silent listener wakes screen & morphs HUD into Holo-Canvas when you say \"Hey Jarvis\" or \"হে জার্ভিস\". Auto-pauses while Live Soul is active.",
+                            style = MaterialTheme.typography.labelSmall.copy(color = HudTextSecondary)
+                        )
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Switch(
+                        checked = settings.lockScreenListeningEnabled,
+                        onCheckedChange = { enabled ->
+                            if (!enabled) {
+                                onToggleBackgroundWakeWord(false)
+                            } else {
+                                val missing = mutableListOf<String>()
+                                if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                                    missing.add(Manifest.permission.RECORD_AUDIO)
+                                }
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                    ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                                ) {
+                                    missing.add(Manifest.permission.POST_NOTIFICATIONS)
+                                }
+                                if (missing.isNotEmpty()) {
+                                    wakeWordPermLauncher.launch(missing.toTypedArray())
+                                } else {
+                                    onToggleBackgroundWakeWord(true)
+                                    launchBatteryOptimizationPrompt()
+                                }
+                            }
+                        },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = HudDeepSpace,
+                            checkedTrackColor = HudEmerald
+                        ),
+                        modifier = Modifier.testTag("background_wake_word_switch")
+                    )
+                }
+
+                if (settings.lockScreenListeningEnabled && !isIgnoringBatteryOpt) {
+                    OutlinedButton(
+                        onClick = { launchBatteryOptimizationPrompt() },
+                        border = BorderStroke(1.dp, JarvisGoldBright),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("battery_optimization_helper_button")
+                    ) {
+                        Text(
+                            text = "Disable Battery Optimization (Recommended)",
+                            color = JarvisGoldBright,
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold)
+                        )
+                    }
+                }
+            }
         }
 
         Spacer(Modifier.height(10.dp))

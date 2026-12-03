@@ -7,7 +7,14 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -115,7 +122,9 @@ import com.example.ui.components.HolographicPhotoScannerPanel
 import com.example.ui.components.HudGlassCard
 import com.example.ui.components.HudTelemetryHeader
 import com.example.ui.components.HudVolumeFeedbackBar
+import com.example.core.holocanvas.HoloStyle
 import com.example.ui.components.IncomingCallVoiceBanner
+import com.example.ui.components.InlineHoloCanvasStage
 import com.example.ui.components.LiveScreenAssistantCard
 import com.example.ui.components.LiveSoulActiveBanner
 import com.example.ui.components.MoodTelemetryBadge
@@ -203,6 +212,12 @@ fun HudHomeScreen(
     onConfirmSendNotificationReply: () -> Unit,
     onDismissNotificationBanner: () -> Unit,
     onToggleHoloCanvas: () -> Unit = {},
+    onSelectHoloStyle: (HoloStyle) -> Unit = {},
+    onToggleHoloArCamera: (Boolean) -> Unit = {},
+    onSaveHoloToGallery: (Int) -> Unit = {},
+    onShareHoloProjection: (Int) -> Unit = {},
+    onCloseHoloCanvas: () -> Unit = {},
+    onSubmitHoloPrompt: (String) -> Unit = {},
     onNavigateTab: (JarvisTab) -> Unit,
     onOpenVisionTab: () -> Unit,
     onDismissBanner: () -> Unit
@@ -596,94 +611,127 @@ fun HudHomeScreen(
 
                         Spacer(Modifier.height(2.dp))
 
-                        // Main Holographic Stage — Exact preserved layout positions & proportions
-                        Box(
+                        // Main Holographic Stage — Smooth Holographic Morph: Arc Reactor / 3D Face <-> Inline Holo-Canvas
+                        val stageHeight = if (hudState.holoCanvas.isOpen) {
+                            380.dp
+                        } else if (settings.avatarMode && !settings.avatarFullFocus) {
+                            380.dp
+                        } else {
+                            326.dp
+                        }
+                        AnimatedContent(
+                            targetState = hudState.holoCanvas.isOpen,
+                            transitionSpec = {
+                                (fadeIn(tween(420)) + scaleIn(initialScale = 0.86f, animationSpec = tween(420)))
+                                    .togetherWith(
+                                        fadeOut(tween(340)) + scaleOut(targetScale = 0.88f, animationSpec = tween(340))
+                                    )
+                            },
+                            label = "hud_center_stage_morph",
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(if (settings.avatarMode && !settings.avatarFullFocus) 380.dp else 326.dp),
-                            contentAlignment = Alignment.TopCenter
-                        ) {
-                            if (settings.avatarFullFocus) {
-                                HolographicAvatarCanvas(
-                                    reactorState = hudState.reactorState,
-                                    visemeLevel = hudState.visemeLevel,
-                                    visemeShape = hudState.visemeShape,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(274.dp)
-                                        .align(Alignment.Center)
+                                .height(stageHeight)
+                        ) { showHoloCanvas ->
+                            if (showHoloCanvas) {
+                                InlineHoloCanvasStage(
+                                    state = hudState.holoCanvas,
+                                    onSubmitPromptOrEdit = onSubmitHoloPrompt,
+                                    onSelectStyle = onSelectHoloStyle,
+                                    onToggleArCamera = onToggleHoloArCamera,
+                                    onSpeakText = onSpeakText,
+                                    onSaveToGallery = onSaveHoloToGallery,
+                                    onShareProjection = onShareHoloProjection,
+                                    onClose = onCloseHoloCanvas,
+                                    modifier = Modifier.fillMaxSize()
                                 )
                             } else {
-                                ArcReactorCanvas(
-                                    reactorState = hudState.reactorState,
-                                    audioLevel = hudState.audioLevel,
-                                    detectedMood = hudState.moodSensor.detectedMood,
-                                    modifier = Modifier
-                                        .padding(top = 22.dp)
-                                        .size(268.dp)
-                                        .align(Alignment.TopCenter)
-                                )
-                                // Complete 3D Wireframe Face centered in exact 182dp proportions;
-                                // full width lets female flowing hair & Aero Glow lip waveform sweep unclipped!
-                                if (settings.avatarMode) {
-                                    HolographicAvatarCanvas(
-                                        reactorState = hudState.reactorState,
-                                        visemeLevel = hudState.visemeLevel,
-                                        visemeShape = hudState.visemeShape,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(184.dp)
-                                            .align(Alignment.BottomCenter)
+                                Box(
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentAlignment = Alignment.TopCenter
+                                ) {
+                                    if (settings.avatarFullFocus) {
+                                        HolographicAvatarCanvas(
+                                            reactorState = hudState.reactorState,
+                                            visemeLevel = hudState.visemeLevel,
+                                            visemeShape = hudState.visemeShape,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(274.dp)
+                                                .align(Alignment.Center)
+                                        )
+                                    } else {
+                                        ArcReactorCanvas(
+                                            reactorState = hudState.reactorState,
+                                            audioLevel = hudState.audioLevel,
+                                            detectedMood = hudState.moodSensor.detectedMood,
+                                            modifier = Modifier
+                                                .padding(top = 22.dp)
+                                                .size(268.dp)
+                                                .align(Alignment.TopCenter)
+                                        )
+                                        // Complete 3D Wireframe Face centered in exact 182dp proportions;
+                                        // full width lets female flowing hair & Aero Glow lip waveform sweep unclipped!
+                                        if (settings.avatarMode) {
+                                            HolographicAvatarCanvas(
+                                                reactorState = hudState.reactorState,
+                                                visemeLevel = hudState.visemeLevel,
+                                                visemeShape = hudState.visemeShape,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(184.dp)
+                                                    .align(Alignment.BottomCenter)
+                                            )
+                                        }
+                                    }
+
+                                    // Glossy Curved Holographic Live Captions wrapping clockwise around the Arc Reactor arch
+                                    HolographicArchCaptionsOverlay(
+                                        captionText = hudState.activeArchCaptionText,
+                                        isSpeaking = hudState.isJarvisSpeakingNow,
+                                        audioLevel = hudState.audioLevel,
+                                        enabled = settings.holographicArchCaptionsEnabled,
+                                        fontSizeSp = settings.holographicCaptionSizeSp,
+                                        hasBottomAvatar = settings.avatarMode && !settings.avatarFullFocus,
+                                        captionUpdatedAtMs = hudState.captionUpdatedAtMs,
+                                        modifier = Modifier.matchParentSize()
                                     )
+
+                                    // Left Flanking Energy Orb Gauge + HUD Connector Line
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier
+                                            .align(Alignment.BottomStart)
+                                            .padding(start = 6.dp, bottom = 12.dp)
+                                    ) {
+                                        EnergyOrbMiniGauge(
+                                            progress = hudState.telemetry.ramUsageFraction
+                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .width(18.dp)
+                                                .height(1.dp)
+                                                .background(palette.primary.copy(alpha = 0.38f))
+                                        )
+                                    }
+
+                                    // Right Flanking Battery % + Lightning Bolt Gauge + HUD Connector Line
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier
+                                            .align(Alignment.BottomEnd)
+                                            .padding(end = 6.dp, bottom = 8.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .width(18.dp)
+                                                .height(1.dp)
+                                                .background(palette.primary.copy(alpha = 0.38f))
+                                        )
+                                        BatteryBoltMiniGauge(
+                                            batteryPercent = hudState.telemetry.batteryPercent
+                                        )
+                                    }
                                 }
-                            }
-
-                            // Glossy Curved Holographic Live Captions wrapping clockwise around the Arc Reactor arch
-                            HolographicArchCaptionsOverlay(
-                                captionText = hudState.activeArchCaptionText,
-                                isSpeaking = hudState.isJarvisSpeakingNow,
-                                audioLevel = hudState.audioLevel,
-                                enabled = settings.holographicArchCaptionsEnabled,
-                                fontSizeSp = settings.holographicCaptionSizeSp,
-                                hasBottomAvatar = settings.avatarMode && !settings.avatarFullFocus,
-                                captionUpdatedAtMs = hudState.captionUpdatedAtMs,
-                                modifier = Modifier.matchParentSize()
-                            )
-
-                            // Left Flanking Energy Orb Gauge + HUD Connector Line
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .align(Alignment.BottomStart)
-                                    .padding(start = 6.dp, bottom = 12.dp)
-                            ) {
-                                EnergyOrbMiniGauge(
-                                    progress = hudState.telemetry.ramUsageFraction
-                                )
-                                Box(
-                                    modifier = Modifier
-                                        .width(18.dp)
-                                        .height(1.dp)
-                                        .background(palette.primary.copy(alpha = 0.38f))
-                                )
-                            }
-
-                            // Right Flanking Battery % + Lightning Bolt Gauge + HUD Connector Line
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .align(Alignment.BottomEnd)
-                                    .padding(end = 6.dp, bottom = 8.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .width(18.dp)
-                                        .height(1.dp)
-                                        .background(palette.primary.copy(alpha = 0.38f))
-                                )
-                                BatteryBoltMiniGauge(
-                                    batteryPercent = hudState.telemetry.batteryPercent
-                                )
                             }
                         }
                     }

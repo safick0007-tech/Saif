@@ -5,7 +5,9 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -62,6 +64,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.core.ai.configureAppCheck
 import com.example.core.media.LocalAudioLibrary
+import com.example.core.voice.JarvisWakeWordService
+import com.example.core.voice.WakeWordEvent
+import com.example.core.voice.WakeWordServiceBridge
 import com.example.data.ScheduledPhotoStatus
 import com.example.ui.components.ConfirmActionDialog
 import com.example.ui.components.HudBackgroundContainer
@@ -78,10 +83,28 @@ import com.example.ui.theme.MarkLviiTheme
 import com.example.viewmodel.AgentSubTab
 import com.example.viewmodel.JarvisTab
 import com.example.viewmodel.JarvisViewModel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 class MainActivity : ComponentActivity() {
+    private val _pendingWakeEvent = MutableStateFlow<WakeWordEvent?>(null)
+    private val pendingWakeEvent: StateFlow<WakeWordEvent?> = _pendingWakeEvent.asStateFlow()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // Allow "Hey Jarvis" background wake-word service to wake screen & show over lock screen
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        } else {
+            @Suppress("DEPRECATION")
+            window.addFlags(
+                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+            )
+        }
 
         // STEP 1: Safely check & initialize optional FirebaseApp + App Check (silently skipped if google-services.json is missing)
         try {
@@ -95,19 +118,41 @@ class MainActivity : ComponentActivity() {
             // Silently continue in Direct REST mode without crashing or showing any Firebase error
         }
 
+        extractWakeIntent(intent)
+
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
 
         setContent {
-            MarkLviiApp()
+            MarkLviiApp(
+                pendingWakeEvent = pendingWakeEvent,
+                onConsumeWakeEvent = { _pendingWakeEvent.value = null }
+            )
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        extractWakeIntent(intent)
+    }
+
+    private fun extractWakeIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(JarvisWakeWordService.EXTRA_WAKE_WORD_TRIGGERED, false) == true) {
+            val trailing = intent.getStringExtra(JarvisWakeWordService.EXTRA_WAKE_TRAILING_TEXT).orEmpty()
+            intent.removeExtra(JarvisWakeWordService.EXTRA_WAKE_WORD_TRIGGERED)
+            intent.removeExtra(JarvisWakeWordService.EXTRA_WAKE_TRAILING_TEXT)
+            _pendingWakeEvent.value = WakeWordEvent(trailingCommand = trailing)
         }
     }
 }
 
 @Composable
 private fun MarkLviiApp(
+    pendingWakeEvent: StateFlow<WakeWordEvent?>,
+    onConsumeWakeEvent: () -> Unit,
     viewModel: JarvisViewModel = viewModel()
 ) {
     val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
@@ -163,6 +208,21 @@ private fun MarkLviiApp(
     LaunchedEffect(settings.geminiApiKey, settings.autoStartLiveSoulOnOpen, selectedTab) {
         if (selectedTab == JarvisTab.HUD && settings.autoStartLiveSoulOnOpen) {
             viewModel.tryAutoStartLiveSoulOnOpen()
+        }
+    }
+
+    // Handle "Hey Jarvis" wake-word launch intents & live service bridge events
+    val wakeEventFromIntent by pendingWakeEvent.collectAsStateWithLifecycle()
+    LaunchedEffect(wakeEventFromIntent) {
+        val evt = wakeEventFromIntent
+        if (evt != null) {
+            onConsumeWakeEvent()
+            viewModel.onWakeWordActivated(evt.trailingCommand)
+        }
+    }
+    LaunchedEffect(Unit) {
+        WakeWordServiceBridge.wakeEvents.collect { evt ->
+            viewModel.onWakeWordActivated(evt.trailingCommand)
         }
     }
 
@@ -377,6 +437,12 @@ private fun MarkLviiApp(
                                 onConfirmSendNotificationReply = { viewModel.confirmSendNotificationDirectReply() },
                                 onDismissNotificationBanner = { viewModel.dismissNotificationBanner() },
                                 onToggleHoloCanvas = { viewModel.toggleHoloCanvasOpen() },
+                                onSelectHoloStyle = { viewModel.selectHoloCanvasStyle(it) },
+                                onToggleHoloArCamera = { viewModel.toggleHoloCanvasArCamera(it) },
+                                onSaveHoloToGallery = { idx -> viewModel.saveHoloCanvasToGallery(idx) },
+                                onShareHoloProjection = { idx -> viewModel.shareHoloCanvasProjection(idx) },
+                                onCloseHoloCanvas = { viewModel.closeHoloCanvas() },
+                                onSubmitHoloPrompt = { viewModel.submitHoloCanvasPrompt(it) },
                                 onNavigateTab = { viewModel.selectTab(it) },
                                 onOpenVisionTab = {
                                     viewModel.selectAgentSubTab(AgentSubTab.VISION)
@@ -495,6 +561,7 @@ private fun MarkLviiApp(
                                 onStartLiveSoul = { viewModel.startLiveSoulMode() },
                                 onStopLiveSoul = { viewModel.stopLiveSoulMode() },
                                 onCalibrateVoiceGate = { viewModel.calibrateVoiceNoiseGate() },
+                                onToggleBackgroundWakeWord = { viewModel.toggleBackgroundWakeWordService(it) },
                                 onRefreshMoodCameraPermission = { viewModel.refreshMoodCameraPermission() },
                                 onOpenExactAlarmSettings = { viewModel.openExactAlarmSettings() },
                                 onOpenPhotoScheduler = { viewModel.openPhotoScheduler() },
@@ -513,20 +580,6 @@ private fun MarkLviiApp(
                         }
                     }
                 }
-            }
-
-            if (hudState.holoCanvas.isOpen) {
-                com.example.ui.components.HoloCanvasOverlay(
-                    state = hudState.holoCanvas,
-                    onSubmitPromptOrEdit = { viewModel.submitHoloCanvasPrompt(it) },
-                    onVoiceEditClick = { viewModel.startHoloCanvasVoiceEdit() },
-                    onSelectStyle = { viewModel.selectHoloCanvasStyle(it) },
-                    onToggleArCamera = { viewModel.toggleHoloCanvasArCamera(it) },
-                    onSpeakText = { viewModel.speakText(it) },
-                    onSaveToGallery = { idx -> viewModel.saveHoloCanvasToGallery(idx) },
-                    onShareProjection = { idx -> viewModel.shareHoloCanvasProjection(idx) },
-                    onClose = { viewModel.closeHoloCanvas() }
-                )
             }
 
             if (hudState.photoScheduler.isDialogOpen) {

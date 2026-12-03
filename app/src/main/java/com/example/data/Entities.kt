@@ -233,6 +233,7 @@ data class AssistantSettings(
     val liveSoulVoicePreset: String = "Charon", // Synced with active theme Gemini voice
     val liveSoulAmbientPiano: Boolean = false,
     val liveSoulNoiseGateThreshold: Float = 0.055f, // Mic Noise Gate RMS threshold (Medium default: 0.055f)
+    val backgroundWakeWordEnabled: Boolean = false, // Background & Screen-Off "Hey Jarvis" Wake-Word Service (default OFF)
     val autoStartLiveSoulOnOpen: Boolean = true, // Silently connect Live Soul on HUD open (default ON)
     val holographicArchCaptionsEnabled: Boolean = true, // Glossy Curved Holographic Live Captions (Default ON)
     val holographicCaptionSizeSp: Float = 13.5f, // Small (11sp) to Medium (16sp)

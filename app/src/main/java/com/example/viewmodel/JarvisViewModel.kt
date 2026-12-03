@@ -250,6 +250,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     private var activeAiJob: Job? = null
     private var hologramJob: Job? = null
     private var holoCanvasJob: Job? = null
+    private var holoCanvasIdleJob: Job? = null
     private var voiceCalibrationJob: Job? = null
     private var volumeFeedbackJob: Job? = null
     private var moodLoopJob: Job? = null
@@ -266,6 +267,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     private var isAwaitingHoloCanvasVoiceEdit: Boolean = false
     @Volatile
     private var lastLiveSoulHoloTranscript: String = ""
+    @Volatile
+    private var lastWakeWordHandledAtMs: Long = 0L
     @Volatile
     private var lastCommandProcessedAtMs: Long = 0L
     @Volatile
@@ -351,6 +354,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 )
                 updateMoodState { it.copy(isEnabled = current.moodSensorEnabled) }
                 evaluateStealthMoodSensorLoop()
+                syncBackgroundWakeWordServiceState(current.lockScreenListeningEnabled)
             }
         }
 
@@ -364,9 +368,13 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         // Sync Live Soul Mode (Gemini Live Native Audio) into HUD, Arc Reactor waveform & Holographic Avatar lip-sync
         viewModelScope.launch {
             liveSoulEngine.state.collect { soul ->
-                inAppCallMonitor.setJarvisOwnMicActive(soul.isActive && soul.status != LiveSoulStatus.PAUSED)
+                val liveSoulUsingMic = soul.isActive && soul.status != LiveSoulStatus.PAUSED
+                inAppCallMonitor.setJarvisOwnMicActive(liveSoulUsingMic)
+                if (liveSoulUsingMic) {
+                    com.example.core.voice.JarvisWakeWordService.pauseMic(appContext)
+                }
                 val liveUserText = soul.liveUserTranscript.trim()
-                if (soul.isActive && liveUserText.length >= 6 && liveUserText != lastLiveSoulHoloTranscript) {
+                if (soul.isActive && liveUserText.length >= 4 && liveUserText != lastLiveSoulHoloTranscript) {
                     val curCanvas = _hudState.value.holoCanvas
                     val detected = com.example.core.holocanvas.HoloCanvasEngine.detectHoloIntent(
                         rawPrompt = liveUserText,
@@ -548,6 +556,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         if (liveSoulEngine.state.value.isActive) {
             liveSoulEngine.stopSession(null)
         }
+        if (settings.value.lockScreenListeningEnabled) {
+            com.example.core.voice.JarvisWakeWordService.resumeMic(appContext)
+        }
         moodLoopJob?.cancel()
         moodLoopJob = null
         moodSensorEngine.forceUnbindCamera("Background")
@@ -566,6 +577,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             hasAutoStartedForCurrentForeground = false
             if (liveSoulEngine.state.value.isActive) {
                 liveSoulEngine.stopSession(null)
+            }
+            if (settings.value.lockScreenListeningEnabled) {
+                com.example.core.voice.JarvisWakeWordService.resumeMic(appContext)
             }
             moodLoopJob?.cancel()
             moodLoopJob = null
@@ -767,6 +781,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
 
+        // Pause background wake-word service mic immediately so there is zero microphone contention
+        com.example.core.voice.JarvisWakeWordService.pauseMic(appContext)
+
         // Stop any legacy speech/TTS silently so there is zero microphone contention and zero beep/vibe
         val currentSettings = settings.value
         voiceEngine.setHandsFreeMode(false)
@@ -805,6 +822,13 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         val wasActive = liveSoulEngine.state.value.isActive
         userManuallyPausedLiveSoul = true
         liveSoulEngine.stopSession(reason)
+        // Smoothly auto-return inline Holo-Canvas back to the Iron Man Arc Reactor & 3D Face
+        if (_hudState.value.holoCanvas.isOpen) {
+            closeHoloCanvas()
+        }
+        if (!isAppForegrounded && settings.value.lockScreenListeningEnabled) {
+            com.example.core.voice.JarvisWakeWordService.resumeMic(appContext)
+        }
         if (wasActive) {
             viewModelScope.launch {
                 repository.logAction("core/live_soul", reason ?: "Ended Live Soul Mode session")
@@ -833,6 +857,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun handleLiveSoulUnexpectedEnd(reason: String) {
+        if (_hudState.value.holoCanvas.isOpen) {
+            closeHoloCanvas()
+        }
+        if (!isAppForegrounded && settings.value.lockScreenListeningEnabled) {
+            com.example.core.voice.JarvisWakeWordService.resumeMic(appContext)
+        }
         _hudState.update {
             it.copy(
                 errorBanner = sanitizeHudError(reason),
@@ -1618,6 +1648,23 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     fun processCommand(rawInput: String, fromVoice: Boolean = false) {
         val trimmed = rawInput.trim()
         if (trimmed.isBlank()) return
+
+        // Close inline Holo-Canvas immediately if user says/types "বন্ধ করো" / "close hologram" while open
+        if (_hudState.value.holoCanvas.isOpen &&
+            com.example.core.holocanvas.HoloCanvasEngine.isCloseHologramCommand(trimmed)
+        ) {
+            closeHoloCanvas()
+            return
+        }
+
+        // Direct "Hey Jarvis" / "হে জার্ভিস" wake phrase morphs center stage to armed inline Holo-Canvas
+        if (com.example.core.holocanvas.HoloCanvasEngine.isWakePhrase(trimmed)) {
+            val trailing = com.example.core.holocanvas.HoloCanvasEngine.stripWakePhrase(trimmed)
+            if (trailing.isBlank()) {
+                onWakeWordActivated("")
+                return
+            }
+        }
 
         if (!fromVoice) {
             // Auto-pause Live Soul mic cleanly whenever the user sends a typed HUD command
@@ -3928,6 +3975,117 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    // ---- BACKGROUND "HEY JARVIS" WAKE-WORD SERVICE & AUTO-MORPH ----
+
+    private fun syncBackgroundWakeWordServiceState(enabled: Boolean) {
+        if (!enabled) {
+            com.example.core.voice.JarvisWakeWordService.stop(appContext)
+            return
+        }
+        if (!com.example.core.voice.JarvisWakeWordService.hasRecordAudioPermission(appContext)) return
+        val liveSoulMicBusy = liveSoulEngine.state.value.isActive &&
+            liveSoulEngine.state.value.status != LiveSoulStatus.PAUSED
+        if (!com.example.core.voice.WakeWordServiceBridge.isServiceRunning.value) {
+            com.example.core.voice.JarvisWakeWordService.start(appContext, startPaused = liveSoulMicBusy)
+        } else if (liveSoulMicBusy) {
+            com.example.core.voice.JarvisWakeWordService.pauseMic(appContext)
+        }
+    }
+
+    fun toggleBackgroundWakeWordService(enabled: Boolean) {
+        viewModelScope.launch {
+            if (enabled && !com.example.core.voice.JarvisWakeWordService.hasRecordAudioPermission(appContext)) {
+                showToast("Microphone permission is required for Background 'Hey Jarvis' Wake-Word.")
+                return@launch
+            }
+            repository.updateSettings { it.copy(lockScreenListeningEnabled = enabled) }
+            if (enabled) {
+                val liveSoulMicBusy = liveSoulEngine.state.value.isActive &&
+                    liveSoulEngine.state.value.status != LiveSoulStatus.PAUSED
+                com.example.core.voice.JarvisWakeWordService.start(appContext, startPaused = liveSoulMicBusy)
+                repository.logAction("core/wake_word", "Enabled Background 'Hey Jarvis' Wake-Word Service")
+                showToast("Background 'Hey Jarvis' wake-word active.")
+            } else {
+                com.example.core.voice.JarvisWakeWordService.stop(appContext)
+                repository.logAction("core/wake_word", "Disabled Background 'Hey Jarvis' Wake-Word Service")
+                showToast("Background 'Hey Jarvis' wake-word stopped.")
+            }
+        }
+    }
+
+    /**
+     * Triggered when background/screen-off "Hey Jarvis" / "হে জার্ভিস" wakes the app:
+     * 1) Pauses wake-word service mic immediately (zero mic conflict)
+     * 2) Switches to HUD tab and smoothly morphs center stage into inline Holo-Canvas
+     * 3) Starts/resumes Live Soul silently (no beep/click sound)
+     * 4) Immediately projects any trailing visual/formula command if spoken in the same phrase
+     */
+    fun onWakeWordActivated(trailingCommand: String = "") {
+        val now = System.currentTimeMillis()
+        if (now - lastWakeWordHandledAtMs < 1_800L) return
+        lastWakeWordHandledAtMs = now
+
+        com.example.core.voice.JarvisWakeWordService.pauseMic(appContext)
+        _selectedTab.value = JarvisTab.HUD
+        userManuallyPausedLiveSoul = false
+
+        // Smoothly morph center stage Arc Reactor -> armed inline Holo-Canvas
+        _hudState.update {
+            it.copy(
+                holoCanvas = it.holoCanvas.copy(
+                    isOpen = true,
+                    errorMessage = null
+                )
+            )
+        }
+        scheduleHoloCanvasIdleAutoReturn()
+
+        // Silently start or resume Live Soul without beep/click sound
+        val soulState = liveSoulEngine.state.value
+        when {
+            !soulState.isActive -> startLiveSoulMode(silentAutoStart = true)
+            soulState.status == LiveSoulStatus.PAUSED -> {
+                if (!liveSoulEngine.resumeListening()) {
+                    startLiveSoulMode(silentAutoStart = true)
+                }
+            }
+        }
+
+        val cleanTrailing = trailingCommand.trim()
+        if (cleanTrailing.isNotBlank()) {
+            val curCanvas = _hudState.value.holoCanvas
+            val detected = com.example.core.holocanvas.HoloCanvasEngine.detectHoloIntent(
+                rawPrompt = cleanTrailing,
+                isCanvasOpen = true,
+                hasExistingVisual = curCanvas.frames.isNotEmpty()
+            )
+            if (detected != null && detected !is com.example.core.holocanvas.HoloIntent.WakeAndReady) {
+                handleHoloCanvasIntent(detected, speakResult = false)
+            }
+        }
+    }
+
+    private fun scheduleHoloCanvasIdleAutoReturn() {
+        holoCanvasIdleJob?.cancel()
+        holoCanvasIdleJob = viewModelScope.launch {
+            while (true) {
+                delay(45_000L)
+                val hud = _hudState.value
+                val canvas = hud.holoCanvas
+                if (!canvas.isOpen) break
+                val soul = liveSoulEngine.state.value
+                val conversationActive = soul.isActive &&
+                    (soul.status == LiveSoulStatus.LISTENING ||
+                        soul.status == LiveSoulStatus.SPEAKING ||
+                        soul.status == LiveSoulStatus.CONNECTING)
+                if (!conversationActive && !canvas.isLoading && !canvas.isArCameraEnabled) {
+                    closeHoloCanvas()
+                    break
+                }
+            }
+        }
+    }
+
     // ---- INTERACTIVE HOLOGRAPHIC PROJECTION SCREEN ("HOLO-CANVAS") ----
 
     fun toggleHoloCanvasOpen() {
@@ -3943,12 +4101,15 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 )
             }
+            scheduleHoloCanvasIdleAutoReturn()
         }
     }
 
     fun closeHoloCanvas() {
         holoCanvasJob?.cancel()
         holoCanvasJob = null
+        holoCanvasIdleJob?.cancel()
+        holoCanvasIdleJob = null
         isAwaitingHoloCanvasVoiceEdit = false
         if (_hudState.value.holoCanvas.isArCameraEnabled) {
             setExternalVisionCameraBusy(false)
@@ -3971,9 +4132,11 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 holoCanvas = it.holoCanvas.copy(isArCameraEnabled = enabled)
             )
         }
+        scheduleHoloCanvasIdleAutoReturn()
     }
 
     fun startHoloCanvasVoiceEdit() {
+        com.example.core.voice.JarvisWakeWordService.pauseMic(appContext)
         pauseLiveSoulSilently("Paused for Holo-Canvas voice edit")
         isAwaitingHoloCanvasVoiceEdit = true
         voiceEngine.startOneShotListening()
@@ -4001,6 +4164,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         _hudState.update {
             it.copy(holoCanvas = it.holoCanvas.copy(selectedStyle = style))
         }
+        scheduleHoloCanvasIdleAutoReturn()
         val basePrompt = cur.baseVisualPrompt.ifBlank { cur.currentPrompt }
         if (basePrompt.isNotBlank() && cur.mode != com.example.core.holocanvas.HoloCanvasMode.FORMULA_BOARD) {
             if (cur.mode == com.example.core.holocanvas.HoloCanvasMode.MOTION_STORYBOARD) {
@@ -4061,7 +4225,31 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         intent: com.example.core.holocanvas.HoloIntent,
         speakResult: Boolean
     ) {
+        if (intent is com.example.core.holocanvas.HoloIntent.CloseCanvas) {
+            closeHoloCanvas()
+            return
+        }
+        if (intent is com.example.core.holocanvas.HoloIntent.WakeAndReady) {
+            _selectedTab.value = JarvisTab.HUD
+            _hudState.update {
+                it.copy(
+                    holoCanvas = it.holoCanvas.copy(
+                        isOpen = true,
+                        errorMessage = null
+                    )
+                )
+            }
+            scheduleHoloCanvasIdleAutoReturn()
+            if (!liveSoulEngine.state.value.isActive) {
+                startLiveSoulMode(silentAutoStart = true)
+            } else if (liveSoulEngine.state.value.status == LiveSoulStatus.PAUSED) {
+                liveSoulEngine.resumeListening()
+            }
+            return
+        }
+
         holoCanvasJob?.cancel()
+        scheduleHoloCanvasIdleAutoReturn()
         val curSettings = settings.value
         val geminiKey = com.example.core.ai.FirebaseSafeGuard.resolveDirectGeminiApiKey(
             curSettings.geminiApiKey.trim().ifBlank { PermanentKeyStore.getGeminiApiKey(appContext) }
@@ -4069,6 +4257,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
         holoCanvasJob = viewModelScope.launch {
             when (intent) {
+                is com.example.core.holocanvas.HoloIntent.WakeAndReady,
+                is com.example.core.holocanvas.HoloIntent.CloseCanvas -> Unit
+
                 is com.example.core.holocanvas.HoloIntent.FormulaBoard -> {
                     _hudState.update {
                         it.copy(
@@ -4353,6 +4544,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     override fun onCleared() {
         super.onCleared()
         holoCanvasJob?.cancel()
+        holoCanvasIdleJob?.cancel()
         voiceCalibrationJob?.cancel()
         volumeFeedbackJob?.cancel()
         moodLoopJob?.cancel()

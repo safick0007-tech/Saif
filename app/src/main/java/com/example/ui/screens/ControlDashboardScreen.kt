@@ -138,6 +138,7 @@ fun ControlDashboardScreen(
     onStartLiveSoul: () -> Unit,
     onStopLiveSoul: () -> Unit,
     onCalibrateVoiceGate: () -> Unit = {},
+    onToggleBackgroundWakeWord: (Boolean) -> Unit = {},
     onRefreshMoodCameraPermission: () -> Unit,
     onOpenExactAlarmSettings: () -> Unit,
     onOpenPhotoScheduler: () -> Unit,
@@ -215,7 +216,8 @@ fun ControlDashboardScreen(
                 onUpdateSettings = onUpdateSettings,
                 onStartLiveSoul = onStartLiveSoul,
                 onStopLiveSoul = onStopLiveSoul,
-                onCalibrateVoiceGate = onCalibrateVoiceGate
+                onCalibrateVoiceGate = onCalibrateVoiceGate,
+                onToggleBackgroundWakeWord = onToggleBackgroundWakeWord
             )
         }
 

@@ -64,6 +64,8 @@ data class HoloCanvasUiState(
 )
 
 sealed interface HoloIntent {
+    data class WakeAndReady(val wakeText: String) : HoloIntent
+    data object CloseCanvas : HoloIntent
     data class FormulaBoard(val prompt: String) : HoloIntent
     data class SingleProjection(val prompt: String, val preferredStyle: HoloStyle? = null) : HoloIntent
     data class MotionStoryboard(val prompt: String, val preferredStyle: HoloStyle? = null) : HoloIntent

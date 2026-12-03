@@ -11,6 +11,7 @@ import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import android.net.ConnectivityManager
 import android.net.Network
@@ -59,6 +60,8 @@ private const val INPUT_SAMPLE_RATE = 16_000
 private const val OUTPUT_SAMPLE_RATE = 24_000
 private const val CONNECT_ATTEMPT_TIMEOUT_MS = 8_000L
 private const val SETUP_COMPLETE_TIMEOUT_MS = 6_000L
+private const val SILENCE_END_OF_TURN_MS = 800L
+private const val NOISE_GATE_HANGOVER_MS = 180L
 
 // Ordered Gemini Live WebSocket fallback models (native audio first for lowest latency)
 private val DIRECT_LIVE_MODEL_CHAIN = listOf(
@@ -106,11 +109,19 @@ class LiveSoulEngine(
     private var audioTrack: AudioTrack? = null
     private var echoCanceler: AcousticEchoCanceler? = null
     private var noiseSuppressor: NoiseSuppressor? = null
+    private var automaticGainControl: AutomaticGainControl? = null
     private var playbackChannel: Channel<ByteArray>? = null
+
+    @Volatile
+    private var noiseGateThreshold: Float = 0.055f
 
     private var previousAudioMode: Int? = null
     private var previousSpeakerphone: Boolean? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    fun updateNoiseGateThreshold(threshold: Float) {
+        noiseGateThreshold = threshold.coerceIn(0.015f, 0.16f)
+    }
 
     fun hasRecordAudioPermission(): Boolean =
         ContextCompat.checkSelfPermission(
@@ -519,7 +530,7 @@ class LiveSoulEngine(
         }
         audioRecord = record
 
-        // Attach hardware Acoustic Echo Canceler & Noise Suppressor for crisp full-duplex capture
+        // Attach hardware Acoustic Echo Canceler, Noise Suppressor & Automatic Gain Control
         val sessionId = record.audioSessionId
         runCatching {
             if (AcousticEchoCanceler.isAvailable()) {
@@ -531,15 +542,20 @@ class LiveSoulEngine(
                 noiseSuppressor = NoiseSuppressor.create(sessionId)?.apply { enabled = true }
             }
         }
+        runCatching {
+            if (AutomaticGainControl.isAvailable()) {
+                automaticGainControl = AutomaticGainControl.create(sessionId)?.apply { enabled = true }
+            }
+        }
 
         val minPlayBuf = AudioTrack.getMinBufferSize(
             OUTPUT_SAMPLE_RATE,
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(4800)
+        ).coerceAtLeast(3840)
 
-        // Use USAGE_MEDIA + CONTENT_TYPE_SPEECH (NOT USAGE_VOICE_COMMUNICATION) so 24kHz replies
-        // always play loudly through the main loudspeaker (or connected headset) instead of the quiet earpiece.
+        // Use USAGE_MEDIA + CONTENT_TYPE_SPEECH with MODE_STREAM and exact minimum buffer size
+        // so incoming 24kHz PCM chunks play loudly and immediately on arrival without pre-buffering delay.
         val trackBuilder = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
@@ -555,7 +571,7 @@ class LiveSoulEngine(
                     .build()
             )
             .setTransferMode(AudioTrack.MODE_STREAM)
-            .setBufferSizeInBytes(minPlayBuf * 2)
+            .setBufferSizeInBytes(minPlayBuf)
 
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
             trackBuilder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
@@ -572,14 +588,19 @@ class LiveSoulEngine(
         directSession: DirectGeminiLiveSession?
     ) {
         val record = audioRecord ?: return
-        // Low-latency 60ms PCM chunk at 16kHz 16-bit mono = 960 samples = 1920 bytes (40ms-80ms window)
+        // Low-latency 60ms PCM chunk at 16kHz 16-bit mono = 960 samples = 1920 bytes
         val frameBytes = ByteArray(1920)
+        val silentFrame = ByteArray(1920)
         var sustainedSpeechFrames = 0
+        var userSpokeInCurrentTurn = false
+        var lastVoiceAboveGateAtMs = 0L
 
         try {
             while (isRunning.get() && engineScope.isActive) {
                 if (isMicPaused.get()) {
                     sustainedSpeechFrames = 0
+                    userSpokeInCurrentTurn = false
+                    lastVoiceAboveGateAtMs = 0L
                     delay(40L)
                     continue
                 }
@@ -591,45 +612,82 @@ class LiveSoulEngine(
                 if (isMicPaused.get()) continue
 
                 val chunk = if (readCount == frameBytes.size) frameBytes.copyOf() else frameBytes.copyOf(readCount)
-                val rms = computePcm16Rms(chunk)
+                val rawRms = computeRawPcm16Rms(chunk)
+                val visualRms = (rawRms * 3.4f).coerceIn(0f, 1f)
+                val nowMs = System.currentTimeMillis()
+                val gateThreshold = noiseGateThreshold
 
-                // True client-side barge-in guard: require clear sustained user voice over loudspeaker so playback never self-interrupts
+                // True client-side barge-in guard: require clear sustained close voice over loudspeaker so playback never self-interrupts
                 if (isJarvisPlayingAudio.get()) {
-                    if (rms > 0.34f) {
+                    val bargeThreshold = maxOf(0.11f, gateThreshold * 1.9f)
+                    if (rawRms > bargeThreshold) {
                         sustainedSpeechFrames++
                         if (sustainedSpeechFrames >= 4 && bargeInFlushed.compareAndSet(false, true)) {
                             flushPlaybackImmediately("User interrupted")
+                            userSpokeInCurrentTurn = true
+                            lastVoiceAboveGateAtMs = nowMs
                         }
                     } else {
                         sustainedSpeechFrames = 0
                     }
+                    // Do not trigger silence end-of-turn while JARVIS is speaking
+                    _state.update {
+                        if (isMicPaused.get()) it else it.copy(
+                            inputAmplitude = if (rawRms >= gateThreshold) visualRms else 0f
+                        )
+                    }
+                    continue
                 } else {
                     sustainedSpeechFrames = 0
                 }
 
+                // Software RMS Close-Voice Noise Gate:
+                // Only transmit clear, close speech above the threshold; drop low-volume fans/TV/distant noise.
+                val isAboveGate = rawRms >= gateThreshold
+                val withinHangover = lastVoiceAboveGateAtMs > 0L && (nowMs - lastVoiceAboveGateAtMs) <= NOISE_GATE_HANGOVER_MS
+
+                if (isAboveGate) {
+                    userSpokeInCurrentTurn = true
+                    lastVoiceAboveGateAtMs = nowMs
+                }
+
                 _state.update {
                     if (isMicPaused.get()) it else it.copy(
-                        inputAmplitude = rms,
-                        outputAmplitude = if (isJarvisPlayingAudio.get()) it.outputAmplitude else 0f
+                        inputAmplitude = if (isAboveGate) visualRms else 0f,
+                        outputAmplitude = 0f
                     )
                 }
 
-                try {
-                    if (directSession != null) {
-                        directSession.sendAudioPcm16k(chunk)
-                    } else {
-                        firebaseSession?.sendAudioRealtime(InlineData(chunk, "audio/pcm;rate=16000"))
+                if (isAboveGate || withinHangover) {
+                    val outboundPcm = if (isAboveGate) chunk else silentFrame
+                    try {
+                        if (directSession != null) {
+                            directSession.sendAudioPcm16k(outboundPcm)
+                        } else {
+                            firebaseSession?.sendAudioRealtime(InlineData(outboundPcm, "audio/pcm;rate=16000"))
+                        }
+                    } catch (sendErr: Exception) {
+                        if (sendErr is CancellationException) throw sendErr
+                        if (isRunning.get()) {
+                            Log.w(TAG, "Audio stream send interrupted: ${sendErr.localizedMessage}")
+                            stopSessionInternal(
+                                notifyUnexpected = true,
+                                reason = "Live Soul connection interrupted. Tap LIVE SOUL to reconnect."
+                            )
+                        }
+                        break
                     }
-                } catch (sendErr: Exception) {
-                    if (sendErr is CancellationException) throw sendErr
-                    if (isRunning.get()) {
-                        Log.w(TAG, "Audio stream send interrupted: ${sendErr.localizedMessage}")
-                        stopSessionInternal(
-                            notifyUnexpected = true,
-                            reason = "Live Soul connection interrupted. Tap LIVE SOUL to reconnect."
-                        )
+                } else if (userSpokeInCurrentTurn && (nowMs - lastVoiceAboveGateAtMs) >= SILENCE_END_OF_TURN_MS) {
+                    // 800ms silence after user finished speaking -> immediately flush audio stream
+                    // so Gemini replies within 1-2 seconds instead of waiting 10-15 seconds!
+                    userSpokeInCurrentTurn = false
+                    lastVoiceAboveGateAtMs = 0L
+                    directSession?.sendAudioStreamEnd()
+                    _state.update {
+                        if (it.isActive && !isMicPaused.get() && it.status != LiveSoulStatus.SPEAKING) {
+                            it.copy(statusDetail = "PROCESSING VOICE...")
+                        } else it
                     }
-                    break
                 }
             }
         } catch (e: CancellationException) {
@@ -1013,6 +1071,8 @@ class LiveSoulEngine(
         echoCanceler = null
         runCatching { noiseSuppressor?.release() }
         noiseSuppressor = null
+        runCatching { automaticGainControl?.release() }
+        automaticGainControl = null
 
         audioRecord?.let { rec ->
             runCatching { rec.stop() }
@@ -1033,7 +1093,7 @@ class LiveSoulEngine(
         stopSessionInternal(notifyUnexpected = false, reason = null)
     }
 
-    private fun computePcm16Rms(bytes: ByteArray, offset: Int = 0, length: Int = bytes.size): Float {
+    private fun computeRawPcm16Rms(bytes: ByteArray, offset: Int = 0, length: Int = bytes.size): Float {
         val sampleCount = length / 2
         if (sampleCount <= 0) return 0f
         val bb = ByteBuffer.wrap(bytes, offset, sampleCount * 2).order(ByteOrder.LITTLE_ENDIAN)
@@ -1042,9 +1102,12 @@ class LiveSoulEngine(
             val s = bb.short.toDouble() / 32768.0
             sumSq += s * s
         }
-        val rms = sqrt(sumSq / sampleCount)
+        return sqrt(sumSq / sampleCount).toFloat().coerceIn(0f, 1f)
+    }
+
+    private fun computePcm16Rms(bytes: ByteArray, offset: Int = 0, length: Int = bytes.size): Float {
         // Boost gently into visually expressive 0..1 curve for Arc Reactor & Holographic Lip-Sync
-        return (rms * 3.4).toFloat().coerceIn(0f, 1f)
+        return (computeRawPcm16Rms(bytes, offset, length) * 3.4f).coerceIn(0f, 1f)
     }
 
     private fun buildLiveSoulSystemPrompt(

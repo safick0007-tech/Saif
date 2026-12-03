@@ -394,9 +394,11 @@ fun LiveSoulActiveBanner(
 fun LiveSoulSettingsCard(
     settings: AssistantSettings,
     liveSoulState: LiveSoulUiState,
+    voiceCalibrationState: com.example.core.livesoul.VoiceCalibrationUiState = com.example.core.livesoul.VoiceCalibrationUiState(),
     onUpdateSettings: ((AssistantSettings) -> AssistantSettings) -> Unit,
     onStartLiveSoul: () -> Unit,
-    onStopLiveSoul: () -> Unit
+    onStopLiveSoul: () -> Unit,
+    onCalibrateVoiceGate: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val activeModel = JarvisThemeModel.fromId(settings.selectedThemeModelId)
@@ -406,6 +408,11 @@ fun LiveSoulSettingsCard(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) onStartLiveSoul()
+    }
+    val calibratePermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) onCalibrateVoiceGate()
     }
 
     HudGlassCard(accentGold = true) {
@@ -539,6 +546,163 @@ fun LiveSoulSettingsCard(
                 ),
                 modifier = Modifier.testTag("live_soul_ambient_piano_settings_switch")
             )
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        // Mic Noise Gate / Close-Voice Sensitivity Slider + 3s Calibration
+        val gateVal = settings.liveSoulNoiseGateThreshold.coerceIn(0.015f, 0.15f)
+        val sensitivityLabel = when {
+            gateVal <= 0.038f -> "HIGH (Soft Voice)"
+            gateVal <= 0.082f -> "MEDIUM (Balanced)"
+            else -> "LOW (Strict Noise Block)"
+        }
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = HudDeepSpace,
+            border = BorderStroke(1.dp, HudBorderCyan),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("live_soul_noise_gate_panel")
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Mic Noise Gate / Voice Sensitivity",
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            color = HudTextPrimary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    )
+                    Text(
+                        text = sensitivityLabel,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            color = ArcCyanBright,
+                            fontWeight = FontWeight.Bold
+                        )
+                    )
+                }
+                Text(
+                    text = "Hardware NoiseSuppressor + AEC + AGC active. Blocks fans, TV & distant voices below threshold.",
+                    style = MaterialTheme.typography.labelSmall.copy(color = HudTextMuted)
+                )
+
+                // Quick presets: Low / Medium / High sensitivity
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    val presets = listOf(
+                        Triple("Low", 0.105f, gateVal > 0.082f),
+                        Triple("Medium", 0.055f, gateVal in 0.039f..0.082f),
+                        Triple("High", 0.028f, gateVal <= 0.038f)
+                    )
+                    presets.forEach { (label, thresh, selected) ->
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (selected) ArcCyan.copy(alpha = 0.2f) else HudPanelDark,
+                            border = BorderStroke(1.dp, if (selected) ArcCyanBright else HudBorderCyan),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("noise_gate_preset_${label.lowercase()}")
+                                .clickable {
+                                    onUpdateSettings { it.copy(liveSoulNoiseGateThreshold = thresh) }
+                                }
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    color = if (selected) ArcCyanBright else HudTextSecondary,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+                                ),
+                                modifier = Modifier
+                                    .padding(vertical = 6.dp)
+                                    .fillMaxWidth(),
+                                textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                            )
+                        }
+                    }
+                }
+
+                // Continuous Sensitivity Slider (Left = Low sensitivity / strict gate, Right = High sensitivity)
+                androidx.compose.material3.Slider(
+                    value = (0.15f - gateVal).coerceIn(0f, 0.135f),
+                    onValueChange = { inverted ->
+                        val newThreshold = (0.15f - inverted).coerceIn(0.015f, 0.15f)
+                        onUpdateSettings { it.copy(liveSoulNoiseGateThreshold = newThreshold) }
+                    },
+                    valueRange = 0f..0.135f,
+                    colors = androidx.compose.material3.SliderDefaults.colors(
+                        thumbColor = ArcCyanBright,
+                        activeTrackColor = ArcCyan,
+                        inactiveTrackColor = HudPanelDark
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("noise_gate_sensitivity_slider")
+                )
+
+                if (voiceCalibrationState.isCalibrating) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = voiceCalibrationState.phaseLabel,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                color = JarvisGoldBright,
+                                fontWeight = FontWeight.Bold
+                            )
+                        )
+                        androidx.compose.material3.LinearProgressIndicator(
+                            progress = { voiceCalibrationState.progress },
+                            color = ArcCyanBright,
+                            trackColor = HudPanelDark,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(4.dp))
+                        )
+                    }
+                } else {
+                    voiceCalibrationState.resultMessage?.let { msg ->
+                        Text(
+                            text = msg,
+                            style = MaterialTheme.typography.labelSmall.copy(color = HudEmerald)
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            val hasMic = ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.RECORD_AUDIO
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (hasMic) onCalibrateVoiceGate() else calibratePermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        },
+                        border = BorderStroke(1.dp, ArcCyan),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("calibrate_voice_gate_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.GraphicEq,
+                            contentDescription = null,
+                            tint = ArcCyanBright,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "Calibrate My Voice (3s)",
+                            color = ArcCyanBright,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
         }
 
         Spacer(Modifier.height(10.dp))

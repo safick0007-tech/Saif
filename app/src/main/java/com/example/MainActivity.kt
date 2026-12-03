@@ -376,6 +376,7 @@ private fun MarkLviiApp(
                                 onVoiceReplyNotification = { viewModel.startVoiceReplyForNotification() },
                                 onConfirmSendNotificationReply = { viewModel.confirmSendNotificationDirectReply() },
                                 onDismissNotificationBanner = { viewModel.dismissNotificationBanner() },
+                                onToggleHoloCanvas = { viewModel.toggleHoloCanvasOpen() },
                                 onNavigateTab = { viewModel.selectTab(it) },
                                 onOpenVisionTab = {
                                     viewModel.selectAgentSubTab(AgentSubTab.VISION)
@@ -466,6 +467,7 @@ private fun MarkLviiApp(
                                 commsState = commsState,
                                 moodSensorState = hudState.moodSensor,
                                 liveSoulState = hudState.liveSoul,
+                                voiceCalibrationState = hudState.voiceCalibration,
                                 canScheduleExactAlarms = hudState.photoScheduler.canScheduleExactAlarms,
                                 pendingScheduledPhotoCount = scheduledPhotoJobs.count {
                                     it.status == ScheduledPhotoStatus.PENDING.name ||
@@ -492,6 +494,7 @@ private fun MarkLviiApp(
                                 onRunMorningBriefing = { viewModel.runDailyMorningBriefing() },
                                 onStartLiveSoul = { viewModel.startLiveSoulMode() },
                                 onStopLiveSoul = { viewModel.stopLiveSoulMode() },
+                                onCalibrateVoiceGate = { viewModel.calibrateVoiceNoiseGate() },
                                 onRefreshMoodCameraPermission = { viewModel.refreshMoodCameraPermission() },
                                 onOpenExactAlarmSettings = { viewModel.openExactAlarmSettings() },
                                 onOpenPhotoScheduler = { viewModel.openPhotoScheduler() },
@@ -510,6 +513,20 @@ private fun MarkLviiApp(
                         }
                     }
                 }
+            }
+
+            if (hudState.holoCanvas.isOpen) {
+                com.example.ui.components.HoloCanvasOverlay(
+                    state = hudState.holoCanvas,
+                    onSubmitPromptOrEdit = { viewModel.submitHoloCanvasPrompt(it) },
+                    onVoiceEditClick = { viewModel.startHoloCanvasVoiceEdit() },
+                    onSelectStyle = { viewModel.selectHoloCanvasStyle(it) },
+                    onToggleArCamera = { viewModel.toggleHoloCanvasArCamera(it) },
+                    onSpeakText = { viewModel.speakText(it) },
+                    onSaveToGallery = { idx -> viewModel.saveHoloCanvasToGallery(idx) },
+                    onShareProjection = { idx -> viewModel.shareHoloCanvasProjection(idx) },
+                    onClose = { viewModel.closeHoloCanvas() }
+                )
             }
 
             if (hudState.photoScheduler.isDialogOpen) {

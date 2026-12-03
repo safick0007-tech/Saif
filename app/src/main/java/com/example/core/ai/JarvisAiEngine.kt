@@ -368,15 +368,11 @@ class JarvisAiEngine {
 
     private fun shouldUseLiveWebSearch(userPrompt: String): Boolean {
         val q = userPrompt.lowercase()
-        val liveKeywords = listOf(
-            "weather", "temperature", "forecast", "news", "headline", "latest",
-            "today", "current", "score", "match", "cricket", "football", "ipl",
-            "flight", "stock", "price", "gold rate", "dollar rate", "bitcoin",
-            "search", "google", "who won", "live",
-            "আবহাওয়া", "আবহাওয়া", "খবর", "নিউজ", "আজকের", "স্কোর", "খেলা",
-            "দাম", "রেট", "ফ্লাইট", "সার্চ", "গুগল"
+        val explicitSearchKeywords = listOf(
+            "news", "weather", "latest", "search",
+            "খবর", "নিউজ", "আবহাওয়া", "আবহাওয়া", "সার্চ", "সর্বশেষ"
         )
-        return liveKeywords.any { q.contains(it) }
+        return explicitSearchKeywords.any { q.contains(it) }
     }
 
     fun streamConversation(

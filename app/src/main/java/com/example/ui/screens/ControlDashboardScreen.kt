@@ -115,6 +115,7 @@ fun ControlDashboardScreen(
     commsState: CommunicationPermissionsState,
     moodSensorState: MoodSensorUiState,
     liveSoulState: LiveSoulUiState,
+    voiceCalibrationState: com.example.core.livesoul.VoiceCalibrationUiState = com.example.core.livesoul.VoiceCalibrationUiState(),
     canScheduleExactAlarms: Boolean,
     pendingScheduledPhotoCount: Int,
     ttsEngineStatus: String,
@@ -136,6 +137,7 @@ fun ControlDashboardScreen(
     onRunMorningBriefing: () -> Unit,
     onStartLiveSoul: () -> Unit,
     onStopLiveSoul: () -> Unit,
+    onCalibrateVoiceGate: () -> Unit = {},
     onRefreshMoodCameraPermission: () -> Unit,
     onOpenExactAlarmSettings: () -> Unit,
     onOpenPhotoScheduler: () -> Unit,
@@ -209,9 +211,11 @@ fun ControlDashboardScreen(
             LiveSoulSettingsCard(
                 settings = settings,
                 liveSoulState = liveSoulState,
+                voiceCalibrationState = voiceCalibrationState,
                 onUpdateSettings = onUpdateSettings,
                 onStartLiveSoul = onStartLiveSoul,
-                onStopLiveSoul = onStopLiveSoul
+                onStopLiveSoul = onStopLiveSoul,
+                onCalibrateVoiceGate = onCalibrateVoiceGate
             )
         }
 
@@ -1009,7 +1013,7 @@ fun ControlDashboardScreen(
 
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = "Optional: Add one or more comma-separated Groq API keys (gsk_...) for ultra-fast Llama 3.3 70B text replies, automatically spoken by Gemini Studio Voice with shared conversation memory. Multiple keys auto-rotate on rate limits. Live Soul Mode always uses Gemini 3.8 Live directly.",
+                    text = "Optional: Add one or more comma-separated Groq API keys (gsk_...) for instant 1–2s Llama 3.1 8B Instant text replies, automatically spoken by Gemini Studio Voice with shared conversation memory. Multiple keys auto-rotate on rate limits. Live Soul Mode always uses Gemini 3.8 Live directly.",
                     style = MaterialTheme.typography.bodySmall.copy(color = HudTextSecondary)
                 )
 

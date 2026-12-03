@@ -192,6 +192,8 @@ data class HudLiveState(
     val hudVolumeFeedback: HudVolumeFeedback? = null,
     val moodSensor: MoodSensorUiState = MoodSensorUiState(),
     val liveSoul: LiveSoulUiState = LiveSoulUiState(),
+    val voiceCalibration: com.example.core.livesoul.VoiceCalibrationUiState = com.example.core.livesoul.VoiceCalibrationUiState(),
+    val holoCanvas: com.example.core.holocanvas.HoloCanvasUiState = com.example.core.holocanvas.HoloCanvasUiState(),
     val photoScheduler: PhotoSchedulerUiState = PhotoSchedulerUiState(),
     val liveScreenAssist: LiveScreenAssistCardData? = null,
     val suitDiagnostics: SuitDiagnosticsCardData? = null,

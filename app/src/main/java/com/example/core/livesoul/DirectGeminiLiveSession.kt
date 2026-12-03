@@ -79,6 +79,15 @@ internal class DirectGeminiLiveSession private constructor(
         }
     }
 
+    fun sendAudioStreamEnd() {
+        if (closed.get()) return
+        val payload = JSONObject().put(
+            "realtimeInput",
+            JSONObject().put("audioStreamEnd", true)
+        ).toString()
+        runCatching { webSocket.send(payload) }
+    }
+
     fun sendTextTurn(prompt: String) {
         if (closed.get() || prompt.isBlank()) return
         val payload = JSONObject().put(

@@ -56,6 +56,7 @@ class JarvisPreferences(private val context: Context) {
         val ANDROID_TTS_FALLBACK_ENABLED = booleanPreferencesKey("android_tts_fallback_enabled")
         val LIVE_SOUL_VOICE_PRESET = stringPreferencesKey("live_soul_voice_preset")
         val LIVE_SOUL_AMBIENT_PIANO = booleanPreferencesKey("live_soul_ambient_piano")
+        val LIVE_SOUL_NOISE_GATE_THRESHOLD = floatPreferencesKey("live_soul_noise_gate_threshold")
         val AUTO_START_LIVE_SOUL_ON_OPEN = booleanPreferencesKey("auto_start_live_soul_on_open")
         val HOLOGRAPHIC_ARCH_CAPTIONS_ENABLED = booleanPreferencesKey("holographic_arch_captions_enabled")
         val HOLOGRAPHIC_CAPTION_SIZE_SP = floatPreferencesKey("holographic_caption_size_sp")
@@ -114,6 +115,7 @@ class JarvisPreferences(private val context: Context) {
             androidTtsFallbackEnabled = prefs[Keys.ANDROID_TTS_FALLBACK_ENABLED] ?: false,
             liveSoulVoicePreset = prefs[Keys.LIVE_SOUL_VOICE_PRESET] ?: "Charon",
             liveSoulAmbientPiano = prefs[Keys.LIVE_SOUL_AMBIENT_PIANO] ?: false,
+            liveSoulNoiseGateThreshold = (prefs[Keys.LIVE_SOUL_NOISE_GATE_THRESHOLD] ?: 0.055f).coerceIn(0.015f, 0.16f),
             autoStartLiveSoulOnOpen = prefs[Keys.AUTO_START_LIVE_SOUL_ON_OPEN] ?: true,
             holographicArchCaptionsEnabled = prefs[Keys.HOLOGRAPHIC_ARCH_CAPTIONS_ENABLED] ?: true,
             holographicCaptionSizeSp = (prefs[Keys.HOLOGRAPHIC_CAPTION_SIZE_SP] ?: 13.5f).coerceIn(11f, 16f),
@@ -181,6 +183,7 @@ class JarvisPreferences(private val context: Context) {
             prefs[Keys.ANDROID_TTS_FALLBACK_ENABLED] = updated.androidTtsFallbackEnabled
             prefs[Keys.LIVE_SOUL_VOICE_PRESET] = updated.liveSoulVoicePreset.ifBlank { "Charon" }
             prefs[Keys.LIVE_SOUL_AMBIENT_PIANO] = updated.liveSoulAmbientPiano
+            prefs[Keys.LIVE_SOUL_NOISE_GATE_THRESHOLD] = updated.liveSoulNoiseGateThreshold.coerceIn(0.015f, 0.16f)
             prefs[Keys.AUTO_START_LIVE_SOUL_ON_OPEN] = updated.autoStartLiveSoulOnOpen
             prefs[Keys.HOLOGRAPHIC_ARCH_CAPTIONS_ENABLED] = updated.holographicArchCaptionsEnabled
             prefs[Keys.HOLOGRAPHIC_CAPTION_SIZE_SP] = updated.holographicCaptionSizeSp.coerceIn(11f, 16f)

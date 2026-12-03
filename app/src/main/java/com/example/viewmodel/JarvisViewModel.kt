@@ -244,8 +244,13 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     val ttsEngineStatus: StateFlow<String> = voiceEngine.ttsEngineStatus
     val notificationReaderState: StateFlow<NotificationReaderUiState> = NotificationReaderBridge.state
 
+    private val holoCanvasEngine = com.example.core.holocanvas.HoloCanvasEngine()
+    private val voiceGateCalibrator = com.example.core.livesoul.VoiceGateCalibrator(appContext)
+
     private var activeAiJob: Job? = null
     private var hologramJob: Job? = null
+    private var holoCanvasJob: Job? = null
+    private var voiceCalibrationJob: Job? = null
     private var volumeFeedbackJob: Job? = null
     private var moodLoopJob: Job? = null
 
@@ -257,6 +262,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     private var isFlashlightHoldingCamera: Boolean = false
     @Volatile
     private var isAwaitingNotificationVoiceReply: Boolean = false
+    @Volatile
+    private var isAwaitingHoloCanvasVoiceEdit: Boolean = false
+    @Volatile
+    private var lastLiveSoulHoloTranscript: String = ""
     @Volatile
     private var lastCommandProcessedAtMs: Long = 0L
     @Volatile
@@ -330,11 +339,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
 
-        // Sync DataStore settings into AI Engine, VoiceEngine, Accessibility Safety Shield, Call Monitor, and Mood Sensor
+        // Sync DataStore settings into AI Engine, VoiceEngine, Live Soul Noise Gate, Accessibility Safety Shield, Call Monitor, and Mood Sensor
         viewModelScope.launch {
             settings.collect { current ->
                 aiEngine.updateRuntimeConfig(current)
                 voiceEngine.updateSettings(current)
+                liveSoulEngine.updateNoiseGateThreshold(current.liveSoulNoiseGateThreshold)
                 JarvisAccessibilityBridge.updateUserExcludedPackages(current.excludedAccessibilityPackages)
                 inAppCallMonitor.setAllowListeningWhileRinging(
                     current.voiceCallAnswerEnabled && CallAnswerController.hasAnswerPhoneCallsPermission(appContext)
@@ -355,6 +365,19 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             liveSoulEngine.state.collect { soul ->
                 inAppCallMonitor.setJarvisOwnMicActive(soul.isActive && soul.status != LiveSoulStatus.PAUSED)
+                val liveUserText = soul.liveUserTranscript.trim()
+                if (soul.isActive && liveUserText.length >= 6 && liveUserText != lastLiveSoulHoloTranscript) {
+                    val curCanvas = _hudState.value.holoCanvas
+                    val detected = com.example.core.holocanvas.HoloCanvasEngine.detectHoloIntent(
+                        rawPrompt = liveUserText,
+                        isCanvasOpen = curCanvas.isOpen,
+                        hasExistingVisual = curCanvas.frames.isNotEmpty()
+                    )
+                    if (detected != null) {
+                        lastLiveSoulHoloTranscript = liveUserText
+                        handleHoloCanvasIntent(detected, speakResult = false)
+                    }
+                }
                 _hudState.update { state ->
                     if (soul.isActive) {
                         val isPaused = soul.status == LiveSoulStatus.PAUSED
@@ -1601,6 +1624,13 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             pauseLiveSoulSilently("Paused while typing")
         }
 
+        // If user tapped the Voice Edit mic inside Holo-Canvas, route dictation directly to Holo-Canvas
+        if (fromVoice && isAwaitingHoloCanvasVoiceEdit) {
+            isAwaitingHoloCanvasVoiceEdit = false
+            submitHoloCanvasPrompt(trimmed)
+            return
+        }
+
         // 2-second smart debounce against rapid/duplicate triggers (especially in HANDS-FREE mode)
         val nowMs = System.currentTimeMillis()
         val normalized = trimmed.lowercase(java.util.Locale.ROOT)
@@ -1817,11 +1847,19 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 is ParsedCommand.AskAi -> {
                     val activeHolo = _hudState.value.hologramScanner
+                    val curCanvas = _hudState.value.holoCanvas
+                    val holoIntent = com.example.core.holocanvas.HoloCanvasEngine.detectHoloIntent(
+                        rawPrompt = cmd.prompt,
+                        isCanvasOpen = curCanvas.isOpen,
+                        hasExistingVisual = curCanvas.frames.isNotEmpty()
+                    )
                     if (activeHolo.isActive && activeHolo.bitmap != null && !activeHolo.isScanning) {
                         askHologramFollowUp(cmd.prompt)
+                    } else if (holoIntent != null) {
+                        handleHoloCanvasIntent(holoIntent, speakResult = true)
                     } else {
                         val hasGroq = com.example.core.ai.GroqChatClient.parseApiKeys(settings.value.groqApiKeys).isNotEmpty()
-                        val label = if (hasGroq) "NEURAL CORE // GROQ FAST" else "NEURAL CORE // GEMINI 3.8"
+                        val label = if (hasGroq) "NEURAL CORE // GROQ INSTANT" else "NEURAL CORE // GEMINI 3.8"
                         askGeminiStream(cmd.prompt, label)
                     }
                 }
@@ -2362,8 +2400,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                                 mode = InteractionMode.HUD,
                                 citations = update.citations
                             )
-                            // Speak asynchronously so text display is never blocked by TTS synthesis
-                            voiceEngine.speak(finalText)
+                            // Speak asynchronously in background so Gemini TTS NEVER blocks HUD text display
+                            viewModelScope.launch {
+                                voiceEngine.speak(finalText)
+                            }
                         } else {
                             _hudState.update {
                                 it.copy(
@@ -3826,8 +3866,494 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    // ---- 3-SECOND VOICE NOISE GATE CALIBRATION ----
+
+    fun calibrateVoiceNoiseGate() {
+        voiceCalibrationJob?.cancel()
+        val wasLiveSoulActive = liveSoulEngine.state.value.isActive &&
+            liveSoulEngine.state.value.status != LiveSoulStatus.PAUSED
+
+        voiceCalibrationJob = viewModelScope.launch {
+            if (wasLiveSoulActive) {
+                liveSoulEngine.pauseListening("Paused for 3s mic calibration")
+            }
+            voiceEngine.stopListening()
+            _hudState.update {
+                it.copy(
+                    voiceCalibration = com.example.core.livesoul.VoiceCalibrationUiState(
+                        isCalibrating = true,
+                        phaseLabel = "1/2 Stay quiet... measuring room noise",
+                        progress = 0.02f
+                    )
+                )
+            }
+            try {
+                val result = voiceGateCalibrator.calibrateThreeSeconds { progressState ->
+                    _hudState.update { it.copy(voiceCalibration = progressState) }
+                }
+                repository.updateSettings {
+                    it.copy(liveSoulNoiseGateThreshold = result.optimalThreshold)
+                }
+                liveSoulEngine.updateNoiseGateThreshold(result.optimalThreshold)
+                val pct = (result.optimalThreshold * 100f).toInt().coerceIn(1, 20)
+                val summary = "Calibrated! Optimal close-voice gate set (${pct}% RMS • background noise blocked)."
+                _hudState.update {
+                    it.copy(
+                        voiceCalibration = com.example.core.livesoul.VoiceCalibrationUiState(
+                            isCalibrating = false,
+                            progress = 1f,
+                            resultMessage = summary
+                        )
+                    )
+                }
+                showToast(summary)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val err = e.localizedMessage ?: "Calibration failed. Check microphone permission."
+                _hudState.update {
+                    it.copy(
+                        voiceCalibration = com.example.core.livesoul.VoiceCalibrationUiState(
+                            isCalibrating = false,
+                            resultMessage = err
+                        )
+                    )
+                }
+                showToast(err)
+            } finally {
+                if (wasLiveSoulActive) {
+                    liveSoulEngine.resumeListening()
+                }
+            }
+        }
+    }
+
+    // ---- INTERACTIVE HOLOGRAPHIC PROJECTION SCREEN ("HOLO-CANVAS") ----
+
+    fun toggleHoloCanvasOpen() {
+        val currentlyOpen = _hudState.value.holoCanvas.isOpen
+        if (currentlyOpen) {
+            closeHoloCanvas()
+        } else {
+            _hudState.update {
+                it.copy(
+                    holoCanvas = it.holoCanvas.copy(
+                        isOpen = true,
+                        errorMessage = null
+                    )
+                )
+            }
+        }
+    }
+
+    fun closeHoloCanvas() {
+        holoCanvasJob?.cancel()
+        holoCanvasJob = null
+        isAwaitingHoloCanvasVoiceEdit = false
+        if (_hudState.value.holoCanvas.isArCameraEnabled) {
+            setExternalVisionCameraBusy(false)
+        }
+        _hudState.update {
+            it.copy(
+                holoCanvas = it.holoCanvas.copy(
+                    isOpen = false,
+                    isLoading = false,
+                    isArCameraEnabled = false
+                )
+            )
+        }
+    }
+
+    fun toggleHoloCanvasArCamera(enabled: Boolean) {
+        setExternalVisionCameraBusy(enabled)
+        _hudState.update {
+            it.copy(
+                holoCanvas = it.holoCanvas.copy(isArCameraEnabled = enabled)
+            )
+        }
+    }
+
+    fun startHoloCanvasVoiceEdit() {
+        pauseLiveSoulSilently("Paused for Holo-Canvas voice edit")
+        isAwaitingHoloCanvasVoiceEdit = true
+        voiceEngine.startOneShotListening()
+        showToast("Speak your Holo-Canvas edit or prompt now...")
+    }
+
+    fun submitHoloCanvasPrompt(rawPrompt: String) {
+        val clean = rawPrompt.trim()
+        if (clean.isBlank()) return
+        val curCanvas = _hudState.value.holoCanvas
+        val intent = com.example.core.holocanvas.HoloCanvasEngine.detectHoloIntent(
+            rawPrompt = clean,
+            isCanvasOpen = true,
+            hasExistingVisual = curCanvas.frames.isNotEmpty()
+        ) ?: if (curCanvas.frames.isNotEmpty() && curCanvas.mode != com.example.core.holocanvas.HoloCanvasMode.FORMULA_BOARD) {
+            com.example.core.holocanvas.HoloIntent.EditCurrentProjection(clean)
+        } else {
+            com.example.core.holocanvas.HoloIntent.SingleProjection(clean)
+        }
+        handleHoloCanvasIntent(intent, speakResult = true)
+    }
+
+    fun selectHoloCanvasStyle(style: com.example.core.holocanvas.HoloStyle) {
+        val cur = _hudState.value.holoCanvas
+        _hudState.update {
+            it.copy(holoCanvas = it.holoCanvas.copy(selectedStyle = style))
+        }
+        val basePrompt = cur.baseVisualPrompt.ifBlank { cur.currentPrompt }
+        if (basePrompt.isNotBlank() && cur.mode != com.example.core.holocanvas.HoloCanvasMode.FORMULA_BOARD) {
+            if (cur.mode == com.example.core.holocanvas.HoloCanvasMode.MOTION_STORYBOARD) {
+                handleHoloCanvasIntent(
+                    com.example.core.holocanvas.HoloIntent.MotionStoryboard(basePrompt, style),
+                    speakResult = false
+                )
+            } else {
+                handleHoloCanvasIntent(
+                    com.example.core.holocanvas.HoloIntent.SingleProjection(basePrompt, style),
+                    speakResult = false
+                )
+            }
+        }
+    }
+
+    fun saveHoloCanvasToGallery(activeFrameIndex: Int) {
+        viewModelScope.launch {
+            val canvas = _hudState.value.holoCanvas
+            val bitmapToSave = when {
+                canvas.mode == com.example.core.holocanvas.HoloCanvasMode.FORMULA_BOARD && canvas.formulaBoard != null ->
+                    com.example.core.holocanvas.HoloCanvasMediaExporter.renderFormulaBoardToBitmap(canvas.formulaBoard)
+                canvas.frames.isNotEmpty() ->
+                    canvas.frames[activeFrameIndex.coerceIn(0, canvas.frames.lastIndex)].bitmap
+                else -> null
+            } ?: return@launch
+
+            val res = com.example.core.holocanvas.HoloCanvasMediaExporter.saveBitmapToGallery(
+                context = appContext,
+                bitmap = bitmapToSave
+            )
+            res.onSuccess { msg -> showToast(msg) }
+                .onFailure { err -> showToast("Save failed: ${err.localizedMessage ?: "Unknown error"}") }
+        }
+    }
+
+    fun shareHoloCanvasProjection(activeFrameIndex: Int) {
+        viewModelScope.launch {
+            val canvas = _hudState.value.holoCanvas
+            val bitmapToShare = when {
+                canvas.mode == com.example.core.holocanvas.HoloCanvasMode.FORMULA_BOARD && canvas.formulaBoard != null ->
+                    com.example.core.holocanvas.HoloCanvasMediaExporter.renderFormulaBoardToBitmap(canvas.formulaBoard)
+                canvas.frames.isNotEmpty() ->
+                    canvas.frames[activeFrameIndex.coerceIn(0, canvas.frames.lastIndex)].bitmap
+                else -> null
+            } ?: return@launch
+
+            val res = com.example.core.holocanvas.HoloCanvasMediaExporter.shareBitmap(
+                context = appContext,
+                bitmap = bitmapToShare,
+                caption = canvas.currentPrompt
+            )
+            res.onFailure { err -> showToast("Share failed: ${err.localizedMessage ?: "Unknown error"}") }
+        }
+    }
+
+    private fun handleHoloCanvasIntent(
+        intent: com.example.core.holocanvas.HoloIntent,
+        speakResult: Boolean
+    ) {
+        holoCanvasJob?.cancel()
+        val curSettings = settings.value
+        val geminiKey = com.example.core.ai.FirebaseSafeGuard.resolveDirectGeminiApiKey(
+            curSettings.geminiApiKey.trim().ifBlank { PermanentKeyStore.getGeminiApiKey(appContext) }
+        )
+
+        holoCanvasJob = viewModelScope.launch {
+            when (intent) {
+                is com.example.core.holocanvas.HoloIntent.FormulaBoard -> {
+                    _hudState.update {
+                        it.copy(
+                            holoCanvas = it.holoCanvas.copy(
+                                isOpen = true,
+                                mode = com.example.core.holocanvas.HoloCanvasMode.FORMULA_BOARD,
+                                currentPrompt = intent.prompt,
+                                isLoading = true,
+                                loadingStatus = "RENDERING FORMULA WHITEBOARD...",
+                                errorMessage = null
+                            )
+                        )
+                    }
+                    try {
+                        val board = holoCanvasEngine.generateFormulaBoard(intent.prompt, curSettings)
+                        _hudState.update {
+                            it.copy(
+                                holoCanvas = it.holoCanvas.copy(
+                                    isOpen = true,
+                                    mode = com.example.core.holocanvas.HoloCanvasMode.FORMULA_BOARD,
+                                    isLoading = false,
+                                    loadingStatus = "",
+                                    formulaBoard = board,
+                                    errorMessage = null,
+                                    generationToken = System.currentTimeMillis()
+                                ),
+                                spokenCaptionText = board.explanationSpoken,
+                                captionUpdatedAtMs = System.currentTimeMillis()
+                            )
+                        }
+                        repository.addMessage(
+                            role = MessageRole.JARVIS,
+                            content = "${board.title}\n${board.lines.joinToString("\n")}\n\n${board.explanationSpoken}",
+                            mode = InteractionMode.HUD
+                        )
+                        if (speakResult) {
+                            viewModelScope.launch { voiceEngine.speak(board.explanationSpoken) }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        _hudState.update {
+                            it.copy(
+                                holoCanvas = it.holoCanvas.copy(
+                                    isLoading = false,
+                                    errorMessage = e.localizedMessage ?: "Formula whiteboard failed."
+                                )
+                            )
+                        }
+                    }
+                }
+
+                is com.example.core.holocanvas.HoloIntent.SingleProjection -> {
+                    val activeStyle = intent.preferredStyle ?: _hudState.value.holoCanvas.selectedStyle
+                    _hudState.update {
+                        it.copy(
+                            holoCanvas = it.holoCanvas.copy(
+                                isOpen = true,
+                                mode = com.example.core.holocanvas.HoloCanvasMode.HOLO_IMAGE,
+                                selectedStyle = activeStyle,
+                                currentPrompt = intent.prompt,
+                                baseVisualPrompt = intent.prompt,
+                                isLoading = true,
+                                loadingStatus = "PROJECTING ${activeStyle.label.uppercase()}...",
+                                errorMessage = null
+                            )
+                        )
+                    }
+                    try {
+                        val enPrompt = holoCanvasEngine.translateVisualPromptToEnglish(
+                            rawPrompt = intent.prompt,
+                            settings = curSettings
+                        )
+                        val bitmap = holoCanvasEngine.generateHologramBitmap(
+                            apiKey = geminiKey,
+                            englishScenePrompt = enPrompt,
+                            style = activeStyle
+                        )
+                        val frame = com.example.core.holocanvas.HoloStoryboardFrame(
+                            bitmap = bitmap,
+                            caption = intent.prompt,
+                            scenePrompt = enPrompt
+                        )
+                        _hudState.update {
+                            it.copy(
+                                holoCanvas = it.holoCanvas.copy(
+                                    isOpen = true,
+                                    mode = com.example.core.holocanvas.HoloCanvasMode.HOLO_IMAGE,
+                                    selectedStyle = activeStyle,
+                                    isLoading = false,
+                                    loadingStatus = "",
+                                    frames = listOf(frame),
+                                    errorMessage = null,
+                                    generationToken = System.currentTimeMillis()
+                                )
+                            )
+                        }
+                        if (speakResult) {
+                            val spoken = if (curSettings.languageMode != "EN") {
+                                "স্যার, আপনার অনুরোধ অনুযায়ী হলোগ্রাম প্রজেক্ট করা হয়েছে। আপনি চাইলে জুম, ঘোরানো বা ভয়েস দিয়ে পরিবর্তন করতে পারেন।"
+                            } else {
+                                "Your hologram projection is live on Holo-Canvas, Sir. You can pinch to zoom, tilt in 3D, or ask me to edit it."
+                            }
+                            viewModelScope.launch { voiceEngine.speak(spoken) }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        _hudState.update {
+                            it.copy(
+                                holoCanvas = it.holoCanvas.copy(
+                                    isLoading = false,
+                                    errorMessage = e.localizedMessage ?: "Failed to project hologram."
+                                )
+                            )
+                        }
+                    }
+                }
+
+                is com.example.core.holocanvas.HoloIntent.MotionStoryboard -> {
+                    val activeStyle = intent.preferredStyle ?: _hudState.value.holoCanvas.selectedStyle
+                    _hudState.update {
+                        it.copy(
+                            holoCanvas = it.holoCanvas.copy(
+                                isOpen = true,
+                                mode = com.example.core.holocanvas.HoloCanvasMode.MOTION_STORYBOARD,
+                                selectedStyle = activeStyle,
+                                currentPrompt = intent.prompt,
+                                baseVisualPrompt = intent.prompt,
+                                isLoading = true,
+                                loadingStatus = "PLANNING 3-SCENE MOTION STORYBOARD...",
+                                frames = emptyList(),
+                                errorMessage = null
+                            )
+                        )
+                    }
+                    try {
+                        val scenes = holoCanvasEngine.planStoryboardScenes(intent.prompt, curSettings)
+                        val collected = mutableListOf<com.example.core.holocanvas.HoloStoryboardFrame>()
+                        for ((idx, pair) in scenes.withIndex()) {
+                            val (sceneEn, captionBn) = pair
+                            _hudState.update {
+                                it.copy(
+                                    holoCanvas = it.holoCanvas.copy(
+                                        loadingStatus = "PROJECTING SCENE ${idx + 1}/${scenes.size}..."
+                                    )
+                                )
+                            }
+                            val bmp = runCatching {
+                                holoCanvasEngine.generateHologramBitmap(
+                                    apiKey = geminiKey,
+                                    englishScenePrompt = sceneEn,
+                                    style = activeStyle
+                                )
+                            }.getOrNull()
+                            if (bmp != null) {
+                                collected.add(
+                                    com.example.core.holocanvas.HoloStoryboardFrame(
+                                        bitmap = bmp,
+                                        caption = captionBn,
+                                        scenePrompt = sceneEn
+                                    )
+                                )
+                                // Update immediately as soon as Frame 1 arrives so user sees animation right away!
+                                _hudState.update {
+                                    it.copy(
+                                        holoCanvas = it.holoCanvas.copy(
+                                            frames = collected.toList(),
+                                            generationToken = if (idx == 0) System.currentTimeMillis() else it.holoCanvas.generationToken
+                                        )
+                                    )
+                                }
+                            }
+                        }
+
+                        if (collected.isEmpty()) {
+                            throw IllegalStateException("Could not generate storyboard frames. Check your Gemini API key.")
+                        }
+                        _hudState.update {
+                            it.copy(
+                                holoCanvas = it.holoCanvas.copy(
+                                    isLoading = false,
+                                    loadingStatus = "",
+                                    errorMessage = null
+                                )
+                            )
+                        }
+                        if (speakResult) {
+                            val spoken = if (curSettings.languageMode != "EN") {
+                                "স্যার, আপনার চলমান দৃশ্যের হলোগ্রাফিক স্টোরিবোর্ড তৈরি হয়ে গেছে। দেখুন দৃশ্যগুলো ধাপে ধাপে চলছে।"
+                            } else {
+                                "Your holographic motion storyboard is now playing on Holo-Canvas, Sir."
+                            }
+                            viewModelScope.launch { voiceEngine.speak(spoken) }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        _hudState.update {
+                            it.copy(
+                                holoCanvas = it.holoCanvas.copy(
+                                    isLoading = false,
+                                    errorMessage = e.localizedMessage ?: "Motion storyboard generation failed."
+                                )
+                            )
+                        }
+                    }
+                }
+
+                is com.example.core.holocanvas.HoloIntent.EditCurrentProjection -> {
+                    val cur = _hudState.value.holoCanvas
+                    val activeStyle = cur.selectedStyle
+                    val refBmp = cur.frames.firstOrNull()?.bitmap
+                    val baseDesc = cur.baseVisualPrompt.ifBlank { cur.currentPrompt }
+                    _hudState.update {
+                        it.copy(
+                            holoCanvas = it.holoCanvas.copy(
+                                isOpen = true,
+                                mode = com.example.core.holocanvas.HoloCanvasMode.HOLO_IMAGE,
+                                currentPrompt = "${cur.currentPrompt} + ${intent.editInstruction}",
+                                isLoading = true,
+                                loadingStatus = "APPLYING VOICE EDIT TO HOLOGRAM...",
+                                errorMessage = null
+                            )
+                        )
+                    }
+                    try {
+                        val mergedEn = holoCanvasEngine.translateVisualPromptToEnglish(
+                            rawPrompt = baseDesc,
+                            editInstruction = intent.editInstruction,
+                            settings = curSettings
+                        )
+                        val updatedBmp = holoCanvasEngine.generateHologramBitmap(
+                            apiKey = geminiKey,
+                            englishScenePrompt = mergedEn,
+                            style = activeStyle,
+                            referenceBitmapForEdit = refBmp,
+                            editInstructionEn = mergedEn
+                        )
+                        val updatedFrame = com.example.core.holocanvas.HoloStoryboardFrame(
+                            bitmap = updatedBmp,
+                            caption = intent.editInstruction,
+                            scenePrompt = mergedEn
+                        )
+                        _hudState.update {
+                            it.copy(
+                                holoCanvas = it.holoCanvas.copy(
+                                    isLoading = false,
+                                    loadingStatus = "",
+                                    baseVisualPrompt = mergedEn,
+                                    frames = listOf(updatedFrame),
+                                    errorMessage = null,
+                                    generationToken = System.currentTimeMillis()
+                                )
+                            )
+                        }
+                        if (speakResult) {
+                            val spoken = if (curSettings.languageMode != "EN") {
+                                "স্যার, আপনার নির্দেশ অনুযায়ী হলোগ্রামটি আপডেট করা হয়েছে।"
+                            } else {
+                                "I have updated the hologram projection as requested, Sir."
+                            }
+                            viewModelScope.launch { voiceEngine.speak(spoken) }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        _hudState.update {
+                            it.copy(
+                                holoCanvas = it.holoCanvas.copy(
+                                    isLoading = false,
+                                    errorMessage = e.localizedMessage ?: "Failed to edit hologram."
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     override fun onCleared() {
         super.onCleared()
+        holoCanvasJob?.cancel()
+        voiceCalibrationJob?.cancel()
         volumeFeedbackJob?.cancel()
         moodLoopJob?.cancel()
         liveSoulEngine.release()

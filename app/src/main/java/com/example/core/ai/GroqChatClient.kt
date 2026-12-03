@@ -45,7 +45,7 @@ class GroqChatClient(
         .build()
 
     companion object {
-        const val DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
+        const val DEFAULT_GROQ_MODEL = "llama-3.1-8b-instant"
 
         fun parseApiKeys(rawKeys: String): List<String> =
             rawKeys
@@ -110,7 +110,7 @@ class GroqChatClient(
             put("model", DEFAULT_GROQ_MODEL)
             put("messages", messagesArray)
             put("temperature", temperature.toDouble())
-            put("max_tokens", 512)
+            put("max_tokens", 384)
         }.toString()
 
         val startIndex = (rotationCounter.get() and 0x7FFFFFFF) % keys.size

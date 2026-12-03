@@ -47,6 +47,7 @@ import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material.icons.filled.ViewInAr
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.ScheduleSend
 import androidx.compose.material.icons.filled.Search
@@ -201,6 +202,7 @@ fun HudHomeScreen(
     onVoiceReplyNotification: () -> Unit,
     onConfirmSendNotificationReply: () -> Unit,
     onDismissNotificationBanner: () -> Unit,
+    onToggleHoloCanvas: () -> Unit = {},
     onNavigateTab: (JarvisTab) -> Unit,
     onOpenVisionTab: () -> Unit,
     onDismissBanner: () -> Unit
@@ -569,14 +571,27 @@ fun HudHomeScreen(
                                 }
                             }
 
-                            HudMiniToggleIconButton(
-                                icon = Icons.Default.Psychology,
-                                isActive = moodOn,
-                                accentColor = moodAccent,
-                                contentDescription = if (moodOn) "Mood Sensor ON" else "Mood Sensor OFF",
-                                testTagName = "mood_sensor_home_switch",
-                                onClick = { handleMoodSensorToggle(!moodOn) }
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                HudMiniToggleIconButton(
+                                    icon = androidx.compose.material.icons.Icons.Default.ViewInAr,
+                                    isActive = hudState.holoCanvas.isOpen,
+                                    accentColor = palette.primaryBright,
+                                    contentDescription = if (hudState.holoCanvas.isOpen) "Close Holo-Canvas" else "Open Holo-Canvas",
+                                    testTagName = "holo_canvas_home_toggle",
+                                    onClick = onToggleHoloCanvas
+                                )
+                                HudMiniToggleIconButton(
+                                    icon = Icons.Default.Psychology,
+                                    isActive = moodOn,
+                                    accentColor = moodAccent,
+                                    contentDescription = if (moodOn) "Mood Sensor ON" else "Mood Sensor OFF",
+                                    testTagName = "mood_sensor_home_switch",
+                                    onClick = { handleMoodSensorToggle(!moodOn) }
+                                )
+                            }
                         }
 
                         Spacer(Modifier.height(2.dp))

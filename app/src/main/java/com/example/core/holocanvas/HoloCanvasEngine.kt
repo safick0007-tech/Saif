@@ -19,10 +19,13 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
+import kotlin.random.Random
 
 private const val HOLO_TAG = "HoloCanvasEngine"
 private const val GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+private const val POLLINATIONS_IMAGE_BASE = "https://image.pollinations.ai/prompt"
 
 /**
  * Powers Mark-LVII's Interactive Holographic Projection Screen ("Holo-Canvas"):
@@ -46,8 +49,6 @@ class HoloCanvasEngine {
 
     companion object {
         private const val PRIMARY_GEMINI_IMAGE_MODEL = "gemini-2.5-flash-image"
-        private const val FALLBACK_1_IMAGEN4_FAST_MODEL = "imagen-4.0-fast-generate-001"
-        private const val FALLBACK_2_GEMINI20_IMAGE_MODEL = "gemini-2.0-flash-exp-image-generation"
 
         fun isWakePhrase(rawText: String): Boolean {
             val lower = rawText.trim().lowercase()
@@ -397,11 +398,10 @@ class HoloCanvasEngine {
     }
 
     /**
-     * Generates or edits a holographic image using the user's saved Direct Gemini API Key.
-     * Ordered fallback chain (automatically advances on 404/400/429/5xx):
-     * 1) Primary: `gemini-2.5-flash-image:generateContent` (`responseModalities: ["IMAGE", "TEXT"]`)
-     * 2) Fallback 1: `imagen-4.0-fast-generate-001:predict` (`instances` / `predictions[0].bytesBase64Encoded`)
-     * 3) Fallback 2: `gemini-2.0-flash-exp-image-generation:generateContent` (`responseModalities: ["IMAGE", "TEXT"]`)
+     * Generates or edits a holographic image with a rock-solid 2-step fallback chain:
+     * 1) Primary (Dynamic Gemini Check): `gemini-2.5-flash-image:generateContent` (`responseModalities: ["IMAGE", "TEXT"]`)
+     * 2) Guaranteed Free Fallback (Pollinations.ai): If Gemini returns ANY error (404/400/403/429/etc.) or key is empty,
+     *    silently fetches the image via HTTP GET from `https://image.pollinations.ai/prompt/{encoded}?width=768&height=768&nologo=true&seed={randomInt}`.
      */
     suspend fun generateHologramBitmap(
         apiKey: String,
@@ -411,66 +411,57 @@ class HoloCanvasEngine {
         editInstructionEn: String? = null
     ): Bitmap = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.replace("\\s+".toRegex(), "")
-        require(cleanKey.isNotBlank()) {
-            "Add your Direct Gemini API Key in Control tab to generate Holo-Canvas images."
+        val baseScene = if (referenceBitmapForEdit != null && !editInstructionEn.isNullOrBlank()) {
+            editInstructionEn.trim()
+        } else {
+            englishScenePrompt.trim()
         }
 
         val styledPrompt = if (referenceBitmapForEdit != null && !editInstructionEn.isNullOrBlank()) {
-            "Edit this holographic projection image: $editInstructionEn. Keep the main subject consistent and render in this style: ${style.promptDirective}."
+            "Edit this holographic projection image: $baseScene. Keep the main subject consistent and render in this style: ${style.promptDirective}."
         } else {
-            "$englishScenePrompt. Visual style: ${style.promptDirective}. No watermark, no text clutter, centered composition."
+            "$baseScene. Visual style: ${style.promptDirective}. No watermark, no text clutter, centered composition."
         }
 
-        var lastError: String? = null
-
-        // 1) Primary: Gemini 2.5 Flash Image (`generateContent` with ["IMAGE", "TEXT"])
-        try {
-            val bmp = callGeminiGenerateImageModel(
-                apiKey = cleanKey,
-                modelName = PRIMARY_GEMINI_IMAGE_MODEL,
-                prompt = styledPrompt,
-                referenceBitmap = referenceBitmapForEdit
-            )
-            if (bmp != null) return@withContext bmp
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            lastError = e.localizedMessage ?: "Primary image model ($PRIMARY_GEMINI_IMAGE_MODEL) failed"
-            Log.w(HOLO_TAG, "Primary $PRIMARY_GEMINI_IMAGE_MODEL failed, trying Imagen 4 Fast: $lastError")
+        // Step 1: Try Gemini 2.5 Flash Image if user has a Gemini API key saved
+        if (cleanKey.isNotBlank()) {
+            try {
+                val bmp = callGeminiGenerateImageModel(
+                    apiKey = cleanKey,
+                    modelName = PRIMARY_GEMINI_IMAGE_MODEL,
+                    prompt = styledPrompt,
+                    referenceBitmap = referenceBitmapForEdit
+                )
+                if (bmp != null) return@withContext bmp
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(HOLO_TAG, "Gemini $PRIMARY_GEMINI_IMAGE_MODEL unavailable (${e.message}); falling back silently to Pollinations.ai")
+            }
         }
 
-        // 2) Fallback 1: Imagen 4 Fast (`predict` endpoint)
-        try {
-            val bmp = callImagen4FastPredict(
-                apiKey = cleanKey,
-                prompt = styledPrompt
-            )
-            if (bmp != null) return@withContext bmp
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            lastError = e.localizedMessage ?: lastError
-            Log.w(HOLO_TAG, "Fallback 1 $FALLBACK_1_IMAGEN4_FAST_MODEL failed, trying Gemini 2.0 Flash Image: ${e.message}")
-        }
+        // Step 2: Guaranteed Free Fallback — Pollinations.ai HTTP GET
+        val pollinationsPrompt = "$baseScene, ${style.promptDirective}, ultra detailed, clean centered composition"
+            .replace("\n", " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .take(420)
 
-        // 3) Fallback 2: Gemini 2.0 Flash Image (`generateContent` with ["IMAGE", "TEXT"])
-        try {
-            val bmp = callGeminiGenerateImageModel(
-                apiKey = cleanKey,
-                modelName = FALLBACK_2_GEMINI20_IMAGE_MODEL,
-                prompt = styledPrompt,
-                referenceBitmap = referenceBitmapForEdit
-            )
-            if (bmp != null) return@withContext bmp
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            lastError = e.localizedMessage ?: lastError
-            Log.w(HOLO_TAG, "Fallback 2 $FALLBACK_2_GEMINI20_IMAGE_MODEL failed: ${e.message}")
+        var lastPollinationsError: String? = null
+        repeat(2) { attempt ->
+            try {
+                val bmp = callPollinationsFallback(pollinationsPrompt)
+                if (bmp != null) return@withContext bmp
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastPollinationsError = e.localizedMessage
+                Log.w(HOLO_TAG, "Pollinations fallback attempt ${attempt + 1} failed: ${e.message}")
+            }
         }
 
         throw IllegalStateException(
-            lastError ?: "All Gemini/Imagen 4 image models failed. Check your Gemini API key quota."
+            lastPollinationsError ?: "Unable to fetch hologram image right now. Please check your internet connection."
         )
     }
 
@@ -547,32 +538,24 @@ class HoloCanvasEngine {
         }
     }
 
-    private fun callImagen4FastPredict(
-        apiKey: String,
-        prompt: String
-    ): Bitmap? {
-        val payload = JSONObject().apply {
-            put("instances", JSONArray().put(JSONObject().put("prompt", prompt)))
-            put(
-                "parameters",
-                JSONObject().put("sampleCount", 1)
-            )
-        }.toString()
+    private fun callPollinationsFallback(englishPrompt: String): Bitmap? {
+        val encodedPrompt = URLEncoder.encode(englishPrompt, "UTF-8").replace("+", "%20")
+        val seed = Random.nextInt(1000, 999999)
+        val url = "$POLLINATIONS_IMAGE_BASE/$encodedPrompt?width=768&height=768&nologo=true&seed=$seed"
 
         val req = Request.Builder()
-            .url("$GEMINI_API_BASE/$FALLBACK_1_IMAGEN4_FAST_MODEL:predict?key=$apiKey")
-            .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .url(url)
+            .header("Accept", "image/*")
+            .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) MarkLVII/1.0")
+            .get()
             .build()
 
         httpClient.newCall(req).execute().use { resp ->
-            val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
-                throw IllegalStateException("Imagen 4 Fast HTTP ${resp.code}: ${extractError(raw)}")
+                throw IllegalStateException("Pollinations image service returned HTTP ${resp.code}")
             }
-            val preds = JSONObject(raw).optJSONArray("predictions") ?: return null
-            val b64 = preds.optJSONObject(0)?.optString("bytesBase64Encoded", "").orEmpty()
-            if (b64.isBlank()) return null
-            val bytes = Base64.decode(b64, Base64.DEFAULT)
+            val bytes = resp.body?.bytes() ?: return null
+            if (bytes.isEmpty()) return null
             return BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
         }
     }

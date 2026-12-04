@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -32,6 +33,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class WakeWordEvent(
     val trailingCommand: String,
@@ -64,19 +68,29 @@ object WakeWordServiceBridge {
 /**
  * Dedicated background & screen-off "Hey Jarvis" wake-word ForegroundService.
  * - Uses a silent low-importance notification channel ("Jarvis Background Listener")
- * - Continuously listens with lightweight SpeechRecognizer restart loop
- * - Automatically pauses its mic whenever foreground Live Soul is active (zero mic conflict)
- * - Wakes the screen briefly and brings MainActivity forward to launch Live Soul + inline Holo-Canvas
+ * - Silences Android SpeechRecognizer start/stop system beeps by muting STREAM_NOTIFICATION
+ *   and STREAM_SYSTEM around startListening() and unmuting cleanly once ready/stopped
+ * - Uses a calm 1500ms restart delay on silence/error so it never rapidly loops or beeps
+ * - Completely stops & destroys SpeechRecognizer whenever MainActivity is in the foreground
+ *   and synchronously releases the microphone BEFORE Live Soul starts AudioRecord
  */
 class JarvisWakeWordService : Service() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var speechRecognizer: SpeechRecognizer? = null
     private var isListeningNow = false
+    @Volatile
     private var isPausedForForeground = false
+    @Volatile
     private var isDestroyed = false
     private var lastWakeTriggerAtMs = 0L
     private var wakeLock: PowerManager.WakeLock? = null
+
+    private val areBeepStreamsMuted = AtomicBoolean(false)
+
+    private val safetyUnmuteRunnable = Runnable {
+        restoreRecognizerBeepStreams()
+    }
 
     private val restartRunnable = Runnable {
         if (!isDestroyed && !isPausedForForeground) {
@@ -89,6 +103,7 @@ class JarvisWakeWordService : Service() {
     override fun onCreate() {
         super.onCreate()
         isDestroyed = false
+        activeInstance = this
         ensureSilentChannel()
     }
 
@@ -114,17 +129,14 @@ class JarvisWakeWordService : Service() {
 
         when (action) {
             ACTION_PAUSE_MIC -> {
-                isPausedForForeground = true
-                WakeWordServiceBridge.setMicPaused(true)
-                stopRecognizerQuietly()
-                updateNotification("Live Soul active in foreground • Standby")
+                pauseAndDestroyRecognizerInternal("App in foreground • Standby")
             }
 
             ACTION_RESUME_MIC -> {
                 isPausedForForeground = false
                 WakeWordServiceBridge.setMicPaused(false)
                 updateNotification("Listening for \"Hey Jarvis\" / \"হে জার্ভিস\"")
-                scheduleRestart(450L)
+                scheduleRestart(1_500L)
             }
 
             else -> {
@@ -133,10 +145,10 @@ class JarvisWakeWordService : Service() {
                 WakeWordServiceBridge.setMicPaused(startPaused)
                 if (startPaused) {
                     stopRecognizerQuietly()
-                    updateNotification("Live Soul active in foreground • Standby")
+                    updateNotification("App in foreground • Standby")
                 } else {
                     updateNotification("Listening for \"Hey Jarvis\" / \"হে জার্ভিস\"")
-                    scheduleRestart(350L)
+                    scheduleRestart(1_500L)
                 }
             }
         }
@@ -146,18 +158,36 @@ class JarvisWakeWordService : Service() {
 
     override fun onDestroy() {
         isDestroyed = true
+        if (activeInstance === this) {
+            activeInstance = null
+        }
         mainHandler.removeCallbacksAndMessages(null)
         stopRecognizerQuietly()
+        restoreRecognizerBeepStreams()
         releaseWakeLockSafely()
         WakeWordServiceBridge.setMicPaused(false)
         WakeWordServiceBridge.setRunning(false)
         super.onDestroy()
     }
 
+    internal fun pauseAndDestroyRecognizerInternal(statusText: String = "App in foreground • Standby"): Boolean {
+        val hadActiveMic = isListeningNow || speechRecognizer != null
+        isPausedForForeground = true
+        WakeWordServiceBridge.setMicPaused(true)
+        stopRecognizerQuietly()
+        restoreRecognizerBeepStreams()
+        updateNotification(statusText)
+        return hadActiveMic
+    }
+
     private fun stopEverythingAndSelf() {
         isDestroyed = true
+        if (activeInstance === this) {
+            activeInstance = null
+        }
         mainHandler.removeCallbacksAndMessages(null)
         stopRecognizerQuietly()
+        restoreRecognizerBeepStreams()
         releaseWakeLockSafely()
         WakeWordServiceBridge.setMicPaused(false)
         WakeWordServiceBridge.setRunning(false)
@@ -170,6 +200,43 @@ class JarvisWakeWordService : Service() {
             }
         }
         stopSelf()
+    }
+
+    private fun muteRecognizerBeepStreams() {
+        if (!areBeepStreamsMuted.compareAndSet(false, true)) return
+        runCatching {
+            val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            am.adjustStreamVolume(
+                AudioManager.STREAM_NOTIFICATION,
+                AudioManager.ADJUST_MUTE,
+                AudioManager.FLAG_REMOVE_SOUND_AND_VIBRATE
+            )
+            am.adjustStreamVolume(
+                AudioManager.STREAM_SYSTEM,
+                AudioManager.ADJUST_MUTE,
+                AudioManager.FLAG_REMOVE_SOUND_AND_VIBRATE
+            )
+        }
+        mainHandler.removeCallbacks(safetyUnmuteRunnable)
+        mainHandler.postDelayed(safetyUnmuteRunnable, 2_200L)
+    }
+
+    private fun restoreRecognizerBeepStreams() {
+        mainHandler.removeCallbacks(safetyUnmuteRunnable)
+        if (!areBeepStreamsMuted.compareAndSet(true, false)) return
+        runCatching {
+            val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            am.adjustStreamVolume(
+                AudioManager.STREAM_NOTIFICATION,
+                AudioManager.ADJUST_UNMUTE,
+                AudioManager.FLAG_REMOVE_SOUND_AND_VIBRATE
+            )
+            am.adjustStreamVolume(
+                AudioManager.STREAM_SYSTEM,
+                AudioManager.ADJUST_UNMUTE,
+                AudioManager.FLAG_REMOVE_SOUND_AND_VIBRATE
+            )
+        }
     }
 
     private fun startAsMicrophoneForeground(): Boolean {
@@ -256,7 +323,7 @@ class JarvisWakeWordService : Service() {
     private fun scheduleRestart(delayMs: Long) {
         mainHandler.removeCallbacks(restartRunnable)
         if (!isDestroyed && !isPausedForForeground) {
-            mainHandler.postDelayed(restartRunnable, delayMs)
+            mainHandler.postDelayed(restartRunnable, delayMs.coerceAtLeast(1_500L))
         }
     }
 
@@ -295,6 +362,8 @@ class JarvisWakeWordService : Service() {
         recognizer.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
                 isListeningNow = true
+                // Delay unmute slightly past the recognizer start chime window
+                mainHandler.postDelayed({ restoreRecognizerBeepStreams() }, 250L)
             }
 
             override fun onBeginningOfSpeech() = Unit
@@ -307,23 +376,25 @@ class JarvisWakeWordService : Service() {
 
             override fun onError(error: Int) {
                 isListeningNow = false
+                restoreRecognizerBeepStreams()
                 if (isDestroyed || isPausedForForeground) return
                 val backoffMs = when (error) {
                     SpeechRecognizer.ERROR_NO_MATCH,
-                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 350L
-                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 1_100L
+                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 1_500L
+                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 2_000L
                     SpeechRecognizer.ERROR_AUDIO,
-                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> 2_200L
-                    else -> 1_000L
+                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> 2_500L
+                    else -> 1_800L
                 }
                 scheduleRestart(backoffMs)
             }
 
             override fun onResults(results: Bundle?) {
                 isListeningNow = false
+                restoreRecognizerBeepStreams()
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
                 if (!handleCandidates(matches)) {
-                    scheduleRestart(350L)
+                    scheduleRestart(1_500L)
                 }
             }
 
@@ -343,9 +414,12 @@ class JarvisWakeWordService : Service() {
             putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, false)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1_400L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1_100L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1_500L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1_200L)
         }
+
+        // Mute system & notification streams right before startListening() to eliminate Android's beep
+        muteRecognizerBeepStreams()
 
         val started = runCatching {
             recognizer.startListening(recognizerIntent)
@@ -355,7 +429,8 @@ class JarvisWakeWordService : Service() {
 
         if (!started) {
             isListeningNow = false
-            scheduleRestart(1_500L)
+            restoreRecognizerBeepStreams()
+            scheduleRestart(1_800L)
         }
     }
 
@@ -369,11 +444,8 @@ class JarvisWakeWordService : Service() {
         }
         lastWakeTriggerAtMs = now
 
-        // Immediately release microphone so Live Soul gets clean audio input
-        isPausedForForeground = true
-        WakeWordServiceBridge.setMicPaused(true)
-        stopRecognizerQuietly()
-        updateNotification("Waking JARVIS...")
+        // Immediately stop & destroy SpeechRecognizer so Live Soul gets clean exclusive mic access
+        pauseAndDestroyRecognizerInternal("Waking JARVIS...")
 
         val trailing = HoloCanvasEngine.stripWakePhrase(matchedText)
         triggerScreenWakeAndLaunch(trailing)
@@ -426,6 +498,9 @@ class JarvisWakeWordService : Service() {
         private const val CHANNEL_ID = "jarvis_wake_word_channel"
         private const val NOTIFICATION_ID = 7742
 
+        @Volatile
+        private var activeInstance: JarvisWakeWordService? = null
+
         const val ACTION_START = "com.example.action.WAKE_WORD_START"
         const val ACTION_STOP = "com.example.action.WAKE_WORD_STOP"
         const val ACTION_PAUSE_MIC = "com.example.action.WAKE_WORD_PAUSE_MIC"
@@ -462,6 +537,32 @@ class JarvisWakeWordService : Service() {
             ) == PackageManager.PERMISSION_GRANTED
         }
 
+        /**
+         * Synchronously stops and destroys SpeechRecognizer on the main looper BEFORE
+         * Live Soul starts AudioRecord, guaranteeing ZERO microphone conflict.
+         * Returns true if a SpeechRecognizer instance was actively released.
+         */
+        fun releaseMicrophoneSync(context: Context): Boolean {
+            val svc = activeInstance
+            if (svc != null) {
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    return svc.pauseAndDestroyRecognizerInternal("App in foreground • Standby")
+                }
+                val latch = CountDownLatch(1)
+                var released = false
+                Handler(Looper.getMainLooper()).post {
+                    released = runCatching {
+                        svc.pauseAndDestroyRecognizerInternal("App in foreground • Standby")
+                    }.getOrDefault(false)
+                    latch.countDown()
+                }
+                runCatching { latch.await(450L, TimeUnit.MILLISECONDS) }
+                return released
+            }
+            pauseMic(context)
+            return false
+        }
+
         fun start(context: Context, startPaused: Boolean = false) {
             if (!hasRecordAudioPermission(context)) return
             val intent = Intent(context, JarvisWakeWordService::class.java).apply {
@@ -474,6 +575,12 @@ class JarvisWakeWordService : Service() {
         }
 
         fun stop(context: Context) {
+            activeInstance?.let { svc ->
+                Handler(Looper.getMainLooper()).post {
+                    runCatching { svc.stopEverythingAndSelf() }
+                }
+                return
+            }
             if (!WakeWordServiceBridge.isServiceRunning.value) {
                 runCatching { context.stopService(Intent(context, JarvisWakeWordService::class.java)) }
                 return
@@ -485,6 +592,12 @@ class JarvisWakeWordService : Service() {
         }
 
         fun pauseMic(context: Context) {
+            activeInstance?.let { svc ->
+                Handler(Looper.getMainLooper()).post {
+                    runCatching { svc.pauseAndDestroyRecognizerInternal("App in foreground • Standby") }
+                }
+                return
+            }
             if (!WakeWordServiceBridge.isServiceRunning.value) return
             val intent = Intent(context, JarvisWakeWordService::class.java).apply {
                 action = ACTION_PAUSE_MIC

@@ -56,7 +56,7 @@ class JarvisPreferences(private val context: Context) {
         val ANDROID_TTS_FALLBACK_ENABLED = booleanPreferencesKey("android_tts_fallback_enabled")
         val LIVE_SOUL_VOICE_PRESET = stringPreferencesKey("live_soul_voice_preset")
         val LIVE_SOUL_AMBIENT_PIANO = booleanPreferencesKey("live_soul_ambient_piano")
-        val LIVE_SOUL_NOISE_GATE_THRESHOLD = floatPreferencesKey("live_soul_noise_gate_threshold")
+        val LIVE_SOUL_NOISE_GATE_THRESHOLD_V2 = floatPreferencesKey("live_soul_noise_gate_threshold_v2")
         val BACKGROUND_WAKE_WORD_ENABLED = booleanPreferencesKey("background_wake_word_enabled")
         val AUTO_START_LIVE_SOUL_ON_OPEN = booleanPreferencesKey("auto_start_live_soul_on_open")
         val HOLOGRAPHIC_ARCH_CAPTIONS_ENABLED = booleanPreferencesKey("holographic_arch_captions_enabled")
@@ -116,7 +116,7 @@ class JarvisPreferences(private val context: Context) {
             androidTtsFallbackEnabled = prefs[Keys.ANDROID_TTS_FALLBACK_ENABLED] ?: false,
             liveSoulVoicePreset = prefs[Keys.LIVE_SOUL_VOICE_PRESET] ?: "Charon",
             liveSoulAmbientPiano = prefs[Keys.LIVE_SOUL_AMBIENT_PIANO] ?: false,
-            liveSoulNoiseGateThreshold = (prefs[Keys.LIVE_SOUL_NOISE_GATE_THRESHOLD] ?: 0.055f).coerceIn(0.015f, 0.16f),
+            liveSoulNoiseGateThreshold = (prefs[Keys.LIVE_SOUL_NOISE_GATE_THRESHOLD_V2] ?: 0f).coerceIn(0f, 0.16f),
             backgroundWakeWordEnabled = prefs[Keys.BACKGROUND_WAKE_WORD_ENABLED] ?: false,
             autoStartLiveSoulOnOpen = prefs[Keys.AUTO_START_LIVE_SOUL_ON_OPEN] ?: true,
             holographicArchCaptionsEnabled = prefs[Keys.HOLOGRAPHIC_ARCH_CAPTIONS_ENABLED] ?: true,
@@ -185,7 +185,7 @@ class JarvisPreferences(private val context: Context) {
             prefs[Keys.ANDROID_TTS_FALLBACK_ENABLED] = updated.androidTtsFallbackEnabled
             prefs[Keys.LIVE_SOUL_VOICE_PRESET] = updated.liveSoulVoicePreset.ifBlank { "Charon" }
             prefs[Keys.LIVE_SOUL_AMBIENT_PIANO] = updated.liveSoulAmbientPiano
-            prefs[Keys.LIVE_SOUL_NOISE_GATE_THRESHOLD] = updated.liveSoulNoiseGateThreshold.coerceIn(0.015f, 0.16f)
+            prefs[Keys.LIVE_SOUL_NOISE_GATE_THRESHOLD_V2] = updated.liveSoulNoiseGateThreshold.coerceIn(0f, 0.16f)
             prefs[Keys.BACKGROUND_WAKE_WORD_ENABLED] = updated.backgroundWakeWordEnabled
             prefs[Keys.AUTO_START_LIVE_SOUL_ON_OPEN] = updated.autoStartLiveSoulOnOpen
             prefs[Keys.HOLOGRAPHIC_ARCH_CAPTIONS_ENABLED] = updated.holographicArchCaptionsEnabled

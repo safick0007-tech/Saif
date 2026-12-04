@@ -540,6 +540,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         moodLifecycleOwnerRef = java.lang.ref.WeakReference(lifecycleOwner)
         val returningFromBackground = !isAppForegrounded
         isAppForegrounded = true
+        // Completely stop & destroy background SpeechRecognizer whenever MainActivity is in foreground
+        // (eliminates any beep loop and guarantees zero microphone conflict with Live Soul!)
+        com.example.core.voice.JarvisWakeWordService.releaseMicrophoneSync(appContext)
         val km = appContext.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
         isScreenLocked = km?.isKeyguardLocked == true
         if (returningFromBackground) {
@@ -781,8 +784,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
 
-        // Pause background wake-word service mic immediately so there is zero microphone contention
-        com.example.core.voice.JarvisWakeWordService.pauseMic(appContext)
+        // Synchronously stop & destroy background wake-word SpeechRecognizer BEFORE Live Soul opens AudioRecord
+        com.example.core.voice.JarvisWakeWordService.releaseMicrophoneSync(appContext)
 
         // Stop any legacy speech/TTS silently so there is zero microphone contention and zero beep/vibe
         val currentSettings = settings.value
@@ -3985,10 +3988,11 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         if (!com.example.core.voice.JarvisWakeWordService.hasRecordAudioPermission(appContext)) return
         val liveSoulMicBusy = liveSoulEngine.state.value.isActive &&
             liveSoulEngine.state.value.status != LiveSoulStatus.PAUSED
+        val shouldPauseMic = isAppForegrounded || liveSoulMicBusy
         if (!com.example.core.voice.WakeWordServiceBridge.isServiceRunning.value) {
-            com.example.core.voice.JarvisWakeWordService.start(appContext, startPaused = liveSoulMicBusy)
-        } else if (liveSoulMicBusy) {
-            com.example.core.voice.JarvisWakeWordService.pauseMic(appContext)
+            com.example.core.voice.JarvisWakeWordService.start(appContext, startPaused = shouldPauseMic)
+        } else if (shouldPauseMic) {
+            com.example.core.voice.JarvisWakeWordService.releaseMicrophoneSync(appContext)
         }
     }
 
@@ -4002,9 +4006,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             if (enabled) {
                 val liveSoulMicBusy = liveSoulEngine.state.value.isActive &&
                     liveSoulEngine.state.value.status != LiveSoulStatus.PAUSED
-                com.example.core.voice.JarvisWakeWordService.start(appContext, startPaused = liveSoulMicBusy)
+                val shouldPauseMic = isAppForegrounded || liveSoulMicBusy
+                com.example.core.voice.JarvisWakeWordService.start(appContext, startPaused = shouldPauseMic)
                 repository.logAction("core/wake_word", "Enabled Background 'Hey Jarvis' Wake-Word Service")
-                showToast("Background 'Hey Jarvis' wake-word active.")
+                showToast("Background 'Hey Jarvis' wake-word armed (activates when minimized or screen-off).")
             } else {
                 com.example.core.voice.JarvisWakeWordService.stop(appContext)
                 repository.logAction("core/wake_word", "Disabled Background 'Hey Jarvis' Wake-Word Service")

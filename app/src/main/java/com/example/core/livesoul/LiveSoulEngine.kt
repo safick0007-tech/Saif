@@ -60,8 +60,7 @@ private const val INPUT_SAMPLE_RATE = 16_000
 private const val OUTPUT_SAMPLE_RATE = 24_000
 private const val CONNECT_ATTEMPT_TIMEOUT_MS = 8_000L
 private const val SETUP_COMPLETE_TIMEOUT_MS = 6_000L
-private const val SILENCE_END_OF_TURN_MS = 800L
-private const val NOISE_GATE_HANGOVER_MS = 180L
+private const val NOISE_GATE_HANGOVER_MS = 220L
 
 // Ordered Gemini Live WebSocket fallback models (native audio first for lowest latency)
 private val DIRECT_LIVE_MODEL_CHAIN = listOf(
@@ -113,14 +112,14 @@ class LiveSoulEngine(
     private var playbackChannel: Channel<ByteArray>? = null
 
     @Volatile
-    private var noiseGateThreshold: Float = 0.055f
+    private var noiseGateThreshold: Float = 0f
 
     private var previousAudioMode: Int? = null
     private var previousSpeakerphone: Boolean? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     fun updateNoiseGateThreshold(threshold: Float) {
-        noiseGateThreshold = threshold.coerceIn(0.015f, 0.16f)
+        noiseGateThreshold = threshold.coerceIn(0f, 0.16f)
     }
 
     fun hasRecordAudioPermission(): Boolean =
@@ -268,6 +267,10 @@ class LiveSoulEngine(
 
                 activeDirectSession = directSession
                 activeSession = firebaseSession
+                // Guarantee background wake-word SpeechRecognizer is 100% destroyed before opening AudioRecord
+                if (com.example.core.voice.JarvisWakeWordService.releaseMicrophoneSync(context)) {
+                    delay(150L)
+                }
                 configureCommunicationAudioRouting()
                 initAudioHardware()
 
@@ -592,14 +595,12 @@ class LiveSoulEngine(
         val frameBytes = ByteArray(1920)
         val silentFrame = ByteArray(1920)
         var sustainedSpeechFrames = 0
-        var userSpokeInCurrentTurn = false
         var lastVoiceAboveGateAtMs = 0L
 
         try {
             while (isRunning.get() && engineScope.isActive) {
                 if (isMicPaused.get()) {
                     sustainedSpeechFrames = 0
-                    userSpokeInCurrentTurn = false
                     lastVoiceAboveGateAtMs = 0L
                     delay(40L)
                     continue
@@ -613,27 +614,26 @@ class LiveSoulEngine(
 
                 val chunk = if (readCount == frameBytes.size) frameBytes.copyOf() else frameBytes.copyOf(readCount)
                 val rawRms = computeRawPcm16Rms(chunk)
-                val visualRms = (rawRms * 3.4f).coerceIn(0f, 1f)
+                val visualRms = (rawRms * 3.8f).coerceIn(0f, 1f)
                 val nowMs = System.currentTimeMillis()
                 val gateThreshold = noiseGateThreshold
+                val gateActive = gateThreshold > 0.001f
 
-                // True client-side barge-in guard: require clear sustained close voice over loudspeaker so playback never self-interrupts
+                // Client-side barge-in guard: require clear sustained close voice over loudspeaker so playback never self-interrupts
                 if (isJarvisPlayingAudio.get()) {
                     val bargeThreshold = maxOf(0.11f, gateThreshold * 1.9f)
                     if (rawRms > bargeThreshold) {
                         sustainedSpeechFrames++
                         if (sustainedSpeechFrames >= 4 && bargeInFlushed.compareAndSet(false, true)) {
                             flushPlaybackImmediately("User interrupted")
-                            userSpokeInCurrentTurn = true
                             lastVoiceAboveGateAtMs = nowMs
                         }
                     } else {
                         sustainedSpeechFrames = 0
                     }
-                    // Do not trigger silence end-of-turn while JARVIS is speaking
                     _state.update {
                         if (isMicPaused.get()) it else it.copy(
-                            inputAmplitude = if (rawRms >= gateThreshold) visualRms else 0f
+                            inputAmplitude = if (!gateActive || rawRms >= gateThreshold) visualRms else 0f
                         )
                     }
                     continue
@@ -641,13 +641,13 @@ class LiveSoulEngine(
                     sustainedSpeechFrames = 0
                 }
 
-                // Software RMS Close-Voice Noise Gate:
-                // Only transmit clear, close speech above the threshold; drop low-volume fans/TV/distant noise.
-                val isAboveGate = rawRms >= gateThreshold
-                val withinHangover = lastVoiceAboveGateAtMs > 0L && (nowMs - lastVoiceAboveGateAtMs) <= NOISE_GATE_HANGOVER_MS
+                // When Noise Gate is OFF (0f default), pass EVERY 16kHz PCM frame straight through cleanly.
+                // When user manually raises Noise Gate in Control tab, send zero-filled PCM below threshold
+                // so Gemini Live's native Voice Activity Detection (VAD) always receives a clean continuous stream!
+                val isAboveGate = !gateActive || rawRms >= gateThreshold
+                val withinHangover = gateActive && lastVoiceAboveGateAtMs > 0L && (nowMs - lastVoiceAboveGateAtMs) <= NOISE_GATE_HANGOVER_MS
 
-                if (isAboveGate) {
-                    userSpokeInCurrentTurn = true
+                if (gateActive && rawRms >= gateThreshold) {
                     lastVoiceAboveGateAtMs = nowMs
                 }
 
@@ -658,36 +658,28 @@ class LiveSoulEngine(
                     )
                 }
 
-                if (isAboveGate || withinHangover) {
-                    val outboundPcm = if (isAboveGate) chunk else silentFrame
-                    try {
-                        if (directSession != null) {
-                            directSession.sendAudioPcm16k(outboundPcm)
-                        } else {
-                            firebaseSession?.sendAudioRealtime(InlineData(outboundPcm, "audio/pcm;rate=16000"))
-                        }
-                    } catch (sendErr: Exception) {
-                        if (sendErr is CancellationException) throw sendErr
-                        if (isRunning.get()) {
-                            Log.w(TAG, "Audio stream send interrupted: ${sendErr.localizedMessage}")
-                            stopSessionInternal(
-                                notifyUnexpected = true,
-                                reason = "Live Soul connection interrupted. Tap LIVE SOUL to reconnect."
-                            )
-                        }
-                        break
+                val outboundPcm = if (isAboveGate || withinHangover) {
+                    chunk
+                } else {
+                    if (chunk.size == silentFrame.size) silentFrame else ByteArray(chunk.size)
+                }
+
+                try {
+                    if (directSession != null) {
+                        directSession.sendAudioPcm16k(outboundPcm)
+                    } else {
+                        firebaseSession?.sendAudioRealtime(InlineData(outboundPcm, "audio/pcm;rate=16000"))
                     }
-                } else if (userSpokeInCurrentTurn && (nowMs - lastVoiceAboveGateAtMs) >= SILENCE_END_OF_TURN_MS) {
-                    // 800ms silence after user finished speaking -> immediately flush audio stream
-                    // so Gemini replies within 1-2 seconds instead of waiting 10-15 seconds!
-                    userSpokeInCurrentTurn = false
-                    lastVoiceAboveGateAtMs = 0L
-                    directSession?.sendAudioStreamEnd()
-                    _state.update {
-                        if (it.isActive && !isMicPaused.get() && it.status != LiveSoulStatus.SPEAKING) {
-                            it.copy(statusDetail = "PROCESSING VOICE...")
-                        } else it
+                } catch (sendErr: Exception) {
+                    if (sendErr is CancellationException) throw sendErr
+                    if (isRunning.get()) {
+                        Log.w(TAG, "Audio stream send interrupted: ${sendErr.localizedMessage}")
+                        stopSessionInternal(
+                            notifyUnexpected = true,
+                            reason = "Live Soul connection interrupted. Tap LIVE SOUL to reconnect."
+                        )
                     }
+                    break
                 }
             }
         } catch (e: CancellationException) {

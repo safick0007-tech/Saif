@@ -668,9 +668,10 @@ fun LiveSoulSettingsCard(
 
         Spacer(Modifier.height(10.dp))
 
-        // Mic Noise Gate / Close-Voice Sensitivity Slider + 3s Calibration
-        val gateVal = settings.liveSoulNoiseGateThreshold.coerceIn(0.015f, 0.15f)
+        // Mic Noise Gate / Close-Voice Sensitivity Slider + 3s Calibration (default: 0f = OFF / Ultra-Sensitive)
+        val gateVal = settings.liveSoulNoiseGateThreshold.coerceIn(0f, 0.15f)
         val sensitivityLabel = when {
+            gateVal <= 0.002f -> "OFF (Ultra-Sensitive)"
             gateVal <= 0.038f -> "HIGH (Soft Voice)"
             gateVal <= 0.082f -> "MEDIUM (Balanced)"
             else -> "LOW (Strict Noise Block)"
@@ -702,25 +703,26 @@ fun LiveSoulSettingsCard(
                     Text(
                         text = sensitivityLabel,
                         style = MaterialTheme.typography.labelSmall.copy(
-                            color = ArcCyanBright,
+                            color = if (gateVal <= 0.002f) HudEmerald else ArcCyanBright,
                             fontWeight = FontWeight.Bold
                         )
                     )
                 }
                 Text(
-                    text = "Hardware NoiseSuppressor + AEC + AGC active. Blocks fans, TV & distant voices below threshold.",
+                    text = "Hardware NoiseSuppressor + AEC + AGC active. OFF (0) streams every word cleanly; raise only in very loud rooms.",
                     style = MaterialTheme.typography.labelSmall.copy(color = HudTextMuted)
                 )
 
-                // Quick presets: Low / Medium / High sensitivity
+                // Quick presets: OFF (Ultra-Sensitive) / High / Medium / Low
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     val presets = listOf(
-                        Triple("Low", 0.105f, gateVal > 0.082f),
-                        Triple("Medium", 0.055f, gateVal in 0.039f..0.082f),
-                        Triple("High", 0.028f, gateVal <= 0.038f)
+                        Triple("OFF", 0f, gateVal <= 0.002f),
+                        Triple("High", 0.025f, gateVal in 0.0021f..0.038f),
+                        Triple("Medium", 0.055f, gateVal in 0.0381f..0.082f),
+                        Triple("Low", 0.105f, gateVal > 0.082f)
                     )
                     presets.forEach { (label, thresh, selected) ->
                         Surface(
@@ -749,14 +751,15 @@ fun LiveSoulSettingsCard(
                     }
                 }
 
-                // Continuous Sensitivity Slider (Left = Low sensitivity / strict gate, Right = High sensitivity)
+                // Continuous Sensitivity Slider (Left = Strict Noise Gate, Right = OFF / Ultra-Sensitive)
                 androidx.compose.material3.Slider(
-                    value = (0.15f - gateVal).coerceIn(0f, 0.135f),
+                    value = (0.15f - gateVal).coerceIn(0f, 0.15f),
                     onValueChange = { inverted ->
-                        val newThreshold = (0.15f - inverted).coerceIn(0.015f, 0.15f)
+                        val rawThreshold = (0.15f - inverted).coerceIn(0f, 0.15f)
+                        val newThreshold = if (rawThreshold < 0.004f) 0f else rawThreshold
                         onUpdateSettings { it.copy(liveSoulNoiseGateThreshold = newThreshold) }
                     },
-                    valueRange = 0f..0.135f,
+                    valueRange = 0f..0.15f,
                     colors = androidx.compose.material3.SliderDefaults.colors(
                         thumbColor = ArcCyanBright,
                         activeTrackColor = ArcCyan,

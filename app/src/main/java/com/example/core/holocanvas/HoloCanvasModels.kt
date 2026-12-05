@@ -5,7 +5,13 @@ import android.graphics.Bitmap
 enum class HoloCanvasMode {
     FORMULA_BOARD,
     HOLO_IMAGE,
-    MOTION_STORYBOARD
+    MOTION_STORYBOARD,
+    LIVE_CAMERA_SCAN
+}
+
+enum class HoloCameraFacing {
+    BACK,
+    FRONT
 }
 
 enum class HoloStyle(
@@ -48,6 +54,22 @@ data class HoloStoryboardFrame(
     val scenePrompt: String
 )
 
+/**
+ * Rich A-to-Z Encyclopedia & Live AR Vision Dossier displayed inside Holo-Canvas
+ * and narrated aloud by JARVIS for any living creature, animal, bird, object, material,
+ * or real-world item detected through the Front/Back AR camera.
+ */
+data class HoloEntityDetails(
+    val title: String,
+    val category: String,
+    val shortDescription: String,
+    val features: List<String>,
+    val usesOrHabitat: String,
+    val aToZFacts: List<String>,
+    val spokenSummary: String,
+    val fromLiveCamera: Boolean = false
+)
+
 data class HoloCanvasUiState(
     val isOpen: Boolean = false,
     val mode: HoloCanvasMode = HoloCanvasMode.HOLO_IMAGE,
@@ -58,7 +80,13 @@ data class HoloCanvasUiState(
     val loadingStatus: String = "",
     val formulaBoard: HoloFormulaBoard? = null,
     val frames: List<HoloStoryboardFrame> = emptyList(),
+    val entityDetails: HoloEntityDetails? = null,
+    val isDetailsExpanded: Boolean = true,
     val isArCameraEnabled: Boolean = false,
+    val cameraFacing: HoloCameraFacing = HoloCameraFacing.BACK,
+    val isScanningCamera: Boolean = false,
+    val isVoiceListening: Boolean = false,
+    val voicePartialText: String = "",
     val errorMessage: String? = null,
     val generationToken: Long = 0L
 )
@@ -70,4 +98,11 @@ sealed interface HoloIntent {
     data class SingleProjection(val prompt: String, val preferredStyle: HoloStyle? = null) : HoloIntent
     data class MotionStoryboard(val prompt: String, val preferredStyle: HoloStyle? = null) : HoloIntent
     data class EditCurrentProjection(val editInstruction: String) : HoloIntent
+    data class OpenCameraAndDetect(
+        val facing: HoloCameraFacing,
+        val autoDetect: Boolean,
+        val userQuestion: String
+    ) : HoloIntent
+    data class SwitchCameraFacing(val facing: HoloCameraFacing) : HoloIntent
+    data class DetectCameraNow(val userQuestion: String) : HoloIntent
 }

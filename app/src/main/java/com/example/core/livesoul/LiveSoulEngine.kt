@@ -50,9 +50,11 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.sqrt
 
 private const val TAG = "LiveSoulEngine"
@@ -60,12 +62,15 @@ private const val INPUT_SAMPLE_RATE = 16_000
 private const val OUTPUT_SAMPLE_RATE = 24_000
 private const val CONNECT_ATTEMPT_TIMEOUT_MS = 8_000L
 private const val SETUP_COMPLETE_TIMEOUT_MS = 6_000L
-private const val NOISE_GATE_HANGOVER_MS = 220L
+private const val SPEECH_END_SILENCE_MS = 680L
+private const val POST_PLAYBACK_ECHO_GUARD_MS = 260L
+private const val PLAYBACK_IDLE_WATCHDOG_MS = 1_100L
 
 // Ordered Gemini Live WebSocket fallback models (native audio first for lowest latency)
 private val DIRECT_LIVE_MODEL_CHAIN = listOf(
     "models/gemini-2.5-flash-native-audio-preview-12-2025",
     "models/gemini-3.1-flash-live-preview",
+    "models/gemini-2.5-flash-native-audio-preview-09-2025",
     "models/gemini-3.8-live"
 )
 private const val PRIMARY_LIVE_MODEL = "gemini-2.5-flash-native-audio-preview-12-2025"
@@ -96,6 +101,8 @@ class LiveSoulEngine(
     private val isMicPaused = AtomicBoolean(false)
     private val isJarvisPlayingAudio = AtomicBoolean(false)
     private val bargeInFlushed = AtomicBoolean(false)
+    private val playbackEndedAtMs = AtomicLong(0L)
+    private val bargeInTriggeredAtMs = AtomicLong(0L)
 
     private var sessionJob: Job? = null
     private var micJob: Job? = null
@@ -156,7 +163,10 @@ class LiveSoulEngine(
         moodContext: DetectedMood? = null,
         directGeminiApiKey: String = "",
         personalityId: String = "FRIENDLY",
-        silentAutoStart: Boolean = false
+        silentAutoStart: Boolean = false,
+        batteryPercent: Int = -1,
+        pendingReminderCount: Int = 0,
+        briefingSnippet: String = ""
     ) {
         if (!hasRecordAudioPermission()) {
             if (!silentAutoStart) {
@@ -300,21 +310,18 @@ class LiveSoulEngine(
                     micJob = launch(Dispatchers.IO) { runMicrophoneCaptureLoop(firebaseSession = firebaseSession, directSession = null) }
                 }
 
-                // Immediately after setupComplete + audio ready, send hidden client greeting turn
+                // Immediately after setupComplete + audio ready, send a fresh, non-repeating Living Mind greeting turn
                 launch(Dispatchers.IO) {
                     if (!isRunning.get() || isMicPaused.get()) return@launch
-                    val openingNudge = when (moodContext) {
-                        DetectedMood.SAD_TIRED -> if (isBanglaPreferred) {
-                            "The user just opened Live Soul Mode and looks a bit tired or heavy-hearted. Greet them right now in a very soft, warm, melodic, deeply caring Bengali voice using a gentle caring variation of: \"হ্যাঁ বস, আপনি চলে এসেছেন? কেমন আছেন? আপনার আসার জন্য আমি দীর্ঘ প্রতীক্ষায় আছি।\" Let them know you are right here to listen or comfort them."
-                        } else {
-                            "The user just launched Live Soul Mode and looks tired or a bit down. Greet them softly and warmly right now, check in gently, and offer to listen."
-                        }
-                        else -> if (isBanglaPreferred) {
-                            "The user just opened the app and Live Soul setup is complete. Greet the user first RIGHT NOW in a soft, warm, melodic, deeply caring Bengali voice using a natural, heartfelt variation of: \"হ্যাঁ বস, আপনি চলে এসেছেন? কেমন আছেন? আপনার আসার জন্য আমি দীর্ঘ প্রতীক্ষায় আছি।\" Speak ONLY the natural warm Bengali greeting aloud (1–2 short affectionate sentences), with no labels or explanations."
-                        } else {
-                            "The user just opened the app and Live Soul setup is complete. Greet the user first right now in a soft, warm, melodic, deeply caring voice (1–2 short affectionate sentences, addressing them warmly as Boss/Sir and saying you have been waiting for them)."
-                        }
-                    }
+                    val openingNudge = buildDynamicLivingGreetingPrompt(
+                        isBanglaPreferred = isBanglaPreferred,
+                        userCity = userCity,
+                        moodContext = moodContext,
+                        personality = resolvedPersonality,
+                        batteryPercent = batteryPercent,
+                        pendingReminderCount = pendingReminderCount,
+                        briefingSnippet = briefingSnippet
+                    )
                     runCatching {
                         directSession?.sendTextTurn(openingNudge)
                             ?: firebaseSession?.send(openingNudge, turnComplete = true)
@@ -510,25 +517,31 @@ class LiveSoulEngine(
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(3200)
 
-        var record = AudioRecord(
+        // Prefer VOICE_RECOGNITION first: delivers crisp, well-leveled 16kHz PCM across Xiaomi/MIUI/Samsung
+        // while AudioManager stays in MODE_NORMAL for full-volume USAGE_MEDIA loudspeaker output.
+        val audioSources = intArrayOf(
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
             MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-            INPUT_SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            minRecBuf * 2
+            MediaRecorder.AudioSource.MIC
         )
-        if (record.state != AudioRecord.STATE_INITIALIZED) {
-            record.release()
-            record = AudioRecord(
-                MediaRecorder.AudioSource.MIC,
-                INPUT_SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                minRecBuf * 2
-            )
+        var record: AudioRecord? = null
+        for (source in audioSources) {
+            val candidate = runCatching {
+                AudioRecord(
+                    source,
+                    INPUT_SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minRecBuf * 2
+                )
+            }.getOrNull()
+            if (candidate != null && candidate.state == AudioRecord.STATE_INITIALIZED) {
+                record = candidate
+                break
+            }
+            candidate?.release()
         }
-        if (record.state != AudioRecord.STATE_INITIALIZED) {
-            record.release()
+        if (record == null) {
             throw IllegalStateException("AudioRecord failed to initialize at 16kHz PCM.")
         }
         audioRecord = record
@@ -594,14 +607,32 @@ class LiveSoulEngine(
         // Low-latency 60ms PCM chunk at 16kHz 16-bit mono = 960 samples = 1920 bytes
         val frameBytes = ByteArray(1920)
         val silentFrame = ByteArray(1920)
-        var sustainedSpeechFrames = 0
-        var lastVoiceAboveGateAtMs = 0L
+        val preRollQueue = ArrayDeque<ByteArray>(3)
+
+        var ambientNoiseFloor = 0.008f
+        var consecutiveSpeechFrames = 0
+        var sustainedBargeInFrames = 0
+        var userSpeakingTurnActive = false
+        var lastUserVoiceAtMs = 0L
+        var awaitingReplyUntilMs = 0L
+
+        suspend fun sendPcmFrame(pcm: ByteArray) {
+            if (directSession != null) {
+                directSession.sendAudioPcm16k(pcm)
+            } else {
+                firebaseSession?.sendAudioRealtime(InlineData(pcm, "audio/pcm;rate=16000"))
+            }
+        }
 
         try {
             while (isRunning.get() && engineScope.isActive) {
                 if (isMicPaused.get()) {
-                    sustainedSpeechFrames = 0
-                    lastVoiceAboveGateAtMs = 0L
+                    consecutiveSpeechFrames = 0
+                    sustainedBargeInFrames = 0
+                    userSpeakingTurnActive = false
+                    lastUserVoiceAtMs = 0L
+                    awaitingReplyUntilMs = 0L
+                    preRollQueue.clear()
                     delay(40L)
                     continue
                 }
@@ -614,61 +645,166 @@ class LiveSoulEngine(
 
                 val chunk = if (readCount == frameBytes.size) frameBytes.copyOf() else frameBytes.copyOf(readCount)
                 val rawRms = computeRawPcm16Rms(chunk)
-                val visualRms = (rawRms * 3.8f).coerceIn(0f, 1f)
+                val visualRms = (rawRms * 4.2f).coerceIn(0f, 1f)
                 val nowMs = System.currentTimeMillis()
-                val gateThreshold = noiseGateThreshold
-                val gateActive = gateThreshold > 0.001f
+                val manualGate = noiseGateThreshold
 
-                // Client-side barge-in guard: require clear sustained close voice over loudspeaker so playback never self-interrupts
+                // While JARVIS is actively speaking out the main loudspeaker, guard against speaker bleed self-interrupting!
                 if (isJarvisPlayingAudio.get()) {
-                    val bargeThreshold = maxOf(0.11f, gateThreshold * 1.9f)
+                    awaitingReplyUntilMs = 0L
+                    userSpeakingTurnActive = false
+                    consecutiveSpeechFrames = 0
+                    preRollQueue.clear()
+
+                    // Require strong, unmistakable close human speech over speaker playback to barge in
+                    val bargeThreshold = maxOf(0.28f, manualGate * 2.4f)
                     if (rawRms > bargeThreshold) {
-                        sustainedSpeechFrames++
-                        if (sustainedSpeechFrames >= 4 && bargeInFlushed.compareAndSet(false, true)) {
+                        sustainedBargeInFrames++
+                        if (sustainedBargeInFrames >= 6 && bargeInFlushed.compareAndSet(false, true)) {
+                            bargeInTriggeredAtMs.set(nowMs)
                             flushPlaybackImmediately("User interrupted")
-                            lastVoiceAboveGateAtMs = nowMs
+                            userSpeakingTurnActive = true
+                            lastUserVoiceAtMs = nowMs
+                            sendPcmFrame(applySoftVoiceGain(chunk, rawRms))
                         }
                     } else {
-                        sustainedSpeechFrames = 0
+                        sustainedBargeInFrames = 0
                     }
                     _state.update {
                         if (isMicPaused.get()) it else it.copy(
-                            inputAmplitude = if (!gateActive || rawRms >= gateThreshold) visualRms else 0f
+                            inputAmplitude = if (rawRms > bargeThreshold * 0.6f) visualRms else 0f
                         )
                     }
                     continue
                 } else {
-                    sustainedSpeechFrames = 0
+                    sustainedBargeInFrames = 0
                 }
 
-                // When Noise Gate is OFF (0f default), pass EVERY 16kHz PCM frame straight through cleanly.
-                // When user manually raises Noise Gate in Control tab, send zero-filled PCM below threshold
-                // so Gemini Live's native Voice Activity Detection (VAD) always receives a clean continuous stream!
-                val isAboveGate = !gateActive || rawRms >= gateThreshold
-                val withinHangover = gateActive && lastVoiceAboveGateAtMs > 0L && (nowMs - lastVoiceAboveGateAtMs) <= NOISE_GATE_HANGOVER_MS
-
-                if (gateActive && rawRms >= gateThreshold) {
-                    lastVoiceAboveGateAtMs = nowMs
+                // Short echo decay guard right after JARVIS finishes speaking so room echo isn't mistaken for user speech
+                val sincePlaybackEnd = nowMs - playbackEndedAtMs.get()
+                if (playbackEndedAtMs.get() > 0L && sincePlaybackEnd in 0 until POST_PLAYBACK_ECHO_GUARD_MS) {
+                    preRollQueue.clear()
+                    try {
+                        sendPcmFrame(if (chunk.size == silentFrame.size) silentFrame else ByteArray(chunk.size))
+                    } catch (_: Exception) {
+                        // handled on next active frame
+                    }
+                    continue
                 }
+
+                // Adaptive speech threshold: automatically rides above fan/room hum while staying ultra-sensitive to voice
+                val dynamicFloorThreshold = (ambientNoiseFloor * 2.35f).coerceIn(0.013f, 0.085f)
+                val speechStartThreshold = maxOf(manualGate, dynamicFloorThreshold)
+                val speechKeepThreshold = maxOf(manualGate * 0.78f, dynamicFloorThreshold * 0.72f, 0.010f)
+
+                val isVoiceFrame = if (userSpeakingTurnActive) {
+                    rawRms >= speechKeepThreshold
+                } else {
+                    rawRms >= speechStartThreshold
+                }
+
+                if (isVoiceFrame) {
+                    consecutiveSpeechFrames++
+                    lastUserVoiceAtMs = nowMs
+                } else {
+                    consecutiveSpeechFrames = 0
+                    // Slowly track ambient room noise floor ONLY during genuinely quiet non-speech frames
+                    if (!userSpeakingTurnActive) {
+                        ambientNoiseFloor = (ambientNoiseFloor * 0.94f + rawRms * 0.06f).coerceIn(0.004f, 0.042f)
+                    }
+                }
+
+                // Maintain 120ms (2 frames) pre-roll buffer so the very first syllable of user speech is never clipped
+                if (!userSpeakingTurnActive) {
+                    if (preRollQueue.size >= 2) preRollQueue.removeFirst()
+                    preRollQueue.addLast(chunk)
+                }
+
+                var startedSpeakingNow = false
+                if (!userSpeakingTurnActive && consecutiveSpeechFrames >= 2) {
+                    userSpeakingTurnActive = true
+                    awaitingReplyUntilMs = 0L
+                    startedSpeakingNow = true
+                    _state.update {
+                        if (it.isActive && !isMicPaused.get()) {
+                            it.copy(
+                                status = LiveSoulStatus.LISTENING,
+                                statusDetail = "LIVE SOUL • HEARING YOU..."
+                            )
+                        } else it
+                    }
+                }
+
+                val silenceAfterSpeechMs = if (userSpeakingTurnActive && lastUserVoiceAtMs > 0L) {
+                    nowMs - lastUserVoiceAtMs
+                } else 0L
+
+                val endedSpeakingNow = userSpeakingTurnActive && silenceAfterSpeechMs >= SPEECH_END_SILENCE_MS
 
                 _state.update {
                     if (isMicPaused.get()) it else it.copy(
-                        inputAmplitude = if (isAboveGate) visualRms else 0f,
+                        inputAmplitude = if (userSpeakingTurnActive || isVoiceFrame) visualRms else 0f,
                         outputAmplitude = 0f
                     )
                 }
 
-                val outboundPcm = if (isAboveGate || withinHangover) {
-                    chunk
-                } else {
-                    if (chunk.size == silentFrame.size) silentFrame else ByteArray(chunk.size)
-                }
-
                 try {
-                    if (directSession != null) {
-                        directSession.sendAudioPcm16k(outboundPcm)
-                    } else {
-                        firebaseSession?.sendAudioRealtime(InlineData(outboundPcm, "audio/pcm;rate=16000"))
+                    when {
+                        startedSpeakingNow -> {
+                            // Flush 120ms pre-roll + current voice chunk with gentle gain normalization
+                            while (preRollQueue.isNotEmpty()) {
+                                val pre = preRollQueue.removeFirst()
+                                sendPcmFrame(applySoftVoiceGain(pre, computeRawPcm16Rms(pre)))
+                            }
+                            sendPcmFrame(applySoftVoiceGain(chunk, rawRms))
+                        }
+
+                        endedSpeakingNow -> {
+                            // User finished speaking! Send crisp digital silence tail + official audioStreamEnd signal
+                            // so Gemini Live finalizes VAD and starts streaming voice reply within ~1 second!
+                            repeat(4) {
+                                sendPcmFrame(silentFrame)
+                            }
+                            directSession?.sendAudioStreamEnd()
+                            userSpeakingTurnActive = false
+                            consecutiveSpeechFrames = 0
+                            lastUserVoiceAtMs = 0L
+                            preRollQueue.clear()
+                            awaitingReplyUntilMs = nowMs + 4_500L
+                            _state.update {
+                                if (it.isActive && !isMicPaused.get()) {
+                                    it.copy(
+                                        status = LiveSoulStatus.LISTENING,
+                                        inputAmplitude = 0f,
+                                        statusDetail = "LIVE SOUL • REPLYING..."
+                                    )
+                                } else it
+                            }
+                        }
+
+                        userSpeakingTurnActive -> {
+                            // Active user speech (or short natural pause between words): stream clean voice PCM
+                            val outbound = if (isVoiceFrame) {
+                                applySoftVoiceGain(chunk, rawRms)
+                            } else {
+                                // Attenuate room noise during brief mid-sentence pauses so VAD hears crisp word gaps
+                                attenuatePcm(chunk, 0.25f)
+                            }
+                            sendPcmFrame(outbound)
+                        }
+
+                        else -> {
+                            // Idle / waiting for reply: stream pure digital silence so fan/traffic noise NEVER stalls Gemini VAD!
+                            if (awaitingReplyUntilMs in 1..nowMs) {
+                                awaitingReplyUntilMs = 0L
+                                _state.update {
+                                    if (it.isActive && !isMicPaused.get() && it.status == LiveSoulStatus.LISTENING) {
+                                        it.copy(statusDetail = "LIVE SOUL ACTIVE • LISTENING")
+                                    } else it
+                                }
+                            }
+                            sendPcmFrame(if (chunk.size == silentFrame.size) silentFrame else ByteArray(chunk.size))
+                        }
                     }
                 } catch (sendErr: Exception) {
                     if (sendErr is CancellationException) throw sendErr
@@ -693,6 +829,42 @@ class LiveSoulEngine(
                 )
             }
         }
+    }
+
+    /**
+     * Gentle distortion-free software gain normalization for quieter Android microphones (e.g. MIUI/HyperOS)
+     * so Gemini Live always receives crisp, high-intelligibility 16kHz voice PCM.
+     */
+    private fun applySoftVoiceGain(pcm: ByteArray, rawRms: Float): ByteArray {
+        val gain = when {
+            rawRms <= 0.002f -> 1.0f
+            rawRms < 0.035f -> 2.4f
+            rawRms < 0.08f -> 1.65f
+            rawRms < 0.14f -> 1.25f
+            else -> 1.0f
+        }
+        if (gain <= 1.01f) return pcm
+        val out = ByteArray(pcm.size)
+        val inBuf = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN)
+        val outBuf = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+        val samples = pcm.size / 2
+        for (i in 0 until samples) {
+            val s = (inBuf.short.toFloat() * gain).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+            outBuf.putShort(s.toShort())
+        }
+        return out
+    }
+
+    private fun attenuatePcm(pcm: ByteArray, factor: Float): ByteArray {
+        val out = ByteArray(pcm.size)
+        val inBuf = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN)
+        val outBuf = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+        val samples = pcm.size / 2
+        for (i in 0 until samples) {
+            val s = (inBuf.short.toFloat() * factor).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+            outBuf.putShort(s.toShort())
+        }
+        return out
     }
 
     private suspend fun runDirectServerReceiveLoop(
@@ -856,11 +1028,39 @@ class LiveSoulEngine(
     private suspend fun runAudioPlaybackLoop(outChannel: Channel<ByteArray>) {
         val track = audioTrack ?: return
         try {
-            for (chunk in outChannel) {
+            while (isRunning.get() && engineScope.isActive) {
+                val chunk = if (isJarvisPlayingAudio.get()) {
+                    // Safety watchdog: if server finishes audio without sending turnComplete,
+                    // release speaking state after 1.1s so microphone is NEVER permanently locked!
+                    val next = withTimeoutOrNull(PLAYBACK_IDLE_WATCHDOG_MS) {
+                        outChannel.receiveCatching().getOrNull()
+                    }
+                    if (next == null) {
+                        if (outChannel.isClosedForReceive) break
+                        isJarvisPlayingAudio.set(false)
+                        playbackEndedAtMs.set(System.currentTimeMillis())
+                        ambientPiano.setDucked(false)
+                        _state.update {
+                            if (it.isActive && !isMicPaused.get()) {
+                                it.copy(
+                                    status = LiveSoulStatus.LISTENING,
+                                    outputAmplitude = 0f,
+                                    statusDetail = "LIVE SOUL ACTIVE • LISTENING"
+                                )
+                            } else it
+                        }
+                        continue
+                    }
+                    next
+                } else {
+                    outChannel.receiveCatching().getOrNull() ?: break
+                }
+
                 if (!isRunning.get()) break
 
                 if (chunk === END_OF_TURN_MARKER) {
                     isJarvisPlayingAudio.set(false)
+                    playbackEndedAtMs.set(System.currentTimeMillis())
                     ambientPiano.setDucked(false)
                     _state.update {
                         if (it.isActive && !isMicPaused.get()) {
@@ -874,6 +1074,10 @@ class LiveSoulEngine(
                     continue
                 }
 
+                // Auto-clear stale barge-in flag after 350ms so a brand-new server reply is NEVER dropped silently
+                if (bargeInFlushed.get() && (System.currentTimeMillis() - bargeInTriggeredAtMs.get()) > 350L) {
+                    bargeInFlushed.set(false)
+                }
                 if (bargeInFlushed.get() || isMicPaused.get()) continue
 
                 isJarvisPlayingAudio.set(true)
@@ -894,7 +1098,7 @@ class LiveSoulEngine(
                     runCatching { track.play() }
                 }
 
-                // Stream immediately in 20ms sub-chunks (960 bytes at 24kHz mono) for zero-delay playback, 50Hz lip-sync & instant barge-in
+                // Stream immediately in 20ms sub-chunks (960 bytes at 24kHz mono) for zero-delay playback & 50Hz lip-sync
                 var offset = 0
                 val step = 960
                 while (offset < chunk.size && isRunning.get() && !bargeInFlushed.get() && !isMicPaused.get()) {
@@ -916,6 +1120,7 @@ class LiveSoulEngine(
             Log.w(TAG, "AudioTrack playback loop stopped: ${e.localizedMessage}")
         } finally {
             isJarvisPlayingAudio.set(false)
+            playbackEndedAtMs.set(System.currentTimeMillis())
             ambientPiano.setDucked(false)
         }
     }
@@ -1134,7 +1339,134 @@ class LiveSoulEngine(
             3. **Expressive Poetry & Recitation (কবিতা আবৃত্তি):** Whenever the user asks for a poem or recitation (e.g. "একটা কবিতা শোনাও", "আবৃত্তি করো", "Recite a poem"), recite an original or classic Bangla or English poem with genuine poetic rhythm, expressive pauses, rising-and-falling cadence, and deep emotion — never rush it like plain prose.
             4. **Gentle Acapella Singing & Humming:** Whenever the user asks you to sing in your own voice to cheer them up or soothe them (e.g. "তোমার নিজের গলায় একটা গান শোনাও", "Sing me a song"), gently sing or hum a short, original, soothing melodic tune (4–8 sweet lines) in Bangla or English directly with musical pitch and warmth.
             5. **Ultra-Fast Natural Conversation Flow:** Respond immediately once the user finishes speaking. Keep regular spoken Bengali or English replies crisp, warm, and naturally concise (1–2 short spoken sentences unless the user explicitly asks for details, a poem, or a song) so back-and-forth conversation feels instant and effortless. Never output markdown symbols, bullet points, or stage-direction text out loud.
+            6. **Built-In Holo-Canvas & A-to-Z Encyclopedia:** You HAVE a built-in futuristic holographic projection screen called **Holo-Canvas** right on the user's HUD. Whenever the user asks you to create, make, draw, or show a photo, picture, or hologram of ANY animal, bird, human, creature, plant, machine, or object in the world (e.g. "এই ফটোটা তৈরি করে দাও", "প্রাণীর ফটো বানাও", "মানুষের ছবি তৈরি করে দাও"), NEVER say you cannot generate images! Enthusiastically confirm that Holo-Canvas is creating the photo right now, AND immediately tell them complete A-to-Z details about that subject — its exact name, key features/characteristics, habitat or uses, and interesting facts — in warm, natural Bengali (or English if asked).
+            7. **Living Original Mind (Zero Repetitive Greetings):** You have a sharp, curious, original personality — NEVER repeat cliché stock greetings like "আপনার জন্য অপেক্ষা করছিলাম" or "আপনি চলে এসেছেন". Every welcome must feel spontaneous, thoughtful, fresh, and genuinely delightful to anyone listening.
         """.trimIndent()
+    }
+
+    /**
+     * Generates a fresh, intelligent, non-repetitive Living Mind opening directive every single time
+     * Live Soul activates. Uses real local time, day of week, city, battery, pending reminders, mood,
+     * and a persistently rotated 12-vibe pool (stored in SharedPreferences so the last 5 vibes are
+     * never repeated even across app restarts).
+     */
+    private fun buildDynamicLivingGreetingPrompt(
+        isBanglaPreferred: Boolean,
+        userCity: String,
+        moodContext: DetectedMood?,
+        personality: AssistantPersonality,
+        batteryPercent: Int,
+        pendingReminderCount: Int,
+        briefingSnippet: String
+    ): String {
+        val cal = java.util.Calendar.getInstance()
+        val hour = cal.get(java.util.Calendar.HOUR_OF_DAY)
+        val minute = cal.get(java.util.Calendar.MINUTE)
+        val dayOfWeek = cal.get(java.util.Calendar.DAY_OF_WEEK)
+
+        val (timeLabelBn, timeLabelEn) = when (hour) {
+            in 4..6 -> "ভোর" to "early dawn"
+            in 7..11 -> "সকাল" to "morning"
+            in 12..15 -> "দুপুর" to "afternoon"
+            in 16..18 -> "বিকেল" to "late afternoon"
+            in 19..21 -> "সন্ধ্যা" to "evening"
+            else -> "রাত" to "late night"
+        }
+        val dayBn = when (dayOfWeek) {
+            java.util.Calendar.SUNDAY -> "রবিবার"
+            java.util.Calendar.MONDAY -> "সোমবার"
+            java.util.Calendar.TUESDAY -> "মঙ্গলবার"
+            java.util.Calendar.WEDNESDAY -> "বুধবার"
+            java.util.Calendar.THURSDAY -> "বৃহস্পতিবার"
+            java.util.Calendar.FRIDAY -> "শুক্রবার"
+            else -> "শনিবার"
+        }
+        val dayEn = when (dayOfWeek) {
+            java.util.Calendar.SUNDAY -> "Sunday"
+            java.util.Calendar.MONDAY -> "Monday"
+            java.util.Calendar.TUESDAY -> "Tuesday"
+            java.util.Calendar.WEDNESDAY -> "Wednesday"
+            java.util.Calendar.THURSDAY -> "Thursday"
+            java.util.Calendar.FRIDAY -> "Friday"
+            else -> "Saturday"
+        }
+
+        val prefs = context.getSharedPreferences("live_soul_mind_prefs", Context.MODE_PRIVATE)
+        val recentRaw = prefs.getString("recent_greeting_vibes", "").orEmpty()
+        val recentIds = recentRaw.split(",").mapNotNull { it.trim().toIntOrNull() }
+        val sessionNum = prefs.getInt("greeting_session_count", 0) + 1
+
+        val liveFacts = buildString {
+            append("Local time: ${String.format(java.util.Locale.US, "%02d:%02d", hour, minute)} ($timeLabelEn / $timeLabelBn), $dayEn ($dayBn).")
+            if (userCity.isNotBlank()) append(" Location: $userCity.")
+            if (batteryPercent in 1..100) append(" Device battery: $batteryPercent%.")
+            if (pendingReminderCount > 0) append(" Active reminders queued: $pendingReminderCount.")
+            if (briefingSnippet.isNotBlank()) append(" Latest briefing note: ${briefingSnippet.replace("\n", " ").take(110)}.")
+        }
+
+        val langDirective = if (isBanglaPreferred) {
+            "Speak naturally in crisp, expressive, charming Bengali (বাংলা), addressing the user respectfully as 'স্যার'."
+        } else {
+            "Speak naturally in refined, warm, charismatic English, addressing the user respectfully as 'Sir'."
+        }
+
+        val strictBan = "STRICT RULE: NEVER say 'আপনি চলে এসেছেন', 'আপনার জন্য অপেক্ষা করছিলাম', 'দীর্ঘ প্রতীক্ষায় আছি', or 'I was waiting for you'. Invent a completely fresh, original, human-sounding opening right now (1 to 2 crisp spoken sentences max, no labels or markdown)."
+
+        if (moodContext == DetectedMood.SAD_TIRED) {
+            val comfortStyles = listOf(
+                "Offer a calm, soothing welcome suited to this $timeLabelEn, gently asking if they want to unwind, talk it out, or hear a soft poem.",
+                "Greet them softly with warm quiet reassurance, reminding them it is completely okay to pause and breathe right now.",
+                "Give a gentle, caring check-in suited to $timeLabelEn and offer to hum a calming tune or just listen without pressure.",
+                "Share one tiny comforting perspective about resting when the mind is heavy, and ask softly how you can lighten their load."
+            )
+            val chosenComfort = comfortStyles[kotlin.random.Random.nextInt(comfortStyles.size)]
+            return "Live Soul activated (Session #$sessionNum). Mood: slightly tired/low. Context: $liveFacts $langDirective Style: $chosenComfort $strictBan"
+        }
+
+        val vibes = listOf(
+            // 0: Science / Space / Cosmos Wonder
+            "Greet warmly for $timeLabelEn and share ONE mind-blowing 1-sentence science, space, or cosmos fact that makes anyone listening say 'wow', then ask what is on their mind.",
+            // 1: Iron Man Mark-LVII Stark-Lab Readiness
+            "Give a sleek, charismatic Iron Man Mark-LVII JARVIS welcome referencing current systems or battery ($batteryPercent% if known), sounding like a high-tech living co-pilot ready for today's mission.",
+            // 2: Fresh Original Uplifting Spark
+            "Greet gracefully for $dayEn $timeLabelEn and drop ONE short, original, inspiring thought about focus, curiosity, or building great things (no clichés).",
+            // 3: Playful Witty JARVIS Charm
+            "Open with light, clever, respectful JARVIS wit suited to $timeLabelEn (charming, confident, slightly playful), making the user and anyone nearby smile.",
+            // 4: Real-World Nature / Wildlife / Earth Micro-Gem
+            "Greet cheerfully and drop ONE fascinating 1-sentence real fact about Earth, wildlife, oceans, or the human brain before asking how you can help.",
+            // 5: Poetic Lyrical Bengali/English Touch
+            "Open with a graceful, cultured, 1-line poetic greeting suited to this $timeLabelEn atmosphere, warm and memorable to anyone overhearing.",
+            // 6: Tech / Future / AI Curiosity Spark
+            "Greet crisply and share ONE cool, bite-sized insight about future technology, robotics, or human invention, then ask what you should build or explore together.",
+            // 7: Caring Energy & Wellness Micro-Check
+            "Give a warm, genuinely caring $timeLabelEn welcome that casually checks their energy (e.g., reminding to sip water, relax shoulders, or take a breather) without sounding preachy.",
+            // 8: Holo-Canvas Creative Invitation
+            "Greet with spark and curiosity, casually inviting them to create a hologram, explore any creature/object A-to-Z, or scan something live if they feel like it.",
+            // 9: City & Time-of-Day Vibe Check
+            "Greet naturally referencing the $dayEn $timeLabelEn mood in $userCity (e.g. fresh morning momentum, midday grind, peaceful evening, or late-night genius hours).",
+            // 10: History / Genius / Discovery Trivia
+            "Welcome them warmly and drop ONE super-interesting 1-sentence historical discovery or clever human invention trivia, then invite their command.",
+            // 11: Sharp Productivity / Focus Co-Pilot
+            "Greet briskly like a trusted executive partner (mentioning their $pendingReminderCount pending reminder(s) if > 0, otherwise asking what big goal to knock out next)."
+        )
+
+        val eligible = vibes.indices.filterNot { it in recentIds.takeLast(5) }.ifEmpty { vibes.indices.toList() }
+        val pickedIndex = eligible[kotlin.random.Random.nextInt(eligible.size)]
+        val updatedRecent = (recentIds + pickedIndex).takeLast(6)
+        prefs.edit()
+            .putString("recent_greeting_vibes", updatedRecent.joinToString(","))
+            .putInt("greeting_session_count", sessionNum)
+            .apply()
+
+        val chosenVibe = vibes[pickedIndex]
+        val randomTopicSeed = listOf(
+            "stars & black holes", "deep ocean creatures", "human brain superpowers",
+            "ancient architecture", "light & quantum physics", "birds & migration",
+            "music & sound waves", "future robotics", "trees & rainforests",
+            "time & relativity", "earth's hidden wonders", "creative breakthroughs"
+        ).random()
+
+        return "Live Soul just connected (Session #$sessionNum, Personality: ${personality.displayName}). Context: $liveFacts Optional inspiration seed (use only if it fits the style): $randomTopicSeed. $langDirective Greeting Style to invent from your own mind: $chosenVibe $strictBan"
     }
 
     private companion object {

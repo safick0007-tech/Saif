@@ -2,10 +2,13 @@ package com.example.ui.components
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Matrix
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
@@ -40,6 +43,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -56,8 +60,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.Cameraswitch
+import androidx.compose.material.icons.filled.CenterFocusStrong
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -106,8 +114,10 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.core.holocanvas.HoloCameraFacing
 import com.example.core.holocanvas.HoloCanvasMode
 import com.example.core.holocanvas.HoloCanvasUiState
+import com.example.core.holocanvas.HoloEntityDetails
 import com.example.core.holocanvas.HoloFormulaBoard
 import com.example.core.holocanvas.HoloStyle
 import com.example.ui.theme.ArcCyan
@@ -120,6 +130,8 @@ import com.example.ui.theme.HudTextPrimary
 import com.example.ui.theme.HudTextSecondary
 import com.example.ui.theme.JarvisGoldBright
 import kotlinx.coroutines.delay
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.sin
 
 private val HoloNeonCyan = Color(0xFF00E5FF)
@@ -434,9 +446,12 @@ fun HoloCanvasOverlay(
                             }
                         }
                 ) {
-                    // Live Back-Camera AR Background when AR Camera is ON
+                    // Live Back/Front Camera AR Background when AR Camera is ON
                     if (state.isArCameraEnabled) {
-                        HoloArBackCameraPreview(modifier = Modifier.fillMaxSize())
+                        HoloArCameraPreview(
+                            facing = state.cameraFacing,
+                            modifier = Modifier.fillMaxSize()
+                        )
                         // Subtle dark cyan tint scrim for futuristic AR contrast
                         Box(
                             modifier = Modifier
@@ -917,8 +932,13 @@ fun HoloCanvasOverlay(
 fun InlineHoloCanvasStage(
     state: HoloCanvasUiState,
     onSubmitPromptOrEdit: (String) -> Unit,
+    onSilentVoiceClick: () -> Unit = {},
     onSelectStyle: (HoloStyle) -> Unit,
     onToggleArCamera: (Boolean) -> Unit,
+    onSwitchCameraFacing: () -> Unit = {},
+    onDetectCameraNow: () -> Unit = {},
+    onToggleDetailsExpanded: () -> Unit = {},
+    onCameraFrameCaptured: (Bitmap) -> Unit = {},
     onSpeakText: (String) -> Unit,
     onSaveToGallery: (activeFrameIndex: Int) -> Unit,
     onShareProjection: (activeFrameIndex: Int) -> Unit,
@@ -932,6 +952,7 @@ fun InlineHoloCanvasStage(
     val context = LocalContext.current
     val density = LocalDensity.current.density
 
+    var promptDraft by remember { mutableStateOf("") }
     var activeFrameIndex by remember(state.generationToken) { mutableIntStateOf(0) }
     var isPlayingStoryboard by remember(state.generationToken) { mutableStateOf(true) }
 
@@ -966,10 +987,53 @@ fun InlineHoloCanvasStage(
         }
     }
 
+    var hasCameraPerm by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED
+        )
+    }
     val cameraPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
-        if (granted) onToggleArCamera(true)
+        hasCameraPerm = granted
+        if (granted) {
+            onToggleArCamera(true)
+        } else {
+            onToggleArCamera(false)
+        }
+    }
+
+    // Automatically request CAMERA permission when AR Camera is opened via voice ("ক্যামেরাটা অন করো" / "এটার নাম কি?")
+    LaunchedEffect(state.isArCameraEnabled) {
+        if (state.isArCameraEnabled) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.CAMERA
+            ) == PackageManager.PERMISSION_GRANTED
+            hasCameraPerm = granted
+            if (!granted) {
+                cameraPermLauncher.launch(Manifest.permission.CAMERA)
+            }
+        }
+    }
+
+    val micPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) onSilentVoiceClick()
+    }
+
+    fun triggerSilentMic() {
+        val hasMic = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasMic) {
+            onSilentVoiceClick()
+        } else {
+            micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
     }
 
     val infiniteTransition = rememberInfiniteTransition(label = "inline_holo_fx")
@@ -1047,17 +1111,22 @@ fun InlineHoloCanvasStage(
                     Spacer(Modifier.width(5.dp))
                     Text(
                         text = when {
+                            state.isScanningCamera -> "SCANNING OBJECT..."
                             state.isLoading -> state.loadingStatus.ifBlank { "PROJECTING..." }
+                            state.mode == HoloCanvasMode.LIVE_CAMERA_SCAN || state.isArCameraEnabled -> {
+                                val lens = if (state.cameraFacing == HoloCameraFacing.FRONT) "FRONT" else "BACK"
+                                "LIVE AR • $lens"
+                            }
                             state.mode == HoloCanvasMode.FORMULA_BOARD -> "FORMULA BOARD"
                             state.mode == HoloCanvasMode.MOTION_STORYBOARD -> "STORYBOARD (${state.frames.size})"
                             state.frames.isNotEmpty() -> state.selectedStyle.label.uppercase()
                             else -> "HOLO-CANVAS ARMED"
                         },
                         style = MaterialTheme.typography.labelSmall.copy(
-                            color = HoloNeonCyan,
+                            color = if (state.isScanningCamera) HudEmerald else HoloNeonCyan,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.7.sp,
+                            letterSpacing = 0.6.sp,
                             fontSize = 10.sp
                         ),
                         maxLines = 1,
@@ -1069,6 +1138,59 @@ fun InlineHoloCanvasStage(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
+                    // Instant Detect Button when Live AR Camera is ON
+                    if (state.isArCameraEnabled) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (state.isScanningCamera) HudEmerald.copy(alpha = 0.35f) else HudEmerald.copy(alpha = 0.18f),
+                            border = BorderStroke(1.dp, HudEmerald),
+                            modifier = Modifier
+                                .testTag("inline_holo_detect_now")
+                                .clickable(enabled = !state.isScanningCamera) { onDetectCameraNow() }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.CenterFocusStrong,
+                                    contentDescription = "Detect object in camera",
+                                    tint = HudEmerald,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Spacer(Modifier.width(3.dp))
+                                Text(
+                                    text = if (state.isScanningCamera) "স্ক্যান..." else "ডিটেক্ট",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        color = HudEmerald,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 9.5.sp
+                                    )
+                                )
+                            }
+                        }
+
+                        // Front / Back Camera Flip Button
+                        Surface(
+                            shape = CircleShape,
+                            color = HoloNeonCyan.copy(alpha = 0.18f),
+                            border = BorderStroke(1.dp, HoloNeonCyan.copy(alpha = 0.85f)),
+                            modifier = Modifier
+                                .size(28.dp)
+                                .testTag("inline_holo_camera_flip")
+                                .clickable { onSwitchCameraFacing() }
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Default.Cameraswitch,
+                                    contentDescription = "Switch Front and Back Camera",
+                                    tint = HoloNeonCyan,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                        }
+                    }
+
                     // Compact AR Camera chip
                     Surface(
                         shape = RoundedCornerShape(12.dp),
@@ -1087,6 +1209,7 @@ fun InlineHoloCanvasStage(
                                         context,
                                         Manifest.permission.CAMERA
                                     ) == PackageManager.PERMISSION_GRANTED
+                                    hasCameraPerm = hasCam
                                     if (hasCam) onToggleArCamera(true) else cameraPermLauncher.launch(Manifest.permission.CAMERA)
                                 }
                             }
@@ -1185,8 +1308,8 @@ fun InlineHoloCanvasStage(
                 }
             }
 
-            // 2. COMPACT STYLE CHIPS ROW (when not on Formula Whiteboard)
-            if (state.mode != HoloCanvasMode.FORMULA_BOARD) {
+            // 2. COMPACT STYLE CHIPS ROW (when not on Formula Whiteboard or Pure Live Camera Scan)
+            if (state.mode != HoloCanvasMode.FORMULA_BOARD && state.mode != HoloCanvasMode.LIVE_CAMERA_SCAN) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1257,12 +1380,16 @@ fun InlineHoloCanvasStage(
                         }
                     }
             ) {
-                if (state.isArCameraEnabled) {
-                    HoloArBackCameraPreview(modifier = Modifier.fillMaxSize())
+                if (state.isArCameraEnabled && hasCameraPerm) {
+                    HoloArCameraPreview(
+                        facing = state.cameraFacing,
+                        onLatestFrameCaptured = onCameraFrameCaptured,
+                        modifier = Modifier.fillMaxSize()
+                    )
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .background(Color(0x28001A2B))
+                            .background(Color(0x22001A2B))
                     )
                 }
 
@@ -1377,28 +1504,107 @@ fun InlineHoloCanvasStage(
                         state.errorMessage != null -> {
                             Column(
                                 horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.Center,
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
                                 modifier = Modifier.padding(16.dp)
                             ) {
                                 Text(
                                     text = state.errorMessage,
                                     style = MaterialTheme.typography.bodySmall.copy(color = HudCrimsonAlert)
                                 )
+                                if (state.currentPrompt.isNotBlank()) {
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = HoloNeonCyan.copy(alpha = 0.18f),
+                                        border = BorderStroke(1.dp, HoloNeonCyan),
+                                        modifier = Modifier
+                                            .testTag("inline_holo_retry_button")
+                                            .clickable { onSubmitPromptOrEdit(state.currentPrompt) }
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Refresh,
+                                                contentDescription = "Retry generating hologram",
+                                                tint = HoloNeonCyan,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                            Spacer(Modifier.width(5.dp))
+                                            Text(
+                                                text = "আবার চেষ্টা করুন",
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    color = HoloNeonCyan,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        state.isArCameraEnabled && state.frames.isEmpty() && state.formulaBoard == null -> {
+                            // Live AR Camera viewfinder mode: show clean target focus & prompt hint
+                            if (state.isScanningCamera) {
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = Color(0xCC031A26),
+                                    border = BorderStroke(1.2.dp, HudEmerald)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        CircularProgressIndicator(
+                                            color = HudEmerald,
+                                            strokeWidth = 2.2.dp,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Text(
+                                            text = "অবজেক্ট ডিটেক্ট করা হচ্ছে...",
+                                            style = MaterialTheme.typography.labelMedium.copy(
+                                                color = Color(0xFFD2FFEE),
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        )
+                                    }
+                                }
+                            } else if (state.entityDetails == null) {
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = Color(0xAA031222),
+                                    border = BorderStroke(1.dp, HoloNeonCyan.copy(alpha = 0.65f)),
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .padding(bottom = 12.dp, start = 12.dp, end = 12.dp)
+                                        .clickable { onDetectCameraNow() }
+                                ) {
+                                    Text(
+                                        text = "বলুন 'ওটাকে ডিটেক্ট কর' অথবা 'ডিটেক্ট' ট্যাপ করুন",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            color = ArcCyanBright,
+                                            fontWeight = FontWeight.SemiBold
+                                        ),
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                                    )
+                                }
                             }
                         }
 
                         else -> {
-                            // Armed standby holographic reticle ready for live voice or text commands
+                            // Armed standby holographic reticle ready for A-to-Z creatures, objects, formulas & AR Vision
                             Column(
                                 horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(7.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                                    .padding(horizontal = 12.dp, vertical = 8.dp)
                             ) {
                                 Box(
                                     modifier = Modifier
-                                        .size(54.dp)
+                                        .size(50.dp)
                                         .clip(CircleShape)
                                         .background(HoloNeonCyan.copy(alpha = 0.12f * reticlePulse))
                                         .border(1.4.dp, HoloNeonCyan.copy(alpha = reticlePulse), CircleShape),
@@ -1408,11 +1614,11 @@ fun InlineHoloCanvasStage(
                                         imageVector = Icons.Default.AutoAwesome,
                                         contentDescription = "Holo-Canvas Armed",
                                         tint = HoloNeonCyan,
-                                        modifier = Modifier.size(26.dp)
+                                        modifier = Modifier.size(24.dp)
                                     )
                                 }
                                 Text(
-                                    text = "HOLO-CANVAS ARMED • SPEAK OR TYPE",
+                                    text = "HOLO-CANVAS ARMED • A TO Z",
                                     style = MaterialTheme.typography.labelMedium.copy(
                                         color = HoloNeonCyan,
                                         fontFamily = FontFamily.Monospace,
@@ -1421,7 +1627,7 @@ fun InlineHoloCanvasStage(
                                     )
                                 )
                                 Text(
-                                    text = "Say or type a formula, 3D statue, or moving forest scene",
+                                    text = "যেকোনো প্রাণী, পাখি, বস্তুর নাম বলুন বা AR ক্যামেরায় ডিটেক্ট করুন",
                                     style = MaterialTheme.typography.labelSmall.copy(color = HudTextSecondary),
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
@@ -1432,9 +1638,27 @@ fun InlineHoloCanvasStage(
                                         .horizontalScroll(rememberScrollState()),
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = HudEmerald.copy(alpha = 0.16f),
+                                        border = BorderStroke(1.dp, HudEmerald.copy(alpha = 0.7f)),
+                                        modifier = Modifier.clickable {
+                                            onSubmitPromptOrEdit("ব্যাক ক্যামেরা অন করে ওটাকে ডিটেক্ট কর")
+                                        }
+                                    ) {
+                                        Text(
+                                            text = "◎ AR ক্যামেরা ডিটেক্ট",
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                color = HudEmerald,
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 10.5.sp
+                                            ),
+                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
+                                        )
+                                    }
                                     val quickDemos = listOf(
+                                        "রয়্যাল বেঙ্গল টাইগার" to "রয়্যাল বেঙ্গল টাইগার",
                                         "a²+b² সূত্র" to "a^2 + b^2 এর সূত্র দেখাও",
-                                        "বাঘের মূর্তি" to "একটা বাঘের মূর্তি দেখাও",
                                         "বাঘ ও নদী" to "একটা বাঘ জঙ্গলের দিকে ছুটছে আর নদীতে জল খাচ্ছে"
                                     )
                                     quickDemos.forEach { (chipLabel, fullPrompt) ->
@@ -1476,14 +1700,15 @@ fun InlineHoloCanvasStage(
                         )
                         ly += lineStep
                     }
-                    val sweepFraction = if (state.isLoading) particlePhase else scanReveal.value
-                    if (state.isLoading || (hasExportableContent && sweepFraction < 0.99f)) {
+                    val sweepFraction = if (state.isLoading || state.isScanningCamera) particlePhase else scanReveal.value
+                    if (state.isLoading || state.isScanningCamera || (hasExportableContent && sweepFraction < 0.99f)) {
+                        val beamColor = if (state.isScanningCamera) HudEmerald else HoloNeonCyan
                         val beamY = h * sweepFraction
                         drawRect(
                             brush = Brush.verticalGradient(
                                 colors = listOf(
                                     Color.Transparent,
-                                    HoloNeonCyan.copy(alpha = 0.34f),
+                                    beamColor.copy(alpha = 0.34f),
                                     Color.Transparent
                                 ),
                                 startY = (beamY - 22f).coerceAtLeast(0f),
@@ -1493,11 +1718,28 @@ fun InlineHoloCanvasStage(
                             size = androidx.compose.ui.geometry.Size(w, 44f)
                         )
                         drawLine(
-                            color = HoloNeonCyan.copy(alpha = 0.85f),
+                            color = beamColor.copy(alpha = 0.85f),
                             start = Offset(0f, beamY),
                             end = Offset(w, beamY),
                             strokeWidth = 2f
                         )
+                    }
+                    // Futuristic AR Target Crosshair Reticle when Live AR Camera is ON
+                    if (state.isArCameraEnabled) {
+                        val cx = w / 2f
+                        val cy = h * 0.44f
+                        val radius = (minOf(w, h) * 0.17f) * (0.94f + 0.08f * reticlePulse)
+                        val reticleColor = if (state.isScanningCamera) HudEmerald else HoloNeonCyan
+                        drawCircle(
+                            color = reticleColor.copy(alpha = 0.55f),
+                            radius = radius,
+                            center = Offset(cx, cy),
+                            style = androidx.compose.ui.graphics.drawscope.Stroke(width = 2.2f)
+                        )
+                        drawLine(reticleColor.copy(alpha = 0.8f), Offset(cx - radius - 14f, cy), Offset(cx - radius + 8f, cy), 2f)
+                        drawLine(reticleColor.copy(alpha = 0.8f), Offset(cx + radius - 8f, cy), Offset(cx + radius + 14f, cy), 2f)
+                        drawLine(reticleColor.copy(alpha = 0.8f), Offset(cx, cy - radius - 14f), Offset(cx, cy - radius + 8f), 2f)
+                        drawLine(reticleColor.copy(alpha = 0.8f), Offset(cx, cy + radius - 8f), Offset(cx, cy + radius + 14f), 2f)
                     }
                     for (i in 0 until 14) {
                         val seedX = ((i * 73 + 19) % 100) / 100f
@@ -1606,6 +1848,158 @@ fun InlineHoloCanvasStage(
                                 )
                             )
                         }
+                    }
+                }
+
+                // Live Silent Mic Listening Indicator Pill (top-center inside stage)
+                if (state.isVoiceListening) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = Color(0xE0031E18),
+                        border = BorderStroke(1.dp, HudEmerald),
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 8.dp, start = 12.dp, end = 12.dp)
+                            .testTag("inline_holo_listening_badge")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(HudEmerald.copy(alpha = reticlePulse))
+                            )
+                            Text(
+                                text = state.voicePartialText.ifBlank { "শুনছি... নাম বা ডিটেক্ট বলুন" },
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    color = Color(0xFFD2FFEE),
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 11.sp
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                // Universal A-to-Z Holo-Dossier Overlay (for ANY projected creature/object OR Live AR Camera detection)
+                state.entityDetails?.let { details ->
+                    HoloEntityDetailsOverlay(
+                        details = details,
+                        expanded = state.isDetailsExpanded,
+                        onToggleExpand = onToggleDetailsExpanded,
+                        onReplayVoice = { onSpeakText(details.spokenSummary) },
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 7.dp)
+                    )
+                }
+            }
+
+            // 4. DEDICATED HOLO-CANVAS CHAT BOX & 100% SILENT MIC BAR
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                val micActive = state.isVoiceListening
+                Surface(
+                    shape = CircleShape,
+                    color = if (micActive) HudEmerald.copy(alpha = 0.28f) else HoloNeonCyan.copy(alpha = 0.16f),
+                    border = BorderStroke(
+                        width = if (micActive) 1.6.dp else 1.dp,
+                        color = if (micActive) HudEmerald else HoloNeonCyan
+                    ),
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("inline_holo_mic_button")
+                        .clickable(enabled = !state.isLoading) { triggerSilentMic() }
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Default.Mic,
+                            contentDescription = if (micActive) "Stop silent voice input" else "Silent voice prompt for Holo-Canvas",
+                            tint = if (micActive) HudEmerald else HoloNeonCyan,
+                            modifier = Modifier.size(21.dp)
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = promptDraft,
+                    onValueChange = { promptDraft = it },
+                    placeholder = {
+                        Text(
+                            text = if (micActive) {
+                                state.voicePartialText.ifBlank { "শুনছি... (নিঃশব্দ মাইক)" }
+                            } else if (state.frames.isNotEmpty()) {
+                                "নতুন ছবি বা এডিট লিখুন..."
+                            } else {
+                                "ছবির কথা লিখুন বা মাইকে বলুন..."
+                            },
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                color = if (micActive) HudEmerald else HudTextMuted,
+                                fontSize = 12.sp
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.bodySmall.copy(
+                        color = HudTextPrimary,
+                        fontSize = 12.5.sp
+                    ),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = HoloNeonCyan,
+                        unfocusedBorderColor = HoloNeonCyan.copy(alpha = 0.4f),
+                        focusedContainerColor = HudDeepSpace.copy(alpha = 0.88f),
+                        unfocusedContainerColor = HudDeepSpace.copy(alpha = 0.72f),
+                        cursorColor = HoloNeonCyan
+                    ),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                    keyboardActions = KeyboardActions(
+                        onSend = {
+                            val clean = promptDraft.trim()
+                            if (clean.isNotBlank() && !state.isLoading) {
+                                promptDraft = ""
+                                onSubmitPromptOrEdit(clean)
+                            }
+                        }
+                    ),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("inline_holo_prompt_input")
+                )
+
+                Surface(
+                    shape = CircleShape,
+                    color = if (promptDraft.isNotBlank() && !state.isLoading) HoloNeonCyan else HoloNeonCyan.copy(alpha = 0.35f),
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("inline_holo_send_button")
+                        .clickable(enabled = promptDraft.isNotBlank() && !state.isLoading) {
+                            val clean = promptDraft.trim()
+                            if (clean.isNotBlank()) {
+                                promptDraft = ""
+                                onSubmitPromptOrEdit(clean)
+                            }
+                        }
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Send,
+                            contentDescription = "Generate image on Holo-Canvas",
+                            tint = HudDeepSpace,
+                            modifier = Modifier.size(19.dp)
+                        )
                     }
                 }
             }
@@ -1781,7 +2175,195 @@ private fun HoloCanvasEmptyStarter(
 }
 
 @Composable
-private fun HoloArBackCameraPreview(
+private fun HoloEntityDetailsOverlay(
+    details: HoloEntityDetails,
+    expanded: Boolean,
+    onToggleExpand: () -> Unit,
+    onReplayVoice: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val accent = if (details.fromLiveCamera) HudEmerald else HoloNeonCyan
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = Color(0xDF03101E),
+        border = BorderStroke(1.1.dp, accent.copy(alpha = 0.78f)),
+        modifier = modifier.testTag("holo_entity_details_card")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 7.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Text(
+                            text = details.title,
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.5.sp
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = accent.copy(alpha = 0.18f),
+                            border = BorderStroke(0.8.dp, accent.copy(alpha = 0.6f))
+                        ) {
+                            Text(
+                                text = details.category,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    color = accent,
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = accent.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, accent.copy(alpha = 0.7f)),
+                        modifier = Modifier
+                            .size(28.dp)
+                            .testTag("holo_details_speak_button")
+                            .clickable { onReplayVoice() }
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Default.VolumeUp,
+                                contentDescription = "Speak A to Z details aloud",
+                                tint = accent,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
+                    }
+                    Surface(
+                        shape = CircleShape,
+                        color = HudDeepSpace.copy(alpha = 0.85f),
+                        border = BorderStroke(1.dp, accent.copy(alpha = 0.5f)),
+                        modifier = Modifier
+                            .size(28.dp)
+                            .testTag("holo_details_expand_toggle")
+                            .clickable { onToggleExpand() }
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = if (expanded) Icons.Default.ExpandMore else Icons.Default.ExpandLess,
+                                contentDescription = if (expanded) "Collapse details" else "Expand details",
+                                tint = HudTextPrimary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (expanded) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 165.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    if (details.shortDescription.isNotBlank()) {
+                        Text(
+                            text = details.shortDescription,
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                color = Color(0xFFE6FAFF),
+                                fontSize = 11.5.sp,
+                                lineHeight = 16.sp
+                            )
+                        )
+                    }
+                    if (details.features.isNotEmpty()) {
+                        Text(
+                            text = "বৈশিষ্ট্য / ফিচার:",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                color = accent,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 10.5.sp
+                            )
+                        )
+                        details.features.forEach { feat ->
+                            Text(
+                                text = "• $feat",
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    color = HudTextPrimary,
+                                    fontSize = 11.sp,
+                                    lineHeight = 15.sp
+                                )
+                            )
+                        }
+                    }
+                    if (details.usesOrHabitat.isNotBlank()) {
+                        Text(
+                            text = "ব্যবহার ও পরিচিতি:",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                color = JarvisGoldBright,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 10.5.sp
+                            )
+                        )
+                        Text(
+                            text = details.usesOrHabitat,
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                color = HudTextPrimary,
+                                fontSize = 11.sp,
+                                lineHeight = 15.5.sp
+                            )
+                        )
+                    }
+                    if (details.aToZFacts.isNotEmpty()) {
+                        Text(
+                            text = "A to Z তথ্য:",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                color = ArcCyanBright,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 10.5.sp
+                            )
+                        )
+                        details.aToZFacts.forEach { fact ->
+                            Text(
+                                text = "✦ $fact",
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    color = HudTextSecondary,
+                                    fontSize = 11.sp,
+                                    lineHeight = 15.sp
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HoloArCameraPreview(
+    facing: HoloCameraFacing = HoloCameraFacing.BACK,
+    onLatestFrameCaptured: (Bitmap) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -1793,10 +2375,13 @@ private fun HoloArBackCameraPreview(
         }
     }
 
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, facing) {
         val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
-        val executor = ContextCompat.getMainExecutor(context)
+        val mainExecutor = ContextCompat.getMainExecutor(context)
+        val analysisExecutor = Executors.newSingleThreadExecutor()
+        val lastFrameMs = AtomicLong(0L)
         var providerRef: ProcessCameraProvider? = null
+
         cameraProviderFuture.addListener(
             {
                 runCatching {
@@ -1805,18 +2390,66 @@ private fun HoloArBackCameraPreview(
                     val preview = Preview.Builder().build().also {
                         it.surfaceProvider = previewView.surfaceProvider
                     }
+                    val imageAnalysis = ImageAnalysis.Builder()
+                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                        .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                        .build()
+
+                    imageAnalysis.setAnalyzer(analysisExecutor) { imageProxy ->
+                        try {
+                            val now = System.currentTimeMillis()
+                            if (now - lastFrameMs.get() >= 450L) {
+                                lastFrameMs.set(now)
+                                val rawBmp = imageProxy.toBitmap()
+                                val rot = imageProxy.imageInfo.rotationDegrees
+                                val rotated = if (rot != 0) {
+                                    val m = Matrix().apply { postRotate(rot.toFloat()) }
+                                    Bitmap.createBitmap(rawBmp, 0, 0, rawBmp.width, rawBmp.height, m, true)
+                                } else {
+                                    rawBmp
+                                }
+                                val maxSide = 768
+                                val finalBmp = if (rotated.width > maxSide || rotated.height > maxSide) {
+                                    val ratio = maxSide.toFloat() / maxOf(rotated.width, rotated.height).toFloat()
+                                    Bitmap.createScaledBitmap(
+                                        rotated,
+                                        (rotated.width * ratio).toInt().coerceAtLeast(1),
+                                        (rotated.height * ratio).toInt().coerceAtLeast(1),
+                                        true
+                                    )
+                                } else {
+                                    rotated
+                                }
+                                onLatestFrameCaptured(finalBmp)
+                            }
+                        } catch (_: Throwable) {
+                            // Ignore transient frame conversion issues
+                        } finally {
+                            imageProxy.close()
+                        }
+                    }
+
+                    val selector = if (facing == HoloCameraFacing.FRONT) {
+                        CameraSelector.DEFAULT_FRONT_CAMERA
+                    } else {
+                        CameraSelector.DEFAULT_BACK_CAMERA
+                    }
+
                     provider.unbindAll()
                     provider.bindToLifecycle(
                         lifecycleOwner,
-                        CameraSelector.DEFAULT_BACK_CAMERA,
-                        preview
+                        selector,
+                        preview,
+                        imageAnalysis
                     )
                 }
             },
-            executor
+            mainExecutor
         )
+
         onDispose {
             runCatching { providerRef?.unbindAll() }
+            runCatching { analysisExecutor.shutdownNow() }
         }
     }
 

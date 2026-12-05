@@ -185,15 +185,18 @@ internal class DirectGeminiLiveSession private constructor(
                             }
                         )
                         if (includeRealtimeInputConfig) {
+                            put("inputAudioTranscription", JSONObject())
+                            put("outputAudioTranscription", JSONObject())
                             put(
                                 "realtimeInputConfig",
                                 JSONObject().put(
                                     "automaticActivityDetection",
                                     JSONObject().apply {
                                         put("disabled", false)
-                                        put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
+                                        put("startOfSpeechSensitivity", "START_SENSITIVITY_LOW")
                                         put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
-                                        put("silenceDurationMs", 500)
+                                        put("prefixPaddingMs", 120)
+                                        put("silenceDurationMs", 400)
                                     }
                                 )
                             )

@@ -80,6 +80,7 @@ import com.example.data.UndoActionType
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -246,6 +247,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     private val holoCanvasEngine = com.example.core.holocanvas.HoloCanvasEngine()
     private val voiceGateCalibrator = com.example.core.livesoul.VoiceGateCalibrator(appContext)
+    private val latestHoloCameraFrame = java.util.concurrent.atomic.AtomicReference<Bitmap?>(null)
+    @Volatile
+    private var latestHoloCameraFrameAtMs: Long = 0L
 
     private var activeAiJob: Job? = null
     private var hologramJob: Job? = null
@@ -379,11 +383,16 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     val detected = com.example.core.holocanvas.HoloCanvasEngine.detectHoloIntent(
                         rawPrompt = liveUserText,
                         isCanvasOpen = curCanvas.isOpen,
-                        hasExistingVisual = curCanvas.frames.isNotEmpty()
+                        hasExistingVisual = curCanvas.frames.isNotEmpty(),
+                        isArCameraEnabled = curCanvas.isArCameraEnabled,
+                        currentFacing = curCanvas.cameraFacing
                     )
                     if (detected != null) {
                         lastLiveSoulHoloTranscript = liveUserText
-                        handleHoloCanvasIntent(detected, speakResult = false)
+                        val isCameraVisionCmd = detected is com.example.core.holocanvas.HoloIntent.OpenCameraAndDetect ||
+                            detected is com.example.core.holocanvas.HoloIntent.DetectCameraNow ||
+                            detected is com.example.core.holocanvas.HoloIntent.SwitchCameraFacing
+                        handleHoloCanvasIntent(detected, speakResult = isCameraVisionCmd)
                     }
                 }
                 _hudState.update { state ->
@@ -456,6 +465,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             }.collect { (vState, levels, visAndPartial) ->
                 val soulState = liveSoulEngine.state.value
                 val liveSoulActivelyStreaming = soulState.isActive && soulState.status != LiveSoulStatus.PAUSED
+                val holoListeningNow = isAwaitingHoloCanvasVoiceEdit && vState == VoiceState.LISTENING
+                if (isAwaitingHoloCanvasVoiceEdit && vState == VoiceState.IDLE && _hudState.value.holoCanvas.isVoiceListening) {
+                    isAwaitingHoloCanvasVoiceEdit = false
+                }
                 if (liveSoulActivelyStreaming) return@collect
                 _hudState.update { state ->
                     state.copy(
@@ -464,8 +477,13 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                         visemeLevel = levels.second,
                         visemeShape = visAndPartial.first,
                         partialTranscript = visAndPartial.second,
+                        holoCanvas = state.holoCanvas.copy(
+                            isVoiceListening = holoListeningNow,
+                            voicePartialText = if (holoListeningNow) visAndPartial.second else ""
+                        ),
                         activeTaskLabel = when {
                             state.isAiThinking -> state.activeTaskLabel
+                            holoListeningNow -> "HOLO-CANVAS // SILENT MIC LISTENING"
                             vState == VoiceState.LISTENING -> "VOICE LINK ACTIVE // LISTENING"
                             vState == VoiceState.WAKE_STANDBY -> "HANDS-FREE // AWAITING '${settings.value.wakeWord.uppercase()}'"
                             vState == VoiceState.SPEAKING -> "VOICE OUTPUT // VISEME SYNC ACTIVE"
@@ -810,7 +828,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             moodContext = resolvedMood,
             directGeminiApiKey = currentSettings.geminiApiKey,
             personalityId = currentSettings.assistantPersonality,
-            silentAutoStart = silentAutoStart
+            silentAutoStart = silentAutoStart,
+            batteryPercent = _hudState.value.telemetry.batteryPercent,
+            pendingReminderCount = reminders.value.count { !it.isCompleted },
+            briefingSnippet = _hudState.value.proactiveWeatherSummary.take(140)
         )
 
         viewModelScope.launch {
@@ -1775,6 +1796,22 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
         viewModelScope.launch {
             repository.addMessage(MessageRole.USER, trimmed, InteractionMode.HUD)
+
+            // High-priority interceptor for Holo-Canvas Live AR Camera & Object Detection voice/text commands
+            // (checked BEFORE CommandRouter so "ক্যামেরাটা অন করো" or "এই জিনিসটার নাম কি?" opens Mark-LVII's
+            // own Holo-Canvas AR Vision Camera instead of launching the external system camera app!)
+            val preCanvas = _hudState.value.holoCanvas
+            val directHoloIntent = com.example.core.holocanvas.HoloCanvasEngine.detectDirectCameraOrHoloCommand(
+                rawPrompt = trimmed,
+                isCanvasOpen = preCanvas.isOpen,
+                isArCameraEnabled = preCanvas.isArCameraEnabled,
+                currentFacing = preCanvas.cameraFacing
+            )
+            if (directHoloIntent != null) {
+                handleHoloCanvasIntent(directHoloIntent, speakResult = true)
+                return@launch
+            }
+
             val enabledRoutines = repository.getEnabledRoutinesOnce()
             val enabledPlugins = repository.getEnabledPluginsOnce()
 
@@ -1901,7 +1938,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     val holoIntent = com.example.core.holocanvas.HoloCanvasEngine.detectHoloIntent(
                         rawPrompt = cmd.prompt,
                         isCanvasOpen = curCanvas.isOpen,
-                        hasExistingVisual = curCanvas.frames.isNotEmpty()
+                        hasExistingVisual = curCanvas.frames.isNotEmpty(),
+                        isArCameraEnabled = curCanvas.isArCameraEnabled,
+                        currentFacing = curCanvas.cameraFacing
                     )
                     if (activeHolo.isActive && activeHolo.bitmap != null && !activeHolo.isScanning) {
                         askHologramFollowUp(cmd.prompt)
@@ -4062,10 +4101,21 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             val detected = com.example.core.holocanvas.HoloCanvasEngine.detectHoloIntent(
                 rawPrompt = cleanTrailing,
                 isCanvasOpen = true,
-                hasExistingVisual = curCanvas.frames.isNotEmpty()
+                hasExistingVisual = curCanvas.frames.isNotEmpty(),
+                isArCameraEnabled = curCanvas.isArCameraEnabled,
+                currentFacing = curCanvas.cameraFacing
             )
             if (detected != null && detected !is com.example.core.holocanvas.HoloIntent.WakeAndReady) {
-                handleHoloCanvasIntent(detected, speakResult = false)
+                val shouldSpeak = detected is com.example.core.holocanvas.HoloIntent.OpenCameraAndDetect ||
+                    detected is com.example.core.holocanvas.HoloIntent.DetectCameraNow ||
+                    detected is com.example.core.holocanvas.HoloIntent.SwitchCameraFacing ||
+                    detected is com.example.core.holocanvas.HoloIntent.SingleProjection ||
+                    detected is com.example.core.holocanvas.HoloIntent.MotionStoryboard ||
+                    detected is com.example.core.holocanvas.HoloIntent.FormulaBoard
+                if (shouldSpeak) {
+                    pauseLiveSoulSilently("Paused while Holo-Canvas presents A-to-Z projection")
+                }
+                handleHoloCanvasIntent(detected, speakResult = shouldSpeak)
             }
         }
     }
@@ -4074,7 +4124,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         holoCanvasIdleJob?.cancel()
         holoCanvasIdleJob = viewModelScope.launch {
             while (true) {
-                delay(45_000L)
+                delay(90_000L)
                 val hud = _hudState.value
                 val canvas = hud.holoCanvas
                 if (!canvas.isOpen) break
@@ -4083,7 +4133,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     (soul.status == LiveSoulStatus.LISTENING ||
                         soul.status == LiveSoulStatus.SPEAKING ||
                         soul.status == LiveSoulStatus.CONNECTING)
-                if (!conversationActive && !canvas.isLoading && !canvas.isArCameraEnabled) {
+                if (!conversationActive && !canvas.isLoading && !canvas.isArCameraEnabled && !canvas.isVoiceListening) {
                     closeHoloCanvas()
                     break
                 }
@@ -4115,16 +4165,24 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         holoCanvasJob = null
         holoCanvasIdleJob?.cancel()
         holoCanvasIdleJob = null
-        isAwaitingHoloCanvasVoiceEdit = false
+        if (isAwaitingHoloCanvasVoiceEdit) {
+            isAwaitingHoloCanvasVoiceEdit = false
+            voiceEngine.stopListening()
+        }
         if (_hudState.value.holoCanvas.isArCameraEnabled) {
             setExternalVisionCameraBusy(false)
         }
+        latestHoloCameraFrame.set(null)
+        latestHoloCameraFrameAtMs = 0L
         _hudState.update {
             it.copy(
                 holoCanvas = it.holoCanvas.copy(
                     isOpen = false,
                     isLoading = false,
-                    isArCameraEnabled = false
+                    isArCameraEnabled = false,
+                    isScanningCamera = false,
+                    isVoiceListening = false,
+                    voicePartialText = ""
                 )
             )
         }
@@ -4132,34 +4190,143 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     fun toggleHoloCanvasArCamera(enabled: Boolean) {
         setExternalVisionCameraBusy(enabled)
+        if (!enabled) {
+            latestHoloCameraFrame.set(null)
+            latestHoloCameraFrameAtMs = 0L
+        }
         _hudState.update {
             it.copy(
-                holoCanvas = it.holoCanvas.copy(isArCameraEnabled = enabled)
+                holoCanvas = it.holoCanvas.copy(
+                    isArCameraEnabled = enabled,
+                    mode = if (enabled && it.holoCanvas.frames.isEmpty() && it.holoCanvas.formulaBoard == null) {
+                        com.example.core.holocanvas.HoloCanvasMode.LIVE_CAMERA_SCAN
+                    } else if (!enabled && it.holoCanvas.mode == com.example.core.holocanvas.HoloCanvasMode.LIVE_CAMERA_SCAN) {
+                        com.example.core.holocanvas.HoloCanvasMode.HOLO_IMAGE
+                    } else {
+                        it.holoCanvas.mode
+                    },
+                    isScanningCamera = if (!enabled) false else it.holoCanvas.isScanningCamera
+                )
             )
         }
         scheduleHoloCanvasIdleAutoReturn()
     }
 
+    fun onHoloLiveCameraFrame(bitmap: Bitmap) {
+        latestHoloCameraFrame.set(bitmap)
+        latestHoloCameraFrameAtMs = System.currentTimeMillis()
+    }
+
+    fun switchHoloCameraFacing() {
+        val currentFacing = _hudState.value.holoCanvas.cameraFacing
+        val nextFacing = if (currentFacing == com.example.core.holocanvas.HoloCameraFacing.BACK) {
+            com.example.core.holocanvas.HoloCameraFacing.FRONT
+        } else {
+            com.example.core.holocanvas.HoloCameraFacing.BACK
+        }
+        handleHoloCanvasIntent(
+            com.example.core.holocanvas.HoloIntent.SwitchCameraFacing(nextFacing),
+            speakResult = false
+        )
+    }
+
+    fun toggleHoloDetailsExpanded() {
+        _hudState.update {
+            it.copy(
+                holoCanvas = it.holoCanvas.copy(
+                    isDetailsExpanded = !it.holoCanvas.isDetailsExpanded
+                )
+            )
+        }
+    }
+
+    fun detectCurrentHoloCameraFrame(userQuestion: String = "") {
+        handleHoloCanvasIntent(
+            com.example.core.holocanvas.HoloIntent.DetectCameraNow(userQuestion),
+            speakResult = true
+        )
+    }
+
+    private suspend fun waitForFreshHoloCameraFrame(
+        minTimestampMs: Long,
+        maxWaitMs: Long
+    ): Bitmap? {
+        val deadline = System.currentTimeMillis() + maxWaitMs
+        while (System.currentTimeMillis() < deadline) {
+            val bmp = latestHoloCameraFrame.get()
+            if (bmp != null && latestHoloCameraFrameAtMs >= minTimestampMs) {
+                return bmp
+            }
+            delay(120L)
+        }
+        return latestHoloCameraFrame.get()
+    }
+
+    /**
+     * Toggles the 100% silent microphone inside Inline Holo-Canvas (ZERO beep/sound).
+     * Whatever the user says is automatically turned into an exact Holo-Canvas image, A-to-Z explanation, or camera detection!
+     */
+    fun toggleHoloCanvasSilentVoice() {
+        if (isAwaitingHoloCanvasVoiceEdit || _hudState.value.holoCanvas.isVoiceListening) {
+            isAwaitingHoloCanvasVoiceEdit = false
+            voiceEngine.stopListening()
+            _hudState.update {
+                it.copy(
+                    holoCanvas = it.holoCanvas.copy(
+                        isVoiceListening = false,
+                        voicePartialText = ""
+                    )
+                )
+            }
+            return
+        }
+        startHoloCanvasVoiceEdit()
+    }
+
     fun startHoloCanvasVoiceEdit() {
         com.example.core.voice.JarvisWakeWordService.pauseMic(appContext)
-        pauseLiveSoulSilently("Paused for Holo-Canvas voice edit")
+        pauseLiveSoulSilently("Paused for Holo-Canvas silent mic")
         isAwaitingHoloCanvasVoiceEdit = true
-        voiceEngine.startOneShotListening()
-        showToast("Speak your Holo-Canvas edit or prompt now...")
+        _hudState.update {
+            it.copy(
+                holoCanvas = it.holoCanvas.copy(
+                    isOpen = true,
+                    isVoiceListening = true,
+                    voicePartialText = "",
+                    errorMessage = null
+                )
+            )
+        }
+        scheduleHoloCanvasIdleAutoReturn()
+        voiceEngine.startOneShotListening(silentMode = true)
     }
 
     fun submitHoloCanvasPrompt(rawPrompt: String) {
         val clean = rawPrompt.trim()
         if (clean.isBlank()) return
+        isAwaitingHoloCanvasVoiceEdit = false
+        _hudState.update {
+            it.copy(
+                holoCanvas = it.holoCanvas.copy(
+                    isVoiceListening = false,
+                    voicePartialText = ""
+                )
+            )
+        }
         val curCanvas = _hudState.value.holoCanvas
-        val intent = com.example.core.holocanvas.HoloCanvasEngine.detectHoloIntent(
+        val detected = com.example.core.holocanvas.HoloCanvasEngine.detectHoloIntent(
             rawPrompt = clean,
             isCanvasOpen = true,
-            hasExistingVisual = curCanvas.frames.isNotEmpty()
-        ) ?: if (curCanvas.frames.isNotEmpty() && curCanvas.mode != com.example.core.holocanvas.HoloCanvasMode.FORMULA_BOARD) {
-            com.example.core.holocanvas.HoloIntent.EditCurrentProjection(clean)
-        } else {
-            com.example.core.holocanvas.HoloIntent.SingleProjection(clean)
+            hasExistingVisual = curCanvas.frames.isNotEmpty(),
+            isArCameraEnabled = curCanvas.isArCameraEnabled,
+            currentFacing = curCanvas.cameraFacing
+        )
+        // Inside Holo-Canvas, EVERY typed or spoken creature/bird/object/material prompt projects a fresh hologram
+        // AND generates complete A-to-Z details unless it matched CloseCanvas, Camera/Detect, FormulaBoard, Storyboard, or Edit!
+        val intent = when (detected) {
+            null, is com.example.core.holocanvas.HoloIntent.WakeAndReady ->
+                com.example.core.holocanvas.HoloIntent.SingleProjection(clean)
+            else -> detected
         }
         handleHoloCanvasIntent(intent, speakResult = true)
     }
@@ -4319,6 +4486,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
                 is com.example.core.holocanvas.HoloIntent.SingleProjection -> {
                     val activeStyle = intent.preferredStyle ?: _hudState.value.holoCanvas.selectedStyle
+                    _selectedTab.value = JarvisTab.HUD
                     _hudState.update {
                         it.copy(
                             holoCanvas = it.holoCanvas.copy(
@@ -4327,25 +4495,80 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                                 selectedStyle = activeStyle,
                                 currentPrompt = intent.prompt,
                                 baseVisualPrompt = intent.prompt,
+                                entityDetails = null,
+                                isDetailsExpanded = true,
+                                isScanningCamera = false,
                                 isLoading = true,
-                                loadingStatus = "PROJECTING ${activeStyle.label.uppercase()}...",
+                                loadingStatus = "PROJECTING ${activeStyle.label.uppercase()} + A-Z...",
                                 errorMessage = null
                             )
                         )
                     }
                     try {
-                        val enPrompt = holoCanvasEngine.translateVisualPromptToEnglish(
-                            rawPrompt = intent.prompt,
-                            settings = curSettings
-                        )
-                        val bitmap = holoCanvasEngine.generateHologramBitmap(
-                            apiKey = geminiKey,
-                            englishScenePrompt = enPrompt,
-                            style = activeStyle
-                        )
+                        // Launch Universal A-to-Z Encyclopedia & Hologram Projection in parallel!
+                        val detailsDeferred = async {
+                            runCatching {
+                                holoCanvasEngine.generateEntityDetails(
+                                    subjectPrompt = intent.prompt,
+                                    settings = curSettings,
+                                    explicitGeminiKey = geminiKey
+                                )
+                            }.getOrNull()
+                        }
+                        val visualDeferred = async {
+                            val enPrompt = holoCanvasEngine.translateVisualPromptToEnglish(
+                                rawPrompt = intent.prompt,
+                                settings = curSettings
+                            )
+                            val bmp = holoCanvasEngine.generateHologramBitmap(
+                                apiKey = geminiKey,
+                                englishScenePrompt = enPrompt,
+                                style = activeStyle
+                            )
+                            enPrompt to bmp
+                        }
+
+                        // Step A (~1s): Show A-to-Z Details & speak immediately without waiting for image finish!
+                        val details = detailsDeferred.await()
+                        if (details != null) {
+                            _hudState.update {
+                                it.copy(
+                                    holoCanvas = it.holoCanvas.copy(
+                                        entityDetails = details,
+                                        isDetailsExpanded = true
+                                    ),
+                                    spokenCaptionText = details.spokenSummary,
+                                    captionUpdatedAtMs = System.currentTimeMillis()
+                                )
+                            }
+                            val dossierText = buildString {
+                                append("${details.title} (${details.category})\n")
+                                if (details.shortDescription.isNotBlank()) append("${details.shortDescription}\n")
+                                if (details.features.isNotEmpty()) {
+                                    append("বৈশিষ্ট্য: ${details.features.joinToString(", ")}\n")
+                                }
+                                if (details.usesOrHabitat.isNotBlank()) {
+                                    append("ব্যবহার/পরিচিতি: ${details.usesOrHabitat}\n")
+                                }
+                                if (details.aToZFacts.isNotEmpty()) {
+                                    append("A to Z: ${details.aToZFacts.joinToString(" • ")}")
+                                }
+                            }.trim()
+                            repository.addMessage(
+                                role = MessageRole.JARVIS,
+                                content = dossierText,
+                                mode = InteractionMode.HUD
+                            )
+                            if (speakResult) {
+                                viewModelScope.launch { voiceEngine.speak(details.spokenSummary) }
+                            }
+                        }
+
+                        // Step B: Render the Hologram image on Holo-Canvas
+                        val (enPrompt, bitmap) = visualDeferred.await()
                         val frame = com.example.core.holocanvas.HoloStoryboardFrame(
                             bitmap = bitmap,
-                            caption = intent.prompt,
+                            caption = details?.title?.ifBlank { intent.prompt } ?: intent.prompt,
                             scenePrompt = enPrompt
                         )
                         _hudState.update {
@@ -4362,11 +4585,11 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                                 )
                             )
                         }
-                        if (speakResult) {
+                        if (details == null && speakResult) {
                             val spoken = if (curSettings.languageMode != "EN") {
-                                "স্যার, আপনার অনুরোধ অনুযায়ী হলোগ্রাম প্রজেক্ট করা হয়েছে। আপনি চাইলে জুম, ঘোরানো বা ভয়েস দিয়ে পরিবর্তন করতে পারেন।"
+                                "স্যার, আপনার অনুরোধ অনুযায়ী হলোগ্রাম প্রজেক্ট করা হয়েছে।"
                             } else {
-                                "Your hologram projection is live on Holo-Canvas, Sir. You can pinch to zoom, tilt in 3D, or ask me to edit it."
+                                "Your hologram projection is live on Holo-Canvas, Sir."
                             }
                             viewModelScope.launch { voiceEngine.speak(spoken) }
                         }
@@ -4384,8 +4607,217 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
 
+                is com.example.core.holocanvas.HoloIntent.OpenCameraAndDetect -> {
+                    _selectedTab.value = JarvisTab.HUD
+                    if (intent.autoDetect) {
+                        pauseLiveSoulSilently("Paused for Live AR Object Detection")
+                    }
+                    setExternalVisionCameraBusy(true)
+                    latestHoloCameraFrame.set(null)
+                    val openStartMs = System.currentTimeMillis()
+                    _hudState.update {
+                        it.copy(
+                            holoCanvas = it.holoCanvas.copy(
+                                isOpen = true,
+                                mode = com.example.core.holocanvas.HoloCanvasMode.LIVE_CAMERA_SCAN,
+                                isArCameraEnabled = true,
+                                cameraFacing = intent.facing,
+                                frames = emptyList(),
+                                formulaBoard = null,
+                                entityDetails = null,
+                                isDetailsExpanded = true,
+                                isLoading = false,
+                                isScanningCamera = intent.autoDetect,
+                                currentPrompt = intent.userQuestion,
+                                errorMessage = null
+                            )
+                        )
+                    }
+
+                    if (intent.autoDetect) {
+                        try {
+                            val firstFrame = waitForFreshHoloCameraFrame(openStartMs, maxWaitMs = 4_500L)
+                            if (firstFrame == null) {
+                                _hudState.update {
+                                    it.copy(
+                                        holoCanvas = it.holoCanvas.copy(
+                                            isScanningCamera = false,
+                                            errorMessage = "ক্যামেরা পারমিশন দিয়ে আবার 'ডিটেক্ট' ট্যাপ করুন স্যার।"
+                                        )
+                                    )
+                                }
+                                return@launch
+                            }
+                            // Brief 450ms settle window so autofocus locks cleanly on the target object
+                            delay(450L)
+                            val sharpFrame = latestHoloCameraFrame.get() ?: firstFrame
+                            val detectedDetails = holoCanvasEngine.analyzeCameraFrame(
+                                bitmap = sharpFrame,
+                                userQuestion = intent.userQuestion,
+                                settings = curSettings,
+                                explicitGeminiKey = geminiKey
+                            )
+                            _hudState.update {
+                                it.copy(
+                                    holoCanvas = it.holoCanvas.copy(
+                                        isScanningCamera = false,
+                                        entityDetails = detectedDetails,
+                                        isDetailsExpanded = true,
+                                        errorMessage = null
+                                    ),
+                                    spokenCaptionText = detectedDetails.spokenSummary,
+                                    captionUpdatedAtMs = System.currentTimeMillis()
+                                )
+                            }
+                            val logSummary = buildString {
+                                append("[AR Vision] ${detectedDetails.title} (${detectedDetails.category})\n")
+                                if (detectedDetails.shortDescription.isNotBlank()) append("${detectedDetails.shortDescription}\n")
+                                if (detectedDetails.features.isNotEmpty()) append("বৈশিষ্ট্য: ${detectedDetails.features.joinToString(", ")}\n")
+                                if (detectedDetails.usesOrHabitat.isNotBlank()) append("ব্যবহার: ${detectedDetails.usesOrHabitat}")
+                            }.trim()
+                            repository.addMessage(MessageRole.JARVIS, logSummary, InteractionMode.HUD)
+                            if (speakResult) {
+                                viewModelScope.launch { voiceEngine.speak(detectedDetails.spokenSummary, forceSpeak = true) }
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            _hudState.update {
+                                it.copy(
+                                    holoCanvas = it.holoCanvas.copy(
+                                        isScanningCamera = false,
+                                        errorMessage = e.localizedMessage ?: "অবজেক্ট ডিটেক্ট করা যায়নি। আবার চেষ্টা করুন।"
+                                    )
+                                )
+                            }
+                        }
+                    } else if (speakResult) {
+                        val lensBn = if (intent.facing == com.example.core.holocanvas.HoloCameraFacing.FRONT) "ফ্রন্ট" else "ব্যাক"
+                        val spoken = if (curSettings.languageMode != "EN") {
+                            "স্যার, হলো-ক্যানভা $lensBn ক্যামেরা চালু করা হয়েছে। যেকোনো জিনিস দেখিয়ে বলুন ওটাকে ডিটেক্ট কর।"
+                        } else {
+                            "Sir, Holo-Canvas live camera is active. Point at any object and say detect this."
+                        }
+                        viewModelScope.launch { voiceEngine.speak(spoken) }
+                    }
+                }
+
+                is com.example.core.holocanvas.HoloIntent.SwitchCameraFacing -> {
+                    _selectedTab.value = JarvisTab.HUD
+                    setExternalVisionCameraBusy(true)
+                    latestHoloCameraFrame.set(null)
+                    latestHoloCameraFrameAtMs = 0L
+                    _hudState.update {
+                        it.copy(
+                            holoCanvas = it.holoCanvas.copy(
+                                isOpen = true,
+                                mode = com.example.core.holocanvas.HoloCanvasMode.LIVE_CAMERA_SCAN,
+                                isArCameraEnabled = true,
+                                cameraFacing = intent.facing,
+                                errorMessage = null
+                            )
+                        )
+                    }
+                    if (speakResult) {
+                        val spoken = if (intent.facing == com.example.core.holocanvas.HoloCameraFacing.FRONT) {
+                            if (curSettings.languageMode != "EN") "স্যার, ফ্রন্ট ক্যামেরা চালু করা হয়েছে।" else "Switched to front camera, Sir."
+                        } else {
+                            if (curSettings.languageMode != "EN") "স্যার, ব্যাক ক্যামেরা চালু করা হয়েছে।" else "Switched to back camera, Sir."
+                        }
+                        viewModelScope.launch { voiceEngine.speak(spoken) }
+                    }
+                }
+
+                is com.example.core.holocanvas.HoloIntent.DetectCameraNow -> {
+                    val cur = _hudState.value.holoCanvas
+                    if (!cur.isArCameraEnabled) {
+                        handleHoloCanvasIntent(
+                            com.example.core.holocanvas.HoloIntent.OpenCameraAndDetect(
+                                facing = cur.cameraFacing,
+                                autoDetect = true,
+                                userQuestion = intent.userQuestion
+                            ),
+                            speakResult = speakResult
+                        )
+                        return@launch
+                    }
+                    pauseLiveSoulSilently("Paused for Live AR Object Detection")
+                    _hudState.update {
+                        it.copy(
+                            holoCanvas = it.holoCanvas.copy(
+                                isOpen = true,
+                                mode = com.example.core.holocanvas.HoloCanvasMode.LIVE_CAMERA_SCAN,
+                                frames = emptyList(),
+                                formulaBoard = null,
+                                isScanningCamera = true,
+                                errorMessage = null
+                            )
+                        )
+                    }
+                    try {
+                        val now = System.currentTimeMillis()
+                        val cached = latestHoloCameraFrame.get()
+                        val targetFrame = if (cached != null && (now - latestHoloCameraFrameAtMs) <= 2_500L) {
+                            cached
+                        } else {
+                            waitForFreshHoloCameraFrame(now - 2_000L, maxWaitMs = 3_000L)
+                        }
+                        if (targetFrame == null) {
+                            _hudState.update {
+                                it.copy(
+                                    holoCanvas = it.holoCanvas.copy(
+                                        isScanningCamera = false,
+                                        errorMessage = "লাইভ ক্যামেরা ফ্রেম পাওয়া যায়নি। এক সেকেন্ড পর আবার চেষ্টা করুন স্যার।"
+                                    )
+                                )
+                            }
+                            return@launch
+                        }
+                        val detectedDetails = holoCanvasEngine.analyzeCameraFrame(
+                            bitmap = targetFrame,
+                            userQuestion = intent.userQuestion,
+                            settings = curSettings,
+                            explicitGeminiKey = geminiKey
+                        )
+                        _hudState.update {
+                            it.copy(
+                                holoCanvas = it.holoCanvas.copy(
+                                    isScanningCamera = false,
+                                    entityDetails = detectedDetails,
+                                    isDetailsExpanded = true,
+                                    errorMessage = null
+                                ),
+                                spokenCaptionText = detectedDetails.spokenSummary,
+                                captionUpdatedAtMs = System.currentTimeMillis()
+                            )
+                        }
+                        val logSummary = buildString {
+                            append("[AR Vision] ${detectedDetails.title} (${detectedDetails.category})\n")
+                            if (detectedDetails.shortDescription.isNotBlank()) append("${detectedDetails.shortDescription}\n")
+                            if (detectedDetails.features.isNotEmpty()) append("বৈশিষ্ট্য: ${detectedDetails.features.joinToString(", ")}\n")
+                            if (detectedDetails.usesOrHabitat.isNotBlank()) append("ব্যবহার: ${detectedDetails.usesOrHabitat}")
+                        }.trim()
+                        repository.addMessage(MessageRole.JARVIS, logSummary, InteractionMode.HUD)
+                        if (speakResult) {
+                            viewModelScope.launch { voiceEngine.speak(detectedDetails.spokenSummary, forceSpeak = true) }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        _hudState.update {
+                            it.copy(
+                                holoCanvas = it.holoCanvas.copy(
+                                    isScanningCamera = false,
+                                    errorMessage = e.localizedMessage ?: "অবজেক্ট ডিটেক্ট করা যায়নি। আবার চেষ্টা করুন।"
+                                )
+                            )
+                        }
+                    }
+                }
+
                 is com.example.core.holocanvas.HoloIntent.MotionStoryboard -> {
                     val activeStyle = intent.preferredStyle ?: _hudState.value.holoCanvas.selectedStyle
+                    _selectedTab.value = JarvisTab.HUD
                     _hudState.update {
                         it.copy(
                             holoCanvas = it.holoCanvas.copy(
@@ -4394,15 +4826,46 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                                 selectedStyle = activeStyle,
                                 currentPrompt = intent.prompt,
                                 baseVisualPrompt = intent.prompt,
+                                entityDetails = null,
+                                isDetailsExpanded = true,
+                                isScanningCamera = false,
                                 isLoading = true,
-                                loadingStatus = "PLANNING 3-SCENE MOTION STORYBOARD...",
+                                loadingStatus = "PLANNING 3-SCENE STORYBOARD + A-Z...",
                                 frames = emptyList(),
                                 errorMessage = null
                             )
                         )
                     }
                     try {
-                        val scenes = holoCanvasEngine.planStoryboardScenes(intent.prompt, curSettings)
+                        val detailsDeferred = async {
+                            runCatching {
+                                holoCanvasEngine.generateEntityDetails(
+                                    subjectPrompt = intent.prompt,
+                                    settings = curSettings,
+                                    explicitGeminiKey = geminiKey
+                                )
+                            }.getOrNull()
+                        }
+                        val scenesDeferred = async {
+                            holoCanvasEngine.planStoryboardScenes(intent.prompt, curSettings)
+                        }
+                        val details = detailsDeferred.await()
+                        if (details != null) {
+                            _hudState.update {
+                                it.copy(
+                                    holoCanvas = it.holoCanvas.copy(
+                                        entityDetails = details,
+                                        isDetailsExpanded = true
+                                    ),
+                                    spokenCaptionText = details.spokenSummary,
+                                    captionUpdatedAtMs = System.currentTimeMillis()
+                                )
+                            }
+                            if (speakResult) {
+                                viewModelScope.launch { voiceEngine.speak(details.spokenSummary) }
+                            }
+                        }
+                        val scenes = scenesDeferred.await()
                         val collected = mutableListOf<com.example.core.holocanvas.HoloStoryboardFrame>()
                         for ((idx, pair) in scenes.withIndex()) {
                             val (sceneEn, captionBn) = pair
@@ -4452,9 +4915,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                                 )
                             )
                         }
-                        if (speakResult) {
+                        if (details == null && speakResult) {
                             val spoken = if (curSettings.languageMode != "EN") {
-                                "স্যার, আপনার চলমান দৃশ্যের হলোগ্রাফিক স্টোরিবোর্ড তৈরি হয়ে গেছে। দেখুন দৃশ্যগুলো ধাপে ধাপে চলছে।"
+                                "স্যার, আপনার চলমান দৃশ্যের হলোগ্রাফিক স্টোরিবোর্ড তৈরি হয়ে গেছে।"
                             } else {
                                 "Your holographic motion storyboard is now playing on Holo-Canvas, Sir."
                             }

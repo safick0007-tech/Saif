@@ -214,10 +214,15 @@ fun HudHomeScreen(
     onToggleHoloCanvas: () -> Unit = {},
     onSelectHoloStyle: (HoloStyle) -> Unit = {},
     onToggleHoloArCamera: (Boolean) -> Unit = {},
+    onSwitchHoloCameraFacing: () -> Unit = {},
+    onDetectHoloCameraNow: () -> Unit = {},
+    onToggleHoloDetailsExpanded: () -> Unit = {},
+    onHoloCameraFrameCaptured: (Bitmap) -> Unit = {},
     onSaveHoloToGallery: (Int) -> Unit = {},
     onShareHoloProjection: (Int) -> Unit = {},
     onCloseHoloCanvas: () -> Unit = {},
     onSubmitHoloPrompt: (String) -> Unit = {},
+    onHoloSilentVoiceClick: () -> Unit = {},
     onNavigateTab: (JarvisTab) -> Unit,
     onOpenVisionTab: () -> Unit,
     onDismissBanner: () -> Unit
@@ -613,7 +618,7 @@ fun HudHomeScreen(
 
                         // Main Holographic Stage — Smooth Holographic Morph: Arc Reactor / 3D Face <-> Inline Holo-Canvas
                         val stageHeight = if (hudState.holoCanvas.isOpen) {
-                            380.dp
+                            485.dp
                         } else if (settings.avatarMode && !settings.avatarFullFocus) {
                             380.dp
                         } else {
@@ -636,8 +641,13 @@ fun HudHomeScreen(
                                 InlineHoloCanvasStage(
                                     state = hudState.holoCanvas,
                                     onSubmitPromptOrEdit = onSubmitHoloPrompt,
+                                    onSilentVoiceClick = onHoloSilentVoiceClick,
                                     onSelectStyle = onSelectHoloStyle,
                                     onToggleArCamera = onToggleHoloArCamera,
+                                    onSwitchCameraFacing = onSwitchHoloCameraFacing,
+                                    onDetectCameraNow = onDetectHoloCameraNow,
+                                    onToggleDetailsExpanded = onToggleHoloDetailsExpanded,
+                                    onCameraFrameCaptured = onHoloCameraFrameCaptured,
                                     onSpeakText = onSpeakText,
                                     onSaveToGallery = onSaveHoloToGallery,
                                     onShareProjection = onShareHoloProjection,

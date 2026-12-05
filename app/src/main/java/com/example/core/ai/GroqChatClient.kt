@@ -24,24 +24,20 @@ import kotlin.coroutines.resumeWithException
 
 private const val GROQ_TAG = "GroqChatClient"
 private const val GROQ_CHAT_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
-private const val GROQ_TOTAL_DEADLINE_MS = 6_000L
+private const val GROQ_TOTAL_DEADLINE_MS = 3_200L
 
 /**
- * Ultra-fast Groq Chat client (`llama-3.3-70b-versatile`) with strict 6-second timeout
+ * Ultra-fast Groq Chat client (`llama-3.1-8b-instant`) with strict 3.2-second timeout
  * and automatic multi-key rotation.
- *
- * Supports comma-separated (or newline-separated) Groq API keys saved in DataStore.
- * If Groq stalls past 6 seconds, hits HTTP 429, or errors out, it aborts immediately
- * so the caller can seamlessly fall back to Gemini.
  */
 class GroqChatClient(
     httpClient: OkHttpClient
 ) {
     private val groqHttpClient: OkHttpClient = httpClient.newBuilder()
-        .connectTimeout(5, TimeUnit.SECONDS)
-        .writeTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(6, TimeUnit.SECONDS)
-        .callTimeout(6, TimeUnit.SECONDS)
+        .connectTimeout(3, TimeUnit.SECONDS)
+        .writeTimeout(3, TimeUnit.SECONDS)
+        .readTimeout(3200, TimeUnit.MILLISECONDS)
+        .callTimeout(3200, TimeUnit.MILLISECONDS)
         .build()
 
     companion object {
@@ -56,6 +52,7 @@ class GroqChatClient(
     }
 
     private val rotationCounter = AtomicInteger(0)
+    private val invalidKeysSessionCache = java.util.Collections.synchronizedSet(mutableSetOf<String>())
 
     suspend fun generateChatReply(
         rawApiKeys: String,
@@ -65,8 +62,9 @@ class GroqChatClient(
         temperature: Float = 0.65f,
         onStatusUpdate: ((String) -> Unit)? = null
     ): String = withContext(Dispatchers.IO) {
-        val keys = parseApiKeys(rawApiKeys)
-        require(keys.isNotEmpty()) { "No Groq API keys configured." }
+        val allKeys = parseApiKeys(rawApiKeys)
+        val keys = allKeys.filterNot { it in invalidKeysSessionCache }
+        require(keys.isNotEmpty()) { "No valid Groq API keys available." }
 
         val cleanPrompt = userPrompt.trim()
         val recentTurns = history
@@ -90,13 +88,12 @@ class GroqChatClient(
                     .put("role", "system")
                     .put("content", systemPrompt)
             )
-            // Keep the exact same compact 6-turn unified history shared with Gemini
             recentTurns.forEach { msg ->
                 val role = if (msg.role == MessageRole.USER.name) "user" else "assistant"
                 put(
                     JSONObject()
                         .put("role", role)
-                        .put("content", msg.content.take(360))
+                        .put("content", msg.content.take(280))
                 )
             }
             put(
@@ -110,7 +107,7 @@ class GroqChatClient(
             put("model", DEFAULT_GROQ_MODEL)
             put("messages", messagesArray)
             put("temperature", temperature.toDouble())
-            put("max_tokens", 384)
+            put("max_tokens", 280)
         }.toString()
 
         val startIndex = (rotationCounter.get() and 0x7FFFFFFF) % keys.size
@@ -120,7 +117,7 @@ class GroqChatClient(
         for (attempt in keys.indices) {
             val remainingMs = deadlineMs - System.currentTimeMillis()
             if (remainingMs <= 300L) {
-                throw lastError ?: IllegalStateException("Groq request timed out after 6 seconds.")
+                throw lastError ?: IllegalStateException("Groq request timed out.")
             }
 
             val keyIndex = (startIndex + attempt) % keys.size
@@ -155,8 +152,9 @@ class GroqChatClient(
                         val apiMsg = extractErrorMessage(rawBody)
                         Log.w(GROQ_TAG, "Groq key #${keyIndex + 1} failed with HTTP $code: $apiMsg")
                         lastError = IllegalStateException("Groq HTTP $code: $apiMsg")
-
-                        // Advance rotation index so subsequent requests prefer the next healthy key
+                        if (code == 401 || code == 403) {
+                            invalidKeysSessionCache.add(apiKey)
+                        }
                         rotationCounter.set((keyIndex + 1) % keys.size)
                         if (code == 429 || code == 401 || code == 403 || code in 500..504) {
                             return@use

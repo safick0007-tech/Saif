@@ -66,6 +66,8 @@ class VoiceEngine(
     private var waitingForWakeCommand = false
     private var speakJob: Job? = null
     private var visemeJob: Job? = null
+    private var mutedBeepStreams = mutableListOf<Int>()
+    private var beepRestoreRunnable: Runnable? = null
 
     private val pendingSynthUtterances = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
 
@@ -184,11 +186,11 @@ class VoiceEngine(
         _voiceState.value = VoiceState.IDLE
     }
 
-    fun startOneShotListening() {
+    fun startOneShotListening(silentMode: Boolean = true) {
         stopSpeaking()
         waitingForWakeCommand = false
         mainHandler.post {
-            startRecognitionInternal(forWakeWord = false)
+            startRecognitionInternal(forWakeWord = false, silentMode = silentMode)
         }
     }
 
@@ -208,6 +210,7 @@ class VoiceEngine(
             } catch (e: Exception) {
                 Log.w(TAG, "Error stopping SpeechRecognizer", e)
             }
+            scheduleRestoreBeepStreams(delayMs = 260L)
             _audioLevel.value = 0f
             _partialTranscript.value = ""
             if (_voiceState.value == VoiceState.LISTENING || _voiceState.value == VoiceState.WAKE_STANDBY) {
@@ -216,7 +219,62 @@ class VoiceEngine(
         }
     }
 
-    private fun startRecognitionInternal(forWakeWord: Boolean) {
+    /**
+     * Silences Android/Google SpeechRecognizer start AND end chimes completely (including MIUI/HyperOS)
+     * using FLAG_REMOVE_SOUND_AND_VIBRATE, and always restores every stream cleanly.
+     */
+    private fun muteRecognizerBeepStreams(includeMusicChime: Boolean) {
+        beepRestoreRunnable?.let { mainHandler.removeCallbacks(it) }
+        beepRestoreRunnable = null
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        val targets = buildList {
+            add(AudioManager.STREAM_NOTIFICATION)
+            add(AudioManager.STREAM_SYSTEM)
+            if (includeMusicChime) add(AudioManager.STREAM_MUSIC)
+        }
+        for (stream in targets) {
+            if (stream !in mutedBeepStreams) {
+                val mutedNow = runCatching {
+                    if (!am.isStreamMute(stream)) {
+                        am.adjustStreamVolume(stream, AudioManager.ADJUST_MUTE, AudioManager.FLAG_REMOVE_SOUND_AND_VIBRATE)
+                        true
+                    } else false
+                }.getOrDefault(false)
+                if (mutedNow) mutedBeepStreams.add(stream)
+            }
+        }
+    }
+
+    private fun unmuteMusicStreamOnly() {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        if (mutedBeepStreams.remove(AudioManager.STREAM_MUSIC)) {
+            runCatching {
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, AudioManager.FLAG_REMOVE_SOUND_AND_VIBRATE)
+            }
+        }
+    }
+
+    private fun scheduleRestoreBeepStreams(delayMs: Long) {
+        beepRestoreRunnable?.let { mainHandler.removeCallbacks(it) }
+        val r = Runnable { restoreAllBeepStreamsNow() }
+        beepRestoreRunnable = r
+        mainHandler.postDelayed(r, delayMs)
+    }
+
+    private fun restoreAllBeepStreamsNow() {
+        beepRestoreRunnable?.let { mainHandler.removeCallbacks(it) }
+        beepRestoreRunnable = null
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        val copy = mutedBeepStreams.toList()
+        mutedBeepStreams.clear()
+        for (stream in copy) {
+            runCatching {
+                am.adjustStreamVolume(stream, AudioManager.ADJUST_UNMUTE, AudioManager.FLAG_REMOVE_SOUND_AND_VIBRATE)
+            }
+        }
+    }
+
+    private fun startRecognitionInternal(forWakeWord: Boolean, silentMode: Boolean = true) {
         if (!SpeechRecognizer.isRecognitionAvailable(context)) {
             onVoiceError("Android Speech Recognition service is unavailable on this device.")
             _voiceState.value = VoiceState.IDLE
@@ -225,6 +283,9 @@ class VoiceEngine(
         }
 
         try {
+            if (silentMode) {
+                muteRecognizerBeepStreams(includeMusicChime = true)
+            }
             speechRecognizer?.destroy()
             speechRecognizer = SpeechRecognizer.createSpeechRecognizer(context).apply {
                 setRecognitionListener(object : RecognitionListener {
@@ -233,6 +294,11 @@ class VoiceEngine(
                             VoiceState.WAKE_STANDBY
                         } else {
                             VoiceState.LISTENING
+                        }
+                        // Unmute music stream shortly after start beep window, while keeping system/notification muted
+                        // until recognition completes so the stop-listening chime is ALSO 100% silent!
+                        if (silentMode) {
+                            mainHandler.postDelayed({ unmuteMusicStreamOnly() }, 240L)
                         }
                     }
 
@@ -249,16 +315,24 @@ class VoiceEngine(
 
                     override fun onEndOfSpeech() {
                         _audioLevel.value = 0f
+                        if (silentMode) {
+                            // Silence Google SpeechRecognizer's end-of-speech chime on MIUI/Pixel
+                            muteRecognizerBeepStreams(includeMusicChime = true)
+                            scheduleRestoreBeepStreams(delayMs = 420L)
+                        }
                     }
 
                     override fun onError(error: Int) {
                         _audioLevel.value = 0f
+                        if (silentMode) {
+                            scheduleRestoreBeepStreams(delayMs = 360L)
+                        }
                         val isBenign = error == SpeechRecognizer.ERROR_NO_MATCH ||
                             error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
                         if (handsFreeActive) {
                             _voiceState.value = VoiceState.WAKE_STANDBY
                             mainHandler.postDelayed(
-                                { if (handsFreeActive && _voiceState.value != VoiceState.SPEAKING) startRecognitionInternal(true) },
+                                { if (handsFreeActive && _voiceState.value != VoiceState.SPEAKING) startRecognitionInternal(true, true) },
                                 if (isBenign) 500L else 1400L
                             )
                         } else {
@@ -271,6 +345,9 @@ class VoiceEngine(
 
                     override fun onResults(results: Bundle?) {
                         _audioLevel.value = 0f
+                        if (silentMode) {
+                            scheduleRestoreBeepStreams(delayMs = 360L)
+                        }
                         val spoken = results
                             ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                             ?.firstOrNull()
@@ -280,7 +357,7 @@ class VoiceEngine(
 
                         if (spoken.isBlank()) {
                             if (handsFreeActive) {
-                                mainHandler.postDelayed({ startRecognitionInternal(true) }, 450L)
+                                mainHandler.postDelayed({ startRecognitionInternal(true, true) }, 450L)
                             } else {
                                 _voiceState.value = VoiceState.IDLE
                             }
@@ -307,7 +384,7 @@ class VoiceEngine(
             val localeTag = when (currentSettings.languageMode) {
                 "BN" -> "bn-BD"
                 "EN" -> "en-US"
-                else -> Locale.getDefault().toLanguageTag()
+                else -> "bn-BD"
             }
 
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
@@ -317,32 +394,13 @@ class VoiceEngine(
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             }
-            // Briefly mute system notification/system chime so one-shot SpeechRecognizer starts silently
-            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            val mutedNotif = runCatching {
-                if (am != null && !am.isStreamMute(AudioManager.STREAM_NOTIFICATION)) {
-                    am.adjustStreamVolume(AudioManager.STREAM_NOTIFICATION, AudioManager.ADJUST_MUTE, 0)
-                    true
-                } else false
-            }.getOrDefault(false)
-            val mutedSys = runCatching {
-                if (am != null && !am.isStreamMute(AudioManager.STREAM_SYSTEM)) {
-                    am.adjustStreamVolume(AudioManager.STREAM_SYSTEM, AudioManager.ADJUST_MUTE, 0)
-                    true
-                } else false
-            }.getOrDefault(false)
-
             speechRecognizer?.startListening(intent)
-
-            if (mutedNotif || mutedSys) {
-                mainHandler.postDelayed({
-                    runCatching {
-                        if (mutedNotif) am?.adjustStreamVolume(AudioManager.STREAM_NOTIFICATION, AudioManager.ADJUST_UNMUTE, 0)
-                        if (mutedSys) am?.adjustStreamVolume(AudioManager.STREAM_SYSTEM, AudioManager.ADJUST_UNMUTE, 0)
-                    }
-                }, 450L)
+            // Absolute safety restore in case OEM recognizer never delivers a callback
+            if (silentMode) {
+                scheduleRestoreBeepStreams(delayMs = 12_000L)
             }
         } catch (e: Exception) {
+            restoreAllBeepStreamsNow()
             Log.e(TAG, "SpeechRecognizer start failed", e)
             _voiceState.value = VoiceState.IDLE
             onVoiceError("Could not start microphone listener: ${e.localizedMessage ?: "Unknown error"}")
@@ -873,6 +931,7 @@ class VoiceEngine(
 
     fun release() {
         stopListening()
+        restoreAllBeepStreamsNow()
         stopSpeaking()
         mainHandler.post {
             speechRecognizer?.destroy()

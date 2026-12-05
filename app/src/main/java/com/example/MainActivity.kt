@@ -439,10 +439,15 @@ private fun MarkLviiApp(
                                 onToggleHoloCanvas = { viewModel.toggleHoloCanvasOpen() },
                                 onSelectHoloStyle = { viewModel.selectHoloCanvasStyle(it) },
                                 onToggleHoloArCamera = { viewModel.toggleHoloCanvasArCamera(it) },
+                                onSwitchHoloCameraFacing = { viewModel.switchHoloCameraFacing() },
+                                onDetectHoloCameraNow = { viewModel.detectCurrentHoloCameraFrame() },
+                                onToggleHoloDetailsExpanded = { viewModel.toggleHoloDetailsExpanded() },
+                                onHoloCameraFrameCaptured = { viewModel.onHoloLiveCameraFrame(it) },
                                 onSaveHoloToGallery = { idx -> viewModel.saveHoloCanvasToGallery(idx) },
                                 onShareHoloProjection = { idx -> viewModel.shareHoloCanvasProjection(idx) },
                                 onCloseHoloCanvas = { viewModel.closeHoloCanvas() },
                                 onSubmitHoloPrompt = { viewModel.submitHoloCanvasPrompt(it) },
+                                onHoloSilentVoiceClick = { viewModel.toggleHoloCanvasSilentVoice() },
                                 onNavigateTab = { viewModel.selectTab(it) },
                                 onOpenVisionTab = {
                                     viewModel.selectAgentSubTab(AgentSubTab.VISION)

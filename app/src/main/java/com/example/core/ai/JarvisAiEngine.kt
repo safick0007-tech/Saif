@@ -37,10 +37,10 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 private const val TAG = "JarvisAiEngine"
-private const val DEFAULT_MODEL = "gemini-3.8-flash"
-private const val DEFAULT_DIRECT_MODEL = "gemini-3.8-flash"
-private const val AI_TIMEOUT_MS = 60_000L
-private const val GROQ_CHAT_TIMEOUT_MS = 6_000L
+private const val DEFAULT_MODEL = "gemini-2.5-flash-lite"
+private const val DEFAULT_DIRECT_MODEL = "gemini-2.5-flash-lite"
+private const val AI_TIMEOUT_MS = 35_000L
+private const val GROQ_CHAT_TIMEOUT_MS = 3_200L
 
 data class AiStreamUpdate(
     val partialText: String,
@@ -299,6 +299,16 @@ class JarvisAiEngine {
         throw IllegalStateException(missingKeyGuidance(languageMode))
     }
 
+    private fun isShortCasualGreetingOrChat(userPrompt: String): Boolean {
+        val clean = userPrompt.trim().lowercase()
+        if (clean.length > 28) return false
+        val memoryOrTelemetryCues = listOf(
+            "remember", "note", "memory", "vault", "battery", "ram", "city", "weather", "news",
+            "মনে", "নোট", "ব্যাটারি", "আবহাওয়া", "আবহাওয়া", "খবর", "কোথায়", "কোথায়", "আমার নাম"
+        )
+        return memoryOrTelemetryCues.none { clean.contains(it) }
+    }
+
     private fun buildSystemPrompt(
         settings: AssistantSettings,
         memories: List<MemoryEntryEntity>,
@@ -306,35 +316,38 @@ class JarvisAiEngine {
         userPrompt: String = ""
     ): String {
         val langInstruction = when (settings.languageMode) {
-            "BN" -> "Always reply naturally in Bengali (বাংলা) unless code or technical identifiers require English."
-            "EN" -> "Always reply concisely in sharp, intelligent English."
-            else -> "Detect the user's language automatically: if the user writes or speaks in Bengali (বাংলা) or Banglish, respond naturally in Bengali (বাংলা); if in English, respond in English."
+            "BN" -> "Reply naturally in Bengali (বাংলা)."
+            "EN" -> "Reply concisely in English."
+            else -> "Match the user's language (Bengali for বাংলা/Banglish, English for English)."
         }
-        val rankedMemories = selectRelevantMemories(memories, userPrompt, limit = 12)
+        val userName = settings.userDisplayName.ifBlank { "Sir" }
+        val personality = AssistantPersonality.fromId(settings.assistantPersonality)
+
+        // Ultra-lean prompt for short casual greetings/chat ("hi", "হাই", "hello") -> <0.8s response!
+        if (isShortCasualGreetingOrChat(userPrompt)) {
+            return "You are Mark-LVII (JARVIS), Iron Man's sharp AI companion (${personality.displayName}). Address the user as \"$userName\" or \"স্যার\". $langInstruction Reply immediately in 1–2 short, warm, natural sentences with no markdown symbols."
+        }
+
+        val rankedMemories = selectRelevantMemories(memories, userPrompt, limit = 8)
         val dateFmt = java.text.SimpleDateFormat("d MMM yyyy", java.util.Locale.US)
         val memoryBlock = if (rankedMemories.isEmpty()) {
-            "No stored user memories yet."
+            "None."
         } else {
             rankedMemories.joinToString("\n") { mem ->
                 val savedDate = runCatching { dateFmt.format(java.util.Date(mem.updatedAt)) }.getOrDefault("")
                 "- [${mem.category} | $savedDate] ${mem.memoryKey}: ${mem.memoryValue}"
             }
         }
-        val userName = settings.userDisplayName.ifBlank { "Sir" }
-        val personality = AssistantPersonality.fromId(settings.assistantPersonality)
         return """
             You are Mark-LVII (JARVIS), an advanced futuristic AI voice companion inspired by Iron Man's JARVIS.
-            Persona & Tone (${personality.displayName}): ${personality.chatDirective} Address the user naturally as "$userName", "Sir", or "স্যার".
+            Persona (${personality.displayName}): ${personality.chatDirective} Address the user naturally as "$userName", "Sir", or "স্যার".
             Language rule: $langInstruction
-            User display name: $userName
-            User home city: ${settings.userCity}
-            Live Device Telemetry: $telemetrySummary
-            Long-Term Memory Vault (automatically recall relevant facts whenever the user asks about personal notes, items, dates, or what they asked you to remember):
+            User home city: ${settings.userCity} | Telemetry: $telemetrySummary
+            Memory Vault:
             $memoryBlock
             Rules:
-            - Keep spoken and chat replies in Bengali and English naturally crisp and concise (1–2 natural sentences max) unless the user explicitly asks for details, an explanation, a list, a report, or code.
-            - Never use markdown bullets, asterisks, or robotic formatting in casual voice replies so speech sounds warm, expressive, and human.
-            - Use live facts cleanly when available; never invent device actions you didn't execute.
+            - Keep replies crisp and natural (1–2 sentences max) unless details, a list, or code are explicitly requested.
+            - Avoid raw markdown symbols in casual replies.
         """.trimIndent()
     }
 
@@ -496,7 +509,8 @@ class JarvisAiEngine {
                         enableGoogleSearch = shouldUseLiveWebSearch(userPrompt),
                         temperature = 0.65f,
                         onStatusUpdate = { status -> _transientStatus.value = status },
-                        skipDebounce = true
+                        skipDebounce = true,
+                        fastChatMode = true
                     )
                 }
                 emit(

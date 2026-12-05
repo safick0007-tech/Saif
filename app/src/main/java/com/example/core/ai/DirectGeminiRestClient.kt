@@ -21,24 +21,27 @@ import java.util.concurrent.atomic.AtomicLong
 
 private const val REST_TAG = "DirectGeminiRest"
 private const val GEMINI_REST_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
-private const val DEFAULT_DIRECT_GEMINI_MODEL = "gemini-3.8-flash"
-private const val RATE_LIMIT_FALLBACK_MODEL = "gemini-2.5-flash-lite"
-private const val SECONDARY_LITE_MODEL = "gemini-3.8-flash-lite"
-private const val TERTIARY_LITE_MODEL = "gemini-2.0-flash-lite"
-private const val MIN_REQUEST_INTERVAL_MS = 2_000L
-private const val SERVER_RETRY_DELAY_MS = 2_000L
-private const val RATE_LIMIT_RETRY_DELAY_MS = 3_000L
+private const val DEFAULT_DIRECT_GEMINI_MODEL = "gemini-2.5-flash-lite"
+private const val RATE_LIMIT_FALLBACK_MODEL = "gemini-2.5-flash"
+private const val SECONDARY_LITE_MODEL = "gemini-2.0-flash-lite"
+private const val TERTIARY_LITE_MODEL = "gemini-2.0-flash"
+private const val MIN_REQUEST_INTERVAL_MS = 1_200L
+private const val SERVER_RETRY_DELAY_MS = 350L
+private const val RATE_LIMIT_RETRY_DELAY_MS = 500L
 
 private val DEPRECATED_MODELS = setOf(
-    "gemini-2.0-flash",
+    "gemini-1.0-pro",
+    "gemini-1.5-flash",
+    "gemini-1.5-pro",
     "gemini-2.0-flash-exp",
-    "gemini-2.5-flash"
+    "gemini-3.8-flash",
+    "gemini-3.8-flash-lite"
 )
 
 sealed class GeminiKeyVerificationResult {
     data class Valid(
         val modelName: String,
-        val badgeText: String = "Verified — Key is valid. Live voice is available (Gemini 3.8 Live)"
+        val badgeText: String = "Verified — Key is valid. Fast Chat & Live Soul ready"
     ) : GeminiKeyVerificationResult()
 
     data class Invalid(
@@ -53,17 +56,15 @@ sealed class GeminiKeyVerificationResult {
  * Features:
  * - Zero dependency on FirebaseApp or google-services.json
  * - Always trims API key and model name before every request
- * - Auto-migrates deprecated models (`gemini-2.0-flash`, `gemini-2.5-flash`) to `gemini-3.8-flash`
- * - Built-in 2-second request debounce to prevent rapid/duplicate spam
- * - Automatically strips `google_search` grounding tool if free-tier quota rejects it (HTTP 429/400/403)
- * - Silent HTTP 429 rate-limit recovery: waits 3 seconds and retries across available flash/lite models
- * - Dynamic model discovery (`GET /v1beta/models`) fallback so 404 never blocks the user
+ * - Defaults to ultra-fast `gemini-2.5-flash-lite` and caches the fastest confirmed working model per key
+ * - Remembers 404 models in memory so they are never retried on subsequent chat turns
+ * - Zero-delay failover across fast flash/lite models + zero-thinking budget for sub-second chat replies
  */
 class DirectGeminiRestClient(
     private val httpClient: OkHttpClient
 ) {
     companion object {
-        const val DEFAULT_DIRECT_GEMINI_MODEL = "gemini-3.8-flash"
+        const val DEFAULT_DIRECT_GEMINI_MODEL = "gemini-2.5-flash-lite"
 
         fun isDeprecatedModel(modelName: String): Boolean {
             val cleaned = modelName.trim().removePrefix("models/").trim().lowercase()
@@ -77,6 +78,11 @@ class DirectGeminiRestClient(
     private var cachedModelsKeyHash: Int = 0
     @Volatile
     private var cachedDiscoveredFlashModels: List<String> = emptyList()
+    @Volatile
+    private var cachedWorkingModelKeyHash: Int = 0
+    @Volatile
+    private var cachedWorkingModel: String? = null
+    private val failed404Models = java.util.Collections.synchronizedSet(mutableSetOf<String>())
 
     /**
      * Single lightweight metadata call (`GET /v1beta/models/{model}`) to verify the Gemini API key
@@ -150,14 +156,23 @@ class DirectGeminiRestClient(
         responseMimeType: String? = null,
         temperature: Float = 0.6f,
         onStatusUpdate: ((String) -> Unit)? = null,
-        skipDebounce: Boolean = false
+        skipDebounce: Boolean = false,
+        fastChatMode: Boolean = false
     ): AiResult = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
         require(cleanKey.isNotBlank()) { "Gemini API key is missing." }
 
-        val normalizedModel = normalizeModelName(model)
+        val keyHash = cleanKey.hashCode()
+        val requestedNormalized = normalizeModelName(model)
+        val normalizedModel = when {
+            cachedWorkingModelKeyHash == keyHash &&
+                !cachedWorkingModel.isNullOrBlank() &&
+                (fastChatMode || requestedNormalized.lowercase() in failed404Models) -> cachedWorkingModel!!
+            requestedNormalized.lowercase() in failed404Models -> DEFAULT_DIRECT_GEMINI_MODEL
+            else -> requestedNormalized
+        }
 
-        // 2-second smart cooldown between sequential Gemini requests to protect free-tier RPM
+        // Only apply cooldown for background/automated calls; interactive chat ALWAYS skips debounce!
         if (!skipDebounce) {
             debounceMutex.withLock {
                 val now = System.currentTimeMillis()
@@ -187,165 +202,190 @@ class DirectGeminiRestClient(
             }
         }
 
+        fun rememberWorkingModel(working: String) {
+            cachedWorkingModelKeyHash = keyHash
+            cachedWorkingModel = working
+        }
+
         try {
-            return@withContext executeWithToolFallback(
+            val res = executeWithToolFallback(
                 apiKey = cleanKey,
                 modelName = normalizedModel,
                 partsArray = partsArray,
                 enableGoogleSearch = enableGoogleSearch,
                 responseMimeType = responseMimeType,
-                temperature = temperature
+                temperature = temperature,
+                fastChatMode = fastChatMode
             )
+            rememberWorkingModel(normalizedModel)
+            return@withContext res
         } catch (e: CancellationException) {
             throw e
         } catch (serverErr: TransientServerException) {
-            // Silent HTTP 503/500/502/504 handling: show subtle HUD status, wait 2s and retry primary once,
-            // then walk lightweight fallback models + discovered Flash/Lite models before showing any error.
-            Log.w(REST_TAG, "HTTP ${serverErr.httpCode} on $normalizedModel — waiting 2s and retrying once")
+            // Instant 0ms failover to healthy fast models first so user never waits 10s
+            Log.w(REST_TAG, "HTTP ${serverErr.httpCode} on $normalizedModel — failing over immediately")
             onStatusUpdate?.invoke("SWITCHING SERVER...")
-            delay(SERVER_RETRY_DELAY_MS)
-            lastRequestTimestampMs.set(System.currentTimeMillis())
 
-            try {
-                return@withContext executeWithToolFallback(
-                    apiKey = cleanKey,
-                    modelName = normalizedModel,
-                    partsArray = partsArray,
-                    enableGoogleSearch = enableGoogleSearch,
-                    responseMimeType = responseMimeType,
-                    temperature = temperature
-                )
-            } catch (e: CancellationException) {
-                throw e
-            } catch (retryErr: Exception) {
-                if (retryErr !is TransientServerException &&
-                    retryErr !is RateLimitException &&
-                    retryErr !is ModelNotFoundOrUnsupportedException
-                ) {
-                    throw retryErr
-                }
-                Log.w(REST_TAG, "Primary retry on $normalizedModel failed (${retryErr.message}); switching to lightweight fallbacks")
-            }
-
-            onStatusUpdate?.invoke("SWITCHING SERVER...")
-            val discovered = discoverWorkingFlashModels(cleanKey)
             val fallbackModels = buildList {
-                add(SECONDARY_LITE_MODEL)
+                add(DEFAULT_DIRECT_GEMINI_MODEL)
                 add(RATE_LIMIT_FALLBACK_MODEL)
+                add(SECONDARY_LITE_MODEL)
                 add(TERTIARY_LITE_MODEL)
-                addAll(discovered)
+                if (cachedModelsKeyHash == keyHash) addAll(cachedDiscoveredFlashModels)
             }.distinctBy { it.lowercase() }
-                .filterNot { it.equals(normalizedModel, ignoreCase = true) || isDeprecatedModel(it) }
-                .take(6)
+                .filterNot {
+                    it.equals(normalizedModel, ignoreCase = true) ||
+                        isDeprecatedModel(it) ||
+                        it.lowercase() in failed404Models
+                }
+                .take(4)
 
             for (candidate in fallbackModels) {
                 try {
-                    Log.w(REST_TAG, "Falling back after HTTP ${serverErr.httpCode} to $candidate")
-                    return@withContext executeSingleModelCall(
+                    val res = executeSingleModelCall(
                         apiKey = cleanKey,
                         modelName = candidate,
                         partsArray = partsArray,
                         enableGoogleSearch = false,
                         responseMimeType = responseMimeType,
-                        temperature = temperature
+                        temperature = temperature,
+                        fastChatMode = fastChatMode
                     )
+                    rememberWorkingModel(candidate)
+                    return@withContext res
                 } catch (e: CancellationException) {
                     throw e
-                } catch (e: TransientServerException) {
-                    Log.w(REST_TAG, "Fallback model $candidate also busy (HTTP ${e.httpCode}), trying next")
-                } catch (e: RateLimitException) {
-                    Log.w(REST_TAG, "Fallback model $candidate hit HTTP 429, trying next")
                 } catch (e: ModelNotFoundOrUnsupportedException) {
-                    Log.w(REST_TAG, "Fallback model $candidate unavailable (404), trying next")
+                    failed404Models.add(candidate.lowercase())
+                } catch (e: TransientServerException) {
+                    Log.w(REST_TAG, "Fallback model $candidate also busy (HTTP ${e.httpCode})")
+                } catch (e: RateLimitException) {
+                    Log.w(REST_TAG, "Fallback model $candidate hit HTTP 429")
                 }
             }
 
-            throw IllegalStateException(
-                "Gemini servers are temporarily overloaded (HTTP ${serverErr.httpCode}) across all fallback models. Please try again in a moment."
+            delay(SERVER_RETRY_DELAY_MS)
+            return@withContext executeWithToolFallback(
+                apiKey = cleanKey,
+                modelName = normalizedModel,
+                partsArray = partsArray,
+                enableGoogleSearch = false,
+                responseMimeType = responseMimeType,
+                temperature = temperature,
+                fastChatMode = fastChatMode
             )
         } catch (rateLimitErr: RateLimitException) {
-            // Silent 429 recovery: notify HUD, wait 3 seconds, then try lightweight + discovered models WITHOUT google_search
-            Log.w(REST_TAG, "HTTP 429 on $normalizedModel — waiting 3s before silent fallback retry")
+            // Immediate failover to alternate lite/flash quotas with zero multi-second stall
+            Log.w(REST_TAG, "HTTP 429 on $normalizedModel — switching model immediately")
             onStatusUpdate?.invoke("SWITCHING SERVER...")
-            delay(RATE_LIMIT_RETRY_DELAY_MS)
             lastRequestTimestampMs.set(System.currentTimeMillis())
 
-            val discovered = discoverWorkingFlashModels(cleanKey)
             val candidateFallbacks = buildList {
-                add(SECONDARY_LITE_MODEL)
+                add(DEFAULT_DIRECT_GEMINI_MODEL)
                 add(RATE_LIMIT_FALLBACK_MODEL)
+                add(SECONDARY_LITE_MODEL)
                 add(TERTIARY_LITE_MODEL)
-                addAll(discovered)
-                add(normalizedModel)
+                if (cachedModelsKeyHash == keyHash) addAll(cachedDiscoveredFlashModels)
             }.distinctBy { it.lowercase() }
-                .filterNot { isDeprecatedModel(it) }
-                .take(6)
+                .filterNot {
+                    it.equals(normalizedModel, ignoreCase = true) ||
+                        isDeprecatedModel(it) ||
+                        it.lowercase() in failed404Models
+                }
+                .take(4)
 
             for (candidate in candidateFallbacks) {
                 try {
-                    Log.w(REST_TAG, "Retrying silently after HTTP 429 using $candidate (no search tool)")
-                    return@withContext executeSingleModelCall(
+                    val res = executeSingleModelCall(
                         apiKey = cleanKey,
                         modelName = candidate,
                         partsArray = partsArray,
                         enableGoogleSearch = false,
                         responseMimeType = responseMimeType,
-                        temperature = temperature
+                        temperature = temperature,
+                        fastChatMode = fastChatMode
                     )
+                    rememberWorkingModel(candidate)
+                    return@withContext res
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: ModelNotFoundOrUnsupportedException) {
-                    Log.w(REST_TAG, "Fallback model $candidate unavailable (404), trying next")
+                    failed404Models.add(candidate.lowercase())
                 } catch (e: TransientServerException) {
-                    Log.w(REST_TAG, "Fallback model $candidate busy (HTTP ${e.httpCode}), trying next")
+                    Log.w(REST_TAG, "Fallback model $candidate busy (HTTP ${e.httpCode})")
                 } catch (e: RateLimitException) {
                     Log.w(REST_TAG, "Fallback model $candidate also hit HTTP 429")
                 }
             }
 
             throw IllegalStateException(
-                "Gemini ফ্রি-টিয়ার লিমিট সাময়িকভাবে পূর্ণ হয়েছে (HTTP 429)। ৩০ সেকেন্ড পরে চেষ্টা করুন অথবা সরাসরি Live Soul বাটনে কথা বলুন।"
+                "Gemini ফ্রি-টিয়ার লিমিট সাময়িকভাবে পূর্ণ হয়েছে (HTTP 429)। কিছুক্ষণ পরে চেষ্টা করুন অথবা Live Soul বাটনে কথা বলুন।"
             )
         } catch (notFoundErr: ModelNotFoundOrUnsupportedException) {
-            // Configured model returned 404: discover live available models on this key & fall back cleanly
+            failed404Models.add(normalizedModel.lowercase())
             onStatusUpdate?.invoke("SWITCHING SERVER...")
-            val discovered = discoverWorkingFlashModels(cleanKey)
-            val fallbacks = buildList {
-                add(DEFAULT_DIRECT_GEMINI_MODEL)
-                add(SECONDARY_LITE_MODEL)
-                add(RATE_LIMIT_FALLBACK_MODEL)
-                add(TERTIARY_LITE_MODEL)
-                addAll(discovered)
-            }.distinctBy { it.lowercase() }
-                .filterNot { it.equals(normalizedModel, ignoreCase = true) || isDeprecatedModel(it) }
-                .take(6)
+
+            // First try known real production fast models WITHOUT wasting an extra GET /models round-trip
+            val immediateFallbacks = listOf(
+                DEFAULT_DIRECT_GEMINI_MODEL,
+                RATE_LIMIT_FALLBACK_MODEL,
+                SECONDARY_LITE_MODEL,
+                TERTIARY_LITE_MODEL
+            ).distinctBy { it.lowercase() }
+                .filterNot {
+                    it.equals(normalizedModel, ignoreCase = true) ||
+                        isDeprecatedModel(it) ||
+                        it.lowercase() in failed404Models
+                }
 
             var lastErr: Exception = notFoundErr
-            for (fb in fallbacks) {
+            for (fb in immediateFallbacks) {
                 try {
-                    Log.w(REST_TAG, "Model $normalizedModel returned 404, falling back to $fb")
-                    return@withContext executeWithToolFallback(
+                    Log.w(REST_TAG, "Model $normalizedModel returned 404, switching immediately to $fb")
+                    val res = executeWithToolFallback(
                         apiKey = cleanKey,
                         modelName = fb,
                         partsArray = partsArray,
                         enableGoogleSearch = enableGoogleSearch,
                         responseMimeType = responseMimeType,
-                        temperature = temperature
+                        temperature = temperature,
+                        fastChatMode = fastChatMode
                     )
+                    rememberWorkingModel(fb)
+                    return@withContext res
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: ModelNotFoundOrUnsupportedException) {
+                    failed404Models.add(fb.lowercase())
                     lastErr = e
                 } catch (e: TransientServerException) {
-                    Log.w(REST_TAG, "Fallback model $fb busy (HTTP ${e.httpCode}), trying next")
-                    lastErr = IllegalStateException(
-                        "Gemini servers are temporarily overloaded (HTTP ${e.httpCode}). Please try again in a moment."
-                    )
+                    lastErr = e
                 } catch (e: RateLimitException) {
-                    delay(RATE_LIMIT_RETRY_DELAY_MS)
-                    lastErr = IllegalStateException(
-                        "Gemini ফ্রি-টিয়ার লিমিট সাময়িকভাবে পূর্ণ হয়েছে (HTTP 429)। ৩০ সেকেন্ড পরে চেষ্টা করুন অথবা Live Soul মোড ব্যবহার করুন।"
+                    lastErr = e
+                }
+            }
+
+            // Only query GET /v1beta/models if ALL standard models failed
+            val discovered = discoverWorkingFlashModels(cleanKey)
+                .filterNot { it.lowercase() in failed404Models }
+                .take(3)
+            for (fb in discovered) {
+                try {
+                    val res = executeWithToolFallback(
+                        apiKey = cleanKey,
+                        modelName = fb,
+                        partsArray = partsArray,
+                        enableGoogleSearch = enableGoogleSearch,
+                        responseMimeType = responseMimeType,
+                        temperature = temperature,
+                        fastChatMode = fastChatMode
                     )
+                    rememberWorkingModel(fb)
+                    return@withContext res
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    lastErr = e
                 }
             }
             throw lastErr
@@ -421,7 +461,8 @@ class DirectGeminiRestClient(
         partsArray: JSONArray,
         enableGoogleSearch: Boolean,
         responseMimeType: String?,
-        temperature: Float
+        temperature: Float,
+        fastChatMode: Boolean = false
     ): AiResult {
         return try {
             executeSingleModelCall(
@@ -430,11 +471,21 @@ class DirectGeminiRestClient(
                 partsArray = partsArray,
                 enableGoogleSearch = enableGoogleSearch,
                 responseMimeType = responseMimeType,
-                temperature = temperature
+                temperature = temperature,
+                fastChatMode = fastChatMode
             )
         } catch (e: Exception) {
-            // Free-tier keys frequently return HTTP 429 / 400 / 403 when Google Search grounding tool is attached.
-            // Immediately retry the SAME model WITHOUT google_search, while letting 404 and 5xx flow cleanly to retry/fallback.
+            if (fastChatMode && e.message?.contains("thinking", ignoreCase = true) == true) {
+                return executeSingleModelCall(
+                    apiKey = apiKey,
+                    modelName = modelName,
+                    partsArray = partsArray,
+                    enableGoogleSearch = enableGoogleSearch,
+                    responseMimeType = responseMimeType,
+                    temperature = temperature,
+                    fastChatMode = false
+                )
+            }
             if (enableGoogleSearch && e !is ModelNotFoundOrUnsupportedException && e !is TransientServerException) {
                 Log.w(REST_TAG, "Grounded request failed on $modelName (${e.message}) — retrying cleanly without google_search tool")
                 executeSingleModelCall(
@@ -443,7 +494,8 @@ class DirectGeminiRestClient(
                     partsArray = partsArray,
                     enableGoogleSearch = false,
                     responseMimeType = responseMimeType,
-                    temperature = temperature
+                    temperature = temperature,
+                    fastChatMode = fastChatMode
                 )
             } else {
                 throw e
@@ -457,7 +509,8 @@ class DirectGeminiRestClient(
         partsArray: JSONArray,
         enableGoogleSearch: Boolean,
         responseMimeType: String?,
-        temperature: Float
+        temperature: Float,
+        fastChatMode: Boolean = false
     ): AiResult {
         val cleanKey = apiKey.trim()
         val cleanModel = modelName.trim().removePrefix("models/").trim()
@@ -475,9 +528,19 @@ class DirectGeminiRestClient(
                 "generationConfig",
                 JSONObject().apply {
                     put("temperature", temperature.toDouble())
-                    put("maxOutputTokens", if (responseMimeType.isNullOrBlank()) 1024 else 2048)
+                    val maxTok = when {
+                        !responseMimeType.isNullOrBlank() -> 2048
+                        fastChatMode -> 320
+                        else -> 1024
+                    }
+                    put("maxOutputTokens", maxTok)
                     if (!responseMimeType.isNullOrBlank()) {
                         put("responseMimeType", responseMimeType)
+                    }
+                    // Disable hidden chain-of-thought thinking on Gemini 2.5 Flash models during fast chat
+                    // so casual replies ("hi", quick questions) return in ~350-700ms instead of 5-10s!
+                    if (fastChatMode && cleanModel.contains("2.5-flash", ignoreCase = true)) {
+                        put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
                     }
                 }
             )

@@ -180,6 +180,14 @@ class JarvisWakeWordService : Service() {
         return hadActiveMic
     }
 
+    internal fun resumeRecognizerInternal() {
+        if (isDestroyed || !hasRecordAudioPermission(this)) return
+        isPausedForForeground = false
+        WakeWordServiceBridge.setMicPaused(false)
+        updateNotification("Listening for \"Hey Jarvis\" / \"হে জার্ভিস\"")
+        scheduleRestart(1_500L)
+    }
+
     private fun stopEverythingAndSelf() {
         isDestroyed = true
         if (activeInstance === this) {
@@ -607,16 +615,22 @@ class JarvisWakeWordService : Service() {
 
         fun resumeMic(context: Context) {
             if (!hasRecordAudioPermission(context)) return
+            // If service is already alive in-process, resume directly without triggering Android 14+ FGS background start!
+            activeInstance?.let { svc ->
+                Handler(Looper.getMainLooper()).post {
+                    runCatching { svc.resumeRecognizerInternal() }
+                }
+                return
+            }
+            // Only send resume intent if the foreground service is ALREADY running — NEVER call startForegroundService()
+            // from onPause/background (which causes ForegroundServiceDidNotStartInTimeException on Android 14+/MIUI!)
+            if (!WakeWordServiceBridge.isServiceRunning.value) return
             val intent = Intent(context, JarvisWakeWordService::class.java).apply {
-                action = if (WakeWordServiceBridge.isServiceRunning.value) ACTION_RESUME_MIC else ACTION_START
+                action = ACTION_RESUME_MIC
                 putExtra(EXTRA_START_PAUSED, false)
             }
             runCatching {
-                if (WakeWordServiceBridge.isServiceRunning.value) {
-                    context.startService(intent)
-                } else {
-                    ContextCompat.startForegroundService(context, intent)
-                }
+                context.startService(intent)
             }
         }
     }

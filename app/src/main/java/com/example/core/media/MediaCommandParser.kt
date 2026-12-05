@@ -288,12 +288,34 @@ object MediaCommandParser {
             }
         }
 
-        // 5. Generic Bangla play command: "[গান/সিঙ্গার] বাজাও" / "[গান] গানটা চালাও"
-        val bnGenericPlay = Regex("^(.+?)(?:\\s+(?:গানটা|গান))?\\s+(?:বাজাও|বাজিয়ে\\s*দাও|বাজিয়ে\\s*দাও)$")
-        bnGenericPlay.find(text)?.let { m ->
-            val q = cleanMediaQuery(m.groupValues[1])
-            if (q.isNotBlank() && !q.contains("অ্যালার্ম") && !q.contains("রিমাইন্ডার")) {
-                return ParsedMediaIntent.PlayStreaming(q, StreamingProvider.YOUTUBE, isBangla = true)
+        // 5. Generic Bangla play command: "[গান/সিঙ্গার] বাজাও" / "একটা পুরনো দিনের গান শুনিয়ে দাও" / "[গান] শোনাও"
+        val isAcapellaSelfSing = text.contains("নিজের গলা") || text.contains("তোমার গলা") ||
+            lower.contains("sing me") || lower.contains("your own voice")
+        if (!isAcapellaSelfSing) {
+            val bnGenericPlay = Regex(
+                "^(.+?)(?:\\s+(?:গানটা|গান|সংগীত|সঙ্গীত))?\\s+(?:বাজাও|বাজিয়ে\\s*দাও|বাজিয়ে\\s*দাও|শুনিয়ে\\s*দাও|শুনিয়ে\\s*দাও|শোনাও|শোনাতে\\s*পারো)$"
+            )
+            bnGenericPlay.find(text)?.let { m ->
+                val rawGroup = m.groupValues[1]
+                val mentionsSong = text.contains("গান") || text.contains("সংগীত") || text.contains("সঙ্গীত") ||
+                    text.contains("বাজাও") || text.contains("বাজিয়ে") || text.contains("বাজিয়ে")
+                if (mentionsSong && !rawGroup.contains("কবিতা") && !rawGroup.contains("গল্প") &&
+                    !rawGroup.contains("অ্যালার্ম") && !rawGroup.contains("রিমাইন্ডার")
+                ) {
+                    val cleaned = cleanBanglaSongQuery(rawGroup)
+                    if (cleaned.isNotBlank()) {
+                        return ParsedMediaIntent.PlayStreaming(cleaned, StreamingProvider.YOUTUBE, isBangla = true)
+                    }
+                }
+            }
+
+            // Catch phrasing like "ঠিক আছে একটা পুরনো দিনের গান চালাও / দাও"
+            val bnSongAction = Regex("^(.+?)\\s+(?:গানটা|গান|সংগীত|সঙ্গীত)\\s*(?:চালাও|চালিয়ে\\s*দাও|চালিয়ে\\s*দাও|দাও|প্লে\\s*করো|প্লে\\s*কর)$")
+            bnSongAction.find(text)?.let { m ->
+                val cleaned = cleanBanglaSongQuery(m.groupValues[1])
+                if (cleaned.isNotBlank()) {
+                    return ParsedMediaIntent.PlayStreaming(cleaned, StreamingProvider.YOUTUBE, isBangla = true)
+                }
             }
         }
 
@@ -307,6 +329,21 @@ object MediaCommandParser {
         }
 
         return null
+    }
+
+    private fun cleanBanglaSongQuery(raw: String): String {
+        val stripped = raw
+            .replace(Regex("^(?:ঠিক\\s*আছে|আচ্ছা|হ্যাঁ|ওকে|জার্ভিস|হে\\s*জার্ভিস|প্লিজ|আমাকে|আমার\\s*জন্য|তোমার|তুমি)\\s*[,।-]?\\s*"), "")
+            .replace(Regex("^(?:ঠিক\\s*আছে|আচ্ছা|হ্যাঁ|ওকে|আমাকে|আমার\\s*জন্য)\\s*[,।-]?\\s*"), "")
+            .replace(Regex("\\b(?:একটা|একটি|কোনো|কোন|ভালো)\\b"), "")
+            .replace(Regex("একটা|একটি"), "")
+            .replace(Regex("\\s+"), " ")
+            .trim(' ', '-', ',', '.', '।', ':', '"', '\'')
+        return when {
+            stripped.isBlank() -> "পুরনো দিনের বাংলা গান"
+            stripped.contains("গান") || stripped.contains("সংগীত") || stripped.contains("সঙ্গীত") -> stripped
+            else -> "$stripped বাংলা গান"
+        }
     }
 
     private fun cleanMediaQuery(raw: String): String {

@@ -34,7 +34,9 @@ import com.example.core.livesoul.LiveSoulEngine
 import com.example.core.livesoul.LiveSoulStatus
 import com.example.core.media.JarvisMediaController
 import com.example.core.media.LocalAudioLibrary
+import com.example.core.media.MediaCommandParser
 import com.example.core.media.MediaControlAction
+import com.example.core.media.ParsedMediaIntent
 import com.example.core.media.StreamingProvider
 import com.example.core.media.VolumeFeedbackResult
 import com.example.core.mood.DetectedMood
@@ -256,6 +258,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     private var hologramJob: Job? = null
     private var holoCanvasJob: Job? = null
     private var holoCanvasIdleJob: Job? = null
+    private var liveSoulTranscriptJob: Job? = null
     private var voiceCalibrationJob: Job? = null
     private var volumeFeedbackJob: Job? = null
     private var moodLoopJob: Job? = null
@@ -272,6 +275,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     private var isAwaitingHoloCanvasVoiceEdit: Boolean = false
     @Volatile
     private var lastLiveSoulHoloTranscript: String = ""
+    @Volatile
+    private var lastLiveSoulMediaTranscript: String = ""
     @Volatile
     private var lastWakeWordHandledAtMs: Long = 0L
     @Volatile
@@ -379,21 +384,55 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     com.example.core.voice.JarvisWakeWordService.pauseMic(appContext)
                 }
                 val liveUserText = soul.liveUserTranscript.trim()
-                if (soul.isActive && liveUserText.length >= 4 && liveUserText != lastLiveSoulHoloTranscript) {
-                    val curCanvas = _hudState.value.holoCanvas
-                    val detected = com.example.core.holocanvas.HoloCanvasEngine.detectHoloIntent(
-                        rawPrompt = liveUserText,
-                        isCanvasOpen = curCanvas.isOpen,
-                        hasExistingVisual = curCanvas.frames.isNotEmpty(),
-                        isArCameraEnabled = curCanvas.isArCameraEnabled,
-                        currentFacing = curCanvas.cameraFacing
-                    )
-                    if (detected != null) {
-                        lastLiveSoulHoloTranscript = liveUserText
-                        val isCameraVisionCmd = detected is com.example.core.holocanvas.HoloIntent.OpenCameraAndDetect ||
-                            detected is com.example.core.holocanvas.HoloIntent.DetectCameraNow ||
-                            detected is com.example.core.holocanvas.HoloIntent.SwitchCameraFacing
-                        handleHoloCanvasIntent(detected, speakResult = isCameraVisionCmd)
+                if (soul.isActive && liveUserText.length >= 4 &&
+                    liveUserText != lastLiveSoulHoloTranscript &&
+                    liveUserText != lastLiveSoulMediaTranscript
+                ) {
+                    // Debounce streaming partial Live Soul transcripts (~750ms) so Holo-Canvas / Media triggers
+                    // fire cleanly ONCE on the complete sentence instead of cancelling & thrashing frames mid-speech!
+                    liveSoulTranscriptJob?.cancel()
+                    liveSoulTranscriptJob = viewModelScope.launch {
+                        delay(750L)
+                        if (!liveSoulEngine.state.value.isActive) return@launch
+                        val settledText = liveSoulEngine.state.value.liveUserTranscript.trim()
+                        if (settledText.length < 4) return@launch
+
+                        if (settledText != lastLiveSoulHoloTranscript) {
+                            val curCanvas = _hudState.value.holoCanvas
+                            val detected = com.example.core.holocanvas.HoloCanvasEngine.detectHoloIntent(
+                                rawPrompt = settledText,
+                                isCanvasOpen = curCanvas.isOpen,
+                                hasExistingVisual = curCanvas.frames.isNotEmpty(),
+                                isArCameraEnabled = curCanvas.isArCameraEnabled,
+                                currentFacing = curCanvas.cameraFacing
+                            )
+                            if (detected != null) {
+                                lastLiveSoulHoloTranscript = settledText
+                                val isCameraVisionCmd = detected is com.example.core.holocanvas.HoloIntent.OpenCameraAndDetect ||
+                                    detected is com.example.core.holocanvas.HoloIntent.DetectCameraNow ||
+                                    detected is com.example.core.holocanvas.HoloIntent.SwitchCameraFacing
+                                handleHoloCanvasIntent(detected, speakResult = isCameraVisionCmd)
+                                return@launch
+                            }
+                        }
+
+                        if (settledText != lastLiveSoulMediaTranscript) {
+                            val parsedMedia = MediaCommandParser.parse(settledText)
+                            if (parsedMedia is ParsedMediaIntent.PlayStreaming) {
+                                lastLiveSoulMediaTranscript = settledText
+                                handlePlayStreamingMedia(
+                                    query = parsedMedia.query,
+                                    provider = parsedMedia.provider,
+                                    isBangla = parsedMedia.isBangla
+                                )
+                            } else if (parsedMedia is ParsedMediaIntent.PlayLocalAudio) {
+                                lastLiveSoulMediaTranscript = settledText
+                                handlePlayLocalAudio(
+                                    query = parsedMedia.query,
+                                    isBangla = parsedMedia.isBangla
+                                )
+                            }
+                        }
                     }
                 }
                 _hudState.update { state ->
@@ -1336,15 +1375,30 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         isBangla: Boolean
     ) {
         viewModelScope.launch {
-            val useBangla = isBangla || settings.value.languageMode == "BN"
-            JarvisAccessibilityBridge.refreshSystemEnabledStatus(appContext)
-            val result = mediaController.playOnStreamingApp(query, provider)
-            val reply = if (useBangla) result.messageBn else result.messageEn
-            repository.logAction(
-                "core/media_controller",
-                "Streaming [${provider.label}]: '$query' (autoPlayArmed=${result.autoPlayArmed})"
-            )
-            replyAndSpeak(reply)
+            try {
+                // Cleanly pause Live Soul audio & TTS BEFORE launching YouTube/music app so audio streams never collide or crash!
+                pauseLiveSoulSilently("Paused for music playback")
+                voiceEngine.stopSpeaking()
+                delay(120L)
+
+                val useBangla = isBangla || settings.value.languageMode == "BN"
+                runCatching { JarvisAccessibilityBridge.refreshSystemEnabledStatus(appContext) }
+                val result = mediaController.playOnStreamingApp(query, provider)
+                val reply = if (useBangla) result.messageBn else result.messageEn
+                repository.logAction(
+                    "core/media_controller",
+                    "Streaming [${provider.label}]: '$query' (autoPlayArmed=${result.autoPlayArmed})"
+                )
+                repository.addMessage(MessageRole.JARVIS, reply, InteractionMode.HUD)
+                if (result.success) {
+                    showToast(reply)
+                } else {
+                    replyAndSpeak(reply)
+                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "Streaming media launch failed safely", t)
+                showToast("স্যার, গানটি চালু করতে সমস্যা হয়েছে। আবার চেষ্টা করুন।")
+            }
         }
     }
 
@@ -1353,64 +1407,68 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         isBangla: Boolean
     ) {
         viewModelScope.launch {
-            val useBangla = isBangla || settings.value.languageMode == "BN"
-            val outcome = withContext(Dispatchers.IO) {
-                LocalAudioLibrary.searchLocalAudio(appContext, query)
-            }
+            try {
+                pauseLiveSoulSilently("Paused for music playback")
+                voiceEngine.stopSpeaking()
+                delay(120L)
 
-            if (!outcome.permissionGranted) {
-                deferredLocalAudioAfterPermission = query to useBangla
-                _needsAudioPermissionPrompt.value = true
-                val prompt = if (useBangla) {
-                    "স্যার, আপনার ফোনের অফলাইন গান খুঁজতে অডিও লাইব্রেরি অনুমতি প্রয়োজন। অনুগ্রহ করে অনুমতি দিন।"
-                } else {
-                    "Sir, I need Audio Library permission to search your device's local songs. Please allow access."
+                val useBangla = isBangla || settings.value.languageMode == "BN"
+                val outcome = withContext(Dispatchers.IO) {
+                    LocalAudioLibrary.searchLocalAudio(appContext, query)
                 }
-                replyAndSpeak(prompt)
-                return@launch
-            }
 
-            if (outcome.matches.isEmpty()) {
-                val notFoundQuestion = if (useBangla) {
-                    "স্যার, আপনার ফোনে '$query' গানটি পাওয়া যায়নি। আমি কি এটি ইউটিউবে বাজাবো?"
-                } else {
-                    "Sir, I couldn't find '$query' on your phone. Would you like me to play it on YouTube instead?"
-                }
-                repository.addMessage(MessageRole.JARVIS, notFoundQuestion, InteractionMode.HUD)
-                voiceEngine.speak(notFoundQuestion, forceSpeak = true)
-                _pendingConfirmation.value = PendingConfirmation(
-                    title = if (useBangla) "ইউটিউবে গানটি চালাবেন?" else "Play on YouTube Instead?",
-                    description = notFoundQuestion,
-                    moduleTag = "core/media_controller (YouTube Fallback)",
-                    onConfirm = {
-                        handlePlayStreamingMedia(query, StreamingProvider.YOUTUBE, useBangla)
+                if (!outcome.permissionGranted) {
+                    deferredLocalAudioAfterPermission = query to useBangla
+                    _needsAudioPermissionPrompt.value = true
+                    val prompt = if (useBangla) {
+                        "স্যার, আপনার ফোনের অফলাইন গান খুঁজতে অডিও লাইব্রেরি অনুমতি প্রয়োজন। অনুগ্রহ করে অনুমতি দিন।"
+                    } else {
+                        "Sir, I need Audio Library permission to search your device's local songs. Please allow access."
                     }
-                )
-                return@launch
-            }
+                    replyAndSpeak(prompt)
+                    return@launch
+                }
 
-            val bestTrack = outcome.matches.first()
-            val builtInMode = settings.value.localAudioPlayerMode == "BUILTIN_HUD"
-            val launchResult = if (builtInMode) {
-                mediaController.playTrackInBuiltInMiniPlayer(
-                    track = bestTrack,
-                    queue = outcome.matches
-                )
-            } else {
-                mediaController.playTrackInExternalPlayer(bestTrack)
-            }
+                if (outcome.matches.isEmpty()) {
+                    val notFoundQuestion = if (useBangla) {
+                        "স্যার, আপনার ফোনে '$query' গানটি পাওয়া যায়নি। আমি কি এটি ইউটিউবে বাজাবো?"
+                    } else {
+                        "Sir, I couldn't find '$query' on your phone. Would you like me to play it on YouTube instead?"
+                    }
+                    repository.addMessage(MessageRole.JARVIS, notFoundQuestion, InteractionMode.HUD)
+                    voiceEngine.speak(notFoundQuestion, forceSpeak = true)
+                    _pendingConfirmation.value = PendingConfirmation(
+                        title = if (useBangla) "ইউটিউবে গানটি চালাবেন?" else "Play on YouTube Instead?",
+                        description = notFoundQuestion,
+                        moduleTag = "core/media_controller (YouTube Fallback)",
+                        onConfirm = {
+                            handlePlayStreamingMedia(query, StreamingProvider.YOUTUBE, useBangla)
+                        }
+                    )
+                    return@launch
+                }
 
-            val msg = if (useBangla) launchResult.messageBn else launchResult.messageEn
-            repository.logAction(
-                "core/media_controller",
-                "Local Audio (${if (builtInMode) "Mini-Player" else "External"}): '${bestTrack.title}' by ${bestTrack.cleanArtist}"
-            )
-            repository.addMessage(MessageRole.JARVIS, msg, InteractionMode.HUD)
-            if (builtInMode) {
-                // Keep music uninterrupted when playing directly inside JARVIS Mini-Player
+                val bestTrack = outcome.matches.first()
+                val builtInMode = settings.value.localAudioPlayerMode == "BUILTIN_HUD"
+                val launchResult = if (builtInMode) {
+                    mediaController.playTrackInBuiltInMiniPlayer(
+                        track = bestTrack,
+                        queue = outcome.matches
+                    )
+                } else {
+                    mediaController.playTrackInExternalPlayer(bestTrack)
+                }
+
+                val msg = if (useBangla) launchResult.messageBn else launchResult.messageEn
+                repository.logAction(
+                    "core/media_controller",
+                    "Local Audio (${if (builtInMode) "Mini-Player" else "External"}): '${bestTrack.title}' by ${bestTrack.cleanArtist}"
+                )
+                repository.addMessage(MessageRole.JARVIS, msg, InteractionMode.HUD)
                 showToast(msg)
-            } else {
-                voiceEngine.speak(msg)
+            } catch (t: Throwable) {
+                Log.e(TAG, "Local audio playback failed safely", t)
+                showToast("স্যার, লোকাল গান চালু করতে সমস্যা হয়েছে।")
             }
         }
     }
@@ -4196,24 +4254,48 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     /**
-     * Releases previous Holo-Canvas Bitmaps / ImageBitmaps after Compose detaches them from the tree,
-     * preventing both OutOfMemoryError crashes and "Cannot draw a recycled bitmap" exceptions.
+     * Deletes/removes the currently displayed photo, animation storyboard, or formula board
+     * inside Holo-Canvas while keeping Holo-Canvas cleanly open and ready for the next creation.
      */
+    fun clearHoloCanvasMedia() {
+        holoCanvasJob?.cancel()
+        val oldFrames = _hudState.value.holoCanvas.frames
+        _hudState.update {
+            it.copy(
+                holoCanvas = it.holoCanvas.copy(
+                    mode = if (it.holoCanvas.isArCameraEnabled) {
+                        com.example.core.holocanvas.HoloCanvasMode.LIVE_CAMERA_SCAN
+                    } else {
+                        com.example.core.holocanvas.HoloCanvasMode.HOLO_IMAGE
+                    },
+                    currentPrompt = "",
+                    baseVisualPrompt = "",
+                    isLoading = false,
+                    loadingStatus = "",
+                    formulaBoard = null,
+                    frames = emptyList(),
+                    entityDetails = null,
+                    errorMessage = null,
+                    generationToken = System.currentTimeMillis()
+                )
+            )
+        }
+        releaseHoloFramesSafely(oldFrames)
+        scheduleHoloCanvasIdleAutoReturn()
+        showToast("ছবি মুছে ফেলা হয়েছে")
+    }
+
+    /**
+     * Drops references to previous Holo-Canvas frames without manually calling `Bitmap.recycle()`.
+     * On Android 8+ (API 26+), Bitmap pixel buffers live in native memory managed by `NativeAllocationRegistry`
+     * and are safely freed by GC once Jetpack Compose's RenderThread finishes drawing exiting AnimatedContent slots.
+     */
+    @Suppress("UNUSED_PARAMETER")
     private fun releaseHoloFramesSafely(
         oldFrames: List<com.example.core.holocanvas.HoloStoryboardFrame>,
         keepBitmaps: Set<Bitmap> = emptySet()
     ) {
-        if (oldFrames.isEmpty()) return
-        viewModelScope.launch(Dispatchers.Default) {
-            delay(750L)
-            val currentlyDisplayed = _hudState.value.holoCanvas.frames.mapTo(HashSet()) { it.bitmap }
-            oldFrames.forEach { frame ->
-                val bmp = frame.bitmap
-                if (bmp !in currentlyDisplayed && bmp !in keepBitmaps && !bmp.isRecycled) {
-                    runCatching { bmp.recycle() }
-                }
-            }
-        }
+        // Intentionally do NOT call bmp.recycle() here to avoid HWUI / Skia "trying to use a recycled bitmap" crashes.
     }
 
     private suspend fun buildSafeHoloFrame(
@@ -4459,6 +4541,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             closeHoloCanvas()
             return
         }
+        if (intent is com.example.core.holocanvas.HoloIntent.ClearMedia) {
+            clearHoloCanvasMedia()
+            return
+        }
         if (intent is com.example.core.holocanvas.HoloIntent.WakeAndReady) {
             _selectedTab.value = JarvisTab.HUD
             _hudState.update {
@@ -4488,7 +4574,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         holoCanvasJob = viewModelScope.launch {
             when (intent) {
                 is com.example.core.holocanvas.HoloIntent.WakeAndReady,
-                is com.example.core.holocanvas.HoloIntent.CloseCanvas -> Unit
+                is com.example.core.holocanvas.HoloIntent.CloseCanvas,
+                is com.example.core.holocanvas.HoloIntent.ClearMedia -> Unit
 
                 is com.example.core.holocanvas.HoloIntent.FormulaBoard -> {
                     _hudState.update {
@@ -5102,6 +5189,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         super.onCleared()
         holoCanvasJob?.cancel()
         holoCanvasIdleJob?.cancel()
+        liveSoulTranscriptJob?.cancel()
         voiceCalibrationJob?.cancel()
         volumeFeedbackJob?.cancel()
         moodLoopJob?.cancel()

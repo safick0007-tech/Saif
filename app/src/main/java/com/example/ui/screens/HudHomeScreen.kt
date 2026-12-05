@@ -221,6 +221,7 @@ fun HudHomeScreen(
     onHoloCameraFrameCaptured: (Bitmap) -> Unit = {},
     onSaveHoloToGallery: (Int) -> Unit = {},
     onShareHoloProjection: (Int) -> Unit = {},
+    onClearHoloMedia: () -> Unit = {},
     onCloseHoloCanvas: () -> Unit = {},
     onSubmitHoloPrompt: (String) -> Unit = {},
     onHoloSilentVoiceClick: () -> Unit = {},
@@ -652,6 +653,7 @@ fun HudHomeScreen(
                                     onSpeakText = onSpeakText,
                                     onSaveToGallery = onSaveHoloToGallery,
                                     onShareProjection = onShareHoloProjection,
+                                    onClearMedia = onClearHoloMedia,
                                     onClose = onCloseHoloCanvas,
                                     modifier = Modifier.fillMaxSize()
                                 )

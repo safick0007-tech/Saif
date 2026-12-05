@@ -20,25 +20,25 @@ enum class HoloStyle(
     val label: String,
     val promptDirective: String
 ) {
-    BLUE_HOLOGRAM(
-        id = "BLUE_HOLOGRAM",
-        label = "Blue Hologram",
-        promptDirective = "futuristic translucent glowing cyan and neon-blue holographic projection floating in dark pitch-black space, subtle laser wireframe contours, volumetric cyan light beams, Iron Man JARVIS hologram aesthetic, crisp high detail"
-    ),
     REALISTIC_4K(
         id = "REALISTIC_4K",
         label = "4K Realistic",
-        promptDirective = "ultra-detailed 4K photorealistic cinematic render, dramatic volumetric rim lighting, lifelike textures, crisp focus, rich depth, dark studio atmosphere"
+        promptDirective = "ultra-detailed 4K photorealistic natural photography, crisp focus, lifelike natural textures, realistic lighting and proportions, centered subject"
+    ),
+    BLUE_HOLOGRAM(
+        id = "BLUE_HOLOGRAM",
+        label = "Blue Hologram",
+        promptDirective = "glowing translucent cyan-blue 3D light hologram of the exact subject on a clean dark black background, crisp neon outline, accurate anatomy and shape"
     ),
     STATUE_3D(
         id = "STATUE_3D",
         label = "3D Statue",
-        promptDirective = "museum-grade intricately sculpted 3D metallic silver and crystal-blue holographic statue standing on a sleek glowing circular dark pedestal, dramatic rim lighting, 3D Octane render"
+        promptDirective = "museum-grade intricately sculpted 3D marble and metallic statue of the exact subject on a sleek dark pedestal, dramatic studio rim lighting, sharp 3D render"
     ),
     BLUEPRINT(
         id = "BLUEPRINT",
         label = "Blueprint",
-        promptDirective = "clean futuristic CAD engineering blueprint schematic on deep midnight-navy background, luminous electric cyan vector outlines, technical dimension grid, geometric cross-section details"
+        promptDirective = "clean technical engineering blueprint schematic of the exact subject on deep midnight-navy background, luminous cyan vector outlines, crisp architectural grid"
     )
 }
 
@@ -78,7 +78,7 @@ data class HoloEntityDetails(
 data class HoloCanvasUiState(
     val isOpen: Boolean = false,
     val mode: HoloCanvasMode = HoloCanvasMode.HOLO_IMAGE,
-    val selectedStyle: HoloStyle = HoloStyle.BLUE_HOLOGRAM,
+    val selectedStyle: HoloStyle = HoloStyle.REALISTIC_4K,
     val currentPrompt: String = "",
     val baseVisualPrompt: String = "",
     val isLoading: Boolean = false,
@@ -99,6 +99,7 @@ data class HoloCanvasUiState(
 sealed interface HoloIntent {
     data class WakeAndReady(val wakeText: String) : HoloIntent
     data object CloseCanvas : HoloIntent
+    data object ClearMedia : HoloIntent
     data class FormulaBoard(val prompt: String) : HoloIntent
     data class SingleProjection(val prompt: String, val preferredStyle: HoloStyle? = null) : HoloIntent
     data class MotionStoryboard(val prompt: String, val preferredStyle: HoloStyle? = null) : HoloIntent

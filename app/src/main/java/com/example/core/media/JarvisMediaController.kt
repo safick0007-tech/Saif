@@ -68,6 +68,8 @@ class JarvisMediaController(
     private val _miniPlayerState = MutableStateFlow(MiniPlayerUiState())
     val miniPlayerState: StateFlow<MiniPlayerUiState> = _miniPlayerState.asStateFlow()
 
+    private val mediaPlayerLock = Any()
+    @Volatile
     private var mediaPlayer: MediaPlayer? = null
     private var progressJob: Job? = null
     private var playlist: List<LocalAudioTrack> = emptyList()
@@ -250,12 +252,15 @@ class JarvisMediaController(
                         .build()
                 )
                 setDataSource(context, track.contentUri)
-                setOnCompletionListener {
-                    if (playlist.size > 1) {
-                        val nextIdx = (currentIndex + 1) % playlist.size
-                        startInternalMediaPlayerAt(nextIdx)
-                    } else {
-                        _miniPlayerState.update { it.copy(isPlaying = false, positionMs = it.durationMs) }
+                setOnCompletionListener { completed ->
+                    runCatching {
+                        if (completed !== mediaPlayer) return@setOnCompletionListener
+                        if (playlist.size > 1) {
+                            val nextIdx = (currentIndex + 1) % playlist.size
+                            startInternalMediaPlayerAt(nextIdx)
+                        } else {
+                            _miniPlayerState.update { it.copy(isPlaying = false, positionMs = it.durationMs) }
+                        }
                     }
                 }
                 setOnErrorListener { _, what, extra ->
@@ -266,8 +271,10 @@ class JarvisMediaController(
                 prepare()
                 start()
             }
-            mediaPlayer = mp
-            val dur = mp.duration.toLong().coerceAtLeast(track.durationMs)
+            synchronized(mediaPlayerLock) {
+                mediaPlayer = mp
+            }
+            val dur = runCatching { mp.duration.toLong() }.getOrDefault(track.durationMs).coerceAtLeast(track.durationMs)
             _miniPlayerState.value = MiniPlayerUiState(
                 isVisible = true,
                 currentTrack = track,
@@ -283,11 +290,12 @@ class JarvisMediaController(
                 messageEn = "Now playing '${track.title}' by ${track.cleanArtist} on JARVIS Mini-Player, Sir.",
                 messageBn = "স্যার, জার্ভিস মিনি-প্লেয়ারে '${track.title}' বাজানো হচ্ছে।"
             )
-        } catch (e: Exception) {
-            Log.e(TAG, "Built-in MediaPlayer failed for ${track.title}", e)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Built-in MediaPlayer failed for ${track.title}", t)
+            releaseMediaPlayerOnly()
             MediaLaunchResult(
                 success = false,
-                messageEn = "Could not play '${track.title}': ${e.localizedMessage ?: "Unsupported format"}.",
+                messageEn = "Could not play '${track.title}': ${t.localizedMessage ?: "Unsupported format"}.",
                 messageBn = "স্যার, '${track.title}' গানটি চালানো যায়নি।"
             )
         }
@@ -503,12 +511,15 @@ class JarvisMediaController(
     private fun releaseMediaPlayerOnly() {
         progressJob?.cancel()
         progressJob = null
-        runCatching {
-            mediaPlayer?.stop()
-            mediaPlayer?.reset()
-            mediaPlayer?.release()
+        synchronized(mediaPlayerLock) {
+            val mp = mediaPlayer
+            mediaPlayer = null
+            if (mp != null) {
+                runCatching { if (mp.isPlaying) mp.stop() }
+                runCatching { mp.reset() }
+                runCatching { mp.release() }
+            }
         }
-        mediaPlayer = null
     }
 
     fun release() {

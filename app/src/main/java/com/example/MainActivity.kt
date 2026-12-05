@@ -445,6 +445,7 @@ private fun MarkLviiApp(
                                 onHoloCameraFrameCaptured = { viewModel.onHoloLiveCameraFrame(it) },
                                 onSaveHoloToGallery = { idx -> viewModel.saveHoloCanvasToGallery(idx) },
                                 onShareHoloProjection = { idx -> viewModel.shareHoloCanvasProjection(idx) },
+                                onClearHoloMedia = { viewModel.clearHoloCanvasMedia() },
                                 onCloseHoloCanvas = { viewModel.closeHoloCanvas() },
                                 onSubmitHoloPrompt = { viewModel.submitHoloCanvasPrompt(it) },
                                 onHoloSilentVoiceClick = { viewModel.toggleHoloCanvasSilentVoice() },

@@ -1237,7 +1237,9 @@ private fun DrawScope.drawAeroFaceBubbles(
     specs.forEachIndexed { idx, (nx, ny, rDp) ->
         val driftX = cos(flowPhase + idx * 0.9f).toFloat() * faceSize * 0.025f * (1f + speechEnergy * 0.5f)
         val driftY = sin(flowPhase * 1.1f + idx * 1.2f).toFloat() * faceSize * 0.032f
-        val bx = (cx + nx * faceSize + driftX).coerceIn(8.dp.toPx(), canvasWidth - 8.dp.toPx())
+        val padPx = 8.dp.toPx()
+        val maxX = (canvasWidth - padPx).coerceAtLeast(padPx)
+        val bx = (cx + nx * faceSize + driftX).coerceIn(padPx, maxX)
         val by = fy0 + ny * faceSize + driftY
         val br = rDp.dp.toPx()
         val tint = if (idx % 2 == 0) Color(0xFF72D2FF) else Color(0xFFFF9CE8)

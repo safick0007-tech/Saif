@@ -63,6 +63,7 @@ import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.CenterFocusStrong
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
@@ -156,6 +157,7 @@ fun HoloCanvasOverlay(
     onSpeakText: (String) -> Unit,
     onSaveToGallery: (activeFrameIndex: Int) -> Unit,
     onShareProjection: (activeFrameIndex: Int) -> Unit,
+    onClearMedia: () -> Unit = {},
     onClose: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -357,6 +359,39 @@ fun HoloCanvasOverlay(
                         }
                     }
 
+                    if (state.frames.isNotEmpty() || state.formulaBoard != null) {
+                        Spacer(Modifier.width(4.dp))
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = HudCrimsonAlert.copy(alpha = 0.22f),
+                            border = BorderStroke(1.dp, HudCrimsonAlert.copy(alpha = 0.85f)),
+                            modifier = Modifier
+                                .testTag("holo_overlay_delete_button")
+                                .clickable { onClearMedia() }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.DeleteOutline,
+                                    contentDescription = "Delete current photo or animation",
+                                    tint = HudCrimsonAlert,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(Modifier.width(3.dp))
+                                Text(
+                                    text = "মুছুন",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        color = Color(0xFFFFD6D6),
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 10.sp
+                                    )
+                                )
+                            }
+                        }
+                    }
+
                     Spacer(Modifier.width(4.dp))
 
                     IconButton(
@@ -500,13 +535,12 @@ fun HoloCanvasOverlay(
                                 } else 0f
 
                                 AnimatedContent(
-                                    targetState = safeIdx,
+                                    targetState = currentFrame,
                                     transitionSpec = {
                                         fadeIn(tween(650)) togetherWith fadeOut(tween(450))
                                     },
                                     label = "holo_storyboard_frame"
-                                ) { idx ->
-                                    val frame = state.frames[idx.coerceIn(0, state.frames.lastIndex)]
+                                ) { frame ->
                                     val safeImg = remember(frame.bitmap, frame.imageBitmap) {
                                         if (frame.isRenderable) {
                                             frame.imageBitmap ?: runCatching { frame.bitmap.asImageBitmap() }.getOrNull()
@@ -632,6 +666,7 @@ fun HoloCanvasOverlay(
                     Canvas(modifier = Modifier.fillMaxSize()) {
                         val w = size.width
                         val h = size.height
+                        if (w < 24f || h < 24f) return@Canvas
 
                         // Subtle horizontal scanline texture
                         val lineStep = 14f
@@ -649,7 +684,9 @@ fun HoloCanvasOverlay(
                         // Active laser scanline sweep during reveal or loading
                         val sweepFraction = if (state.isLoading) particlePhase else scanReveal.value
                         if (state.isLoading || sweepFraction < 0.99f) {
-                            val beamY = h * sweepFraction
+                            val beamY = (h * sweepFraction).coerceIn(0f, h)
+                            val gradStartY = (beamY - 26f).coerceIn(0f, (h - 2f).coerceAtLeast(0f))
+                            val gradEndY = (beamY + 26f).coerceIn(gradStartY + 1f, h)
                             drawRect(
                                 brush = Brush.verticalGradient(
                                     colors = listOf(
@@ -657,11 +694,11 @@ fun HoloCanvasOverlay(
                                         HoloNeonCyan.copy(alpha = 0.34f),
                                         Color.Transparent
                                     ),
-                                    startY = (beamY - 26f).coerceAtLeast(0f),
-                                    endY = (beamY + 26f).coerceAtMost(h)
+                                    startY = gradStartY,
+                                    endY = gradEndY
                                 ),
-                                topLeft = Offset(0f, (beamY - 26f).coerceAtLeast(0f)),
-                                size = androidx.compose.ui.geometry.Size(w, 52f)
+                                topLeft = Offset(0f, gradStartY),
+                                size = androidx.compose.ui.geometry.Size(w, (gradEndY - gradStartY).coerceAtLeast(1f))
                             )
                             drawLine(
                                 color = HoloNeonCyan.copy(alpha = 0.85f),
@@ -672,6 +709,7 @@ fun HoloCanvasOverlay(
                         }
 
                         // Drifting holographic particles
+                        val maxParticleX = (w - 6f).coerceAtLeast(6f)
                         for (i in 0 until 18) {
                             val seedX = ((i * 73 + 19) % 100) / 100f
                             val seedY = ((i * 41 + 7) % 100) / 100f
@@ -680,7 +718,7 @@ fun HoloCanvasOverlay(
                             drawCircle(
                                 color = HoloNeonCyan.copy(alpha = 0.25f + (i % 3) * 0.12f),
                                 radius = (1.6f + (i % 3) * 0.9f),
-                                center = Offset((w * seedX + xWobble).coerceIn(6f, w - 6f), h * yNorm),
+                                center = Offset((w * seedX + xWobble).coerceIn(6f, maxParticleX), h * yNorm),
                                 blendMode = BlendMode.Plus
                             )
                         }
@@ -979,6 +1017,7 @@ fun InlineHoloCanvasStage(
     onSpeakText: (String) -> Unit,
     onSaveToGallery: (activeFrameIndex: Int) -> Unit,
     onShareProjection: (activeFrameIndex: Int) -> Unit,
+    onClearMedia: () -> Unit = {},
     onClose: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -1323,6 +1362,28 @@ fun InlineHoloCanvasStage(
                         }
                     }
 
+                    // Compact Delete / Remove Photo icon (visible when a photo, animation, or board is displayed)
+                    if (hasExportableContent) {
+                        Surface(
+                            shape = CircleShape,
+                            color = HudCrimsonAlert.copy(alpha = 0.22f),
+                            border = BorderStroke(1.dp, HudCrimsonAlert.copy(alpha = 0.9f)),
+                            modifier = Modifier
+                                .size(28.dp)
+                                .testTag("inline_holo_delete_button")
+                                .clickable { onClearMedia() }
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Default.DeleteOutline,
+                                    contentDescription = "Delete or remove photo from Holo-Canvas",
+                                    tint = Color(0xFFFF8A8A),
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            }
+                        }
+                    }
+
                     // Compact Close X button
                     Surface(
                         shape = CircleShape,
@@ -1469,13 +1530,12 @@ fun InlineHoloCanvasStage(
                             } else 0f
 
                             AnimatedContent(
-                                targetState = safeIdx,
+                                targetState = currentFrame,
                                 transitionSpec = {
                                     fadeIn(tween(600)) togetherWith fadeOut(tween(420))
                                 },
                                 label = "inline_storyboard_frame"
-                            ) { idx ->
-                                val frame = state.frames[idx.coerceIn(0, state.frames.lastIndex)]
+                            ) { frame ->
                                 val safeImg = remember(frame.bitmap, frame.imageBitmap) {
                                     if (frame.isRenderable) {
                                         frame.imageBitmap ?: runCatching { frame.bitmap.asImageBitmap() }.getOrNull()
@@ -1733,6 +1793,7 @@ fun InlineHoloCanvasStage(
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     val w = size.width
                     val h = size.height
+                    if (w < 24f || h < 24f) return@Canvas
                     val lineStep = 14f
                     var ly = 0f
                     while (ly < h) {
@@ -1747,7 +1808,9 @@ fun InlineHoloCanvasStage(
                     val sweepFraction = if (state.isLoading || state.isScanningCamera) particlePhase else scanReveal.value
                     if (state.isLoading || state.isScanningCamera || (hasExportableContent && sweepFraction < 0.99f)) {
                         val beamColor = if (state.isScanningCamera) HudEmerald else HoloNeonCyan
-                        val beamY = h * sweepFraction
+                        val beamY = (h * sweepFraction).coerceIn(0f, h)
+                        val gradStartY = (beamY - 22f).coerceIn(0f, (h - 2f).coerceAtLeast(0f))
+                        val gradEndY = (beamY + 22f).coerceIn(gradStartY + 1f, h)
                         drawRect(
                             brush = Brush.verticalGradient(
                                 colors = listOf(
@@ -1755,11 +1818,11 @@ fun InlineHoloCanvasStage(
                                     beamColor.copy(alpha = 0.34f),
                                     Color.Transparent
                                 ),
-                                startY = (beamY - 22f).coerceAtLeast(0f),
-                                endY = (beamY + 22f).coerceAtMost(h)
+                                startY = gradStartY,
+                                endY = gradEndY
                             ),
-                            topLeft = Offset(0f, (beamY - 22f).coerceAtLeast(0f)),
-                            size = androidx.compose.ui.geometry.Size(w, 44f)
+                            topLeft = Offset(0f, gradStartY),
+                            size = androidx.compose.ui.geometry.Size(w, (gradEndY - gradStartY).coerceAtLeast(1f))
                         )
                         drawLine(
                             color = beamColor.copy(alpha = 0.85f),
@@ -1785,6 +1848,7 @@ fun InlineHoloCanvasStage(
                         drawLine(reticleColor.copy(alpha = 0.8f), Offset(cx, cy - radius - 14f), Offset(cx, cy - radius + 8f), 2f)
                         drawLine(reticleColor.copy(alpha = 0.8f), Offset(cx, cy + radius - 8f), Offset(cx, cy + radius + 14f), 2f)
                     }
+                    val maxParticleX = (w - 6f).coerceAtLeast(6f)
                     for (i in 0 until 14) {
                         val seedX = ((i * 73 + 19) % 100) / 100f
                         val seedY = ((i * 41 + 7) % 100) / 100f
@@ -1793,7 +1857,7 @@ fun InlineHoloCanvasStage(
                         drawCircle(
                             color = HoloNeonCyan.copy(alpha = 0.24f + (i % 3) * 0.12f),
                             radius = (1.5f + (i % 3) * 0.8f),
-                            center = Offset((w * seedX + xWobble).coerceIn(6f, w - 6f), h * yNorm),
+                            center = Offset((w * seedX + xWobble).coerceIn(6f, maxParticleX), h * yNorm),
                             blendMode = BlendMode.Plus
                         )
                     }
@@ -1856,41 +1920,82 @@ fun InlineHoloCanvasStage(
                     }
                 }
 
-                if (zoomScale != 1f || tiltRotX != 0f || tiltRotY != 0f) {
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = Color(0xBB030E1C),
-                        border = BorderStroke(1.dp, JarvisGoldBright.copy(alpha = 0.65f)),
+                // Top-Start stage controls: clear Delete/Remove photo pill + Reset 3D pill
+                if (hasExportableContent || zoomScale != 1f || tiltRotX != 0f || tiltRotY != 0f) {
+                    Row(
                         modifier = Modifier
                             .align(Alignment.TopStart)
-                            .padding(8.dp)
-                            .clickable {
-                                zoomScale = 1f
-                                panOffsetX = 0f
-                                panOffsetY = 0f
-                                tiltRotX = 0f
-                                tiltRotY = 0f
-                            }
+                            .padding(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Refresh,
-                                contentDescription = "Reset 3D view",
-                                tint = JarvisGoldBright,
-                                modifier = Modifier.size(12.dp)
-                            )
-                            Spacer(Modifier.width(3.dp))
-                            Text(
-                                text = "RESET",
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    color = JarvisGoldBright,
-                                    fontSize = 9.5.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            )
+                        if (hasExportableContent) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = Color(0xCC2A0810),
+                                border = BorderStroke(1.dp, HudCrimsonAlert.copy(alpha = 0.85f)),
+                                modifier = Modifier
+                                    .testTag("inline_holo_stage_delete_pill")
+                                    .clickable { onClearMedia() }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.DeleteOutline,
+                                        contentDescription = "Delete generated photo or animation",
+                                        tint = Color(0xFFFF8A8A),
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Spacer(Modifier.width(3.dp))
+                                    Text(
+                                        text = "মুছুন",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            color = Color(0xFFFFD6D6),
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    )
+                                }
+                            }
+                        }
+
+                        if (zoomScale != 1f || tiltRotX != 0f || tiltRotY != 0f) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = Color(0xBB030E1C),
+                                border = BorderStroke(1.dp, JarvisGoldBright.copy(alpha = 0.65f)),
+                                modifier = Modifier
+                                    .clickable {
+                                        zoomScale = 1f
+                                        panOffsetX = 0f
+                                        panOffsetY = 0f
+                                        tiltRotX = 0f
+                                        tiltRotY = 0f
+                                    }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Refresh,
+                                        contentDescription = "Reset 3D view",
+                                        tint = JarvisGoldBright,
+                                        modifier = Modifier.size(12.dp)
+                                    )
+                                    Spacer(Modifier.width(3.dp))
+                                    Text(
+                                        text = "RESET",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            color = JarvisGoldBright,
+                                            fontSize = 9.5.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    )
+                                }
+                            }
                         }
                     }
                 }

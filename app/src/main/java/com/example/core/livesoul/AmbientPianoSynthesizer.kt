@@ -25,7 +25,9 @@ class AmbientPianoSynthesizer(
     private val scope: CoroutineScope
 ) {
     private val sampleRate = 24_000
+    private val trackLock = Any()
     private var synthJob: Job? = null
+    @Volatile
     private var audioTrack: AudioTrack? = null
 
     @Volatile
@@ -74,15 +76,27 @@ class AmbientPianoSynthesizer(
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .setBufferSizeInBytes(minBuf * 2)
                     .build()
-            } catch (e: Exception) {
-                Log.w(TAG, "Unable to initialize ambient piano AudioTrack", e)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Unable to initialize ambient piano AudioTrack", t)
                 running = false
                 return@launch
             }
 
-            audioTrack = track
+            if (track.state != AudioTrack.STATE_INITIALIZED) {
+                runCatching { track.release() }
+                running = false
+                return@launch
+            }
+
+            synchronized(trackLock) {
+                audioTrack = track
+            }
             try {
-                track.play()
+                synchronized(trackLock) {
+                    if (running && audioTrack === track) {
+                        track.play()
+                    }
+                }
                 val chunkSamples = 1200 // 50ms chunks
                 val pcmBuffer = ShortArray(chunkSamples)
                 val chordDurationSec = 4.6
@@ -130,12 +144,34 @@ class AmbientPianoSynthesizer(
                     }
 
                     if (!running) break
-                    track.write(pcmBuffer, 0, pcmBuffer.size, AudioTrack.WRITE_BLOCKING)
+                    var offset = 0
+                    while (offset < pcmBuffer.size && running && isActive) {
+                        val written = synchronized(trackLock) {
+                            if (!running || audioTrack !== track || track.state != AudioTrack.STATE_INITIALIZED) {
+                                -1
+                            } else {
+                                runCatching {
+                                    track.write(pcmBuffer, offset, pcmBuffer.size - offset, AudioTrack.WRITE_NON_BLOCKING)
+                                }.getOrDefault(-1)
+                            }
+                        }
+                        if (written < 0) break
+                        if (written == 0) {
+                            kotlinx.coroutines.delay(12L)
+                            continue
+                        }
+                        offset += written
+                    }
                 }
-            } catch (e: Exception) {
-                Log.w(TAG, "Ambient piano playback ended: ${e.localizedMessage}")
+            } catch (t: Throwable) {
+                Log.w(TAG, "Ambient piano playback ended: ${t.localizedMessage}")
             } finally {
-                releaseTrack(track)
+                synchronized(trackLock) {
+                    if (audioTrack === track) {
+                        audioTrack = null
+                    }
+                    releaseTrackLocked(track)
+                }
             }
         }
     }
@@ -144,20 +180,27 @@ class AmbientPianoSynthesizer(
         running = false
         synthJob?.cancel()
         synthJob = null
-        audioTrack?.let { releaseTrack(it) }
-        audioTrack = null
+        synchronized(trackLock) {
+            val tr = audioTrack
+            audioTrack = null
+            if (tr != null) {
+                releaseTrackLocked(tr)
+            }
+        }
     }
 
-    private fun releaseTrack(track: AudioTrack) {
+    private fun releaseTrackLocked(track: AudioTrack) {
         try {
-            track.pause()
-            track.flush()
-            track.stop()
-        } catch (_: Exception) {
+            if (track.state == AudioTrack.STATE_INITIALIZED) {
+                track.pause()
+                track.flush()
+                track.stop()
+            }
+        } catch (_: Throwable) {
         }
         try {
             track.release()
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
     }
 }

@@ -88,6 +88,22 @@ class HoloCanvasEngine {
             return closeCues.any { lower.contains(it) }
         }
 
+        fun isClearMediaCommand(rawText: String): Boolean {
+            val lower = rawText.trim().lowercase()
+            val clearCues = listOf(
+                "ফটো মুছে", "ফটোটা মুছে", "ছবি মুছে", "ছবিটা মুছে",
+                "ফটো রিমুভ", "ফটোটা রিমুভ", "ছবি রিমুভ", "ছবিটা রিমুভ",
+                "ফটো ডিলিট", "ফটোটা ডিলিট", "ছবি ডিলিট", "ছবিটা ডিলিট",
+                "ফটো সরাও", "ফটোটা সরাও", "ছবি সরাও", "ছবিটা সরাও",
+                "অ্যানিমেশন মুছে", "অনিমেশন মুছে", "অ্যানিমেশন রিমুভ", "অ্যানিমেশন ডিলিট",
+                "মুছে ফেল", "মুছে দাও", "ক্লিয়ার কর", "ক্লিয়ার কর", "রিমুভ কর",
+                "delete photo", "delete image", "delete picture", "remove photo", "remove image",
+                "remove picture", "clear photo", "clear image", "clear canvas", "clear hologram",
+                "erase photo", "erase image"
+            )
+            return clearCues.any { lower.contains(it) }
+        }
+
         /**
          * High-priority voice/text interceptor checked BEFORE `CommandRouter.route` so natural Bengali/English
          * commands like "হে জার্ভিস এই জিনিসটার নাম কি?", "হলো ক্যানভা অন করে ক্যামেরা ডিটেক্ট কর",
@@ -102,6 +118,10 @@ class HoloCanvasEngine {
         ): HoloIntent? {
             val text = rawPrompt.trim()
             if (text.length < 2) return null
+
+            if (isCanvasOpen && isClearMediaCommand(text)) {
+                return HoloIntent.ClearMedia
+            }
 
             if (isCanvasOpen && isCloseHologramCommand(text)) {
                 return HoloIntent.CloseCanvas
@@ -225,12 +245,14 @@ class HoloCanvasEngine {
 
             val mentionsPhotoNoun = listOf(
                 "ফটো", "ছবি", "পিকচার", "পিক ", "ইমেজ", "হলোগ্রাম", "মূর্তি", "মুর্তি", "দৃশ্য",
-                "photo", "picture", "image", "pic of", "portrait", "hologram", "statue", "drawing", "sketch", "wallpaper"
+                "অ্যানিমেশন", "অনিমেশন", "এনিমেশন",
+                "photo", "picture", "image", "pic of", "portrait", "hologram", "statue",
+                "drawing", "sketch", "wallpaper", "animation"
             ).any { lower.contains(it) }
 
             val mentionsCreateOrShowVerb = listOf(
                 "তৈরি", "বানা", "বানিয়ে", "বানিয়ে", "দেখাও", "দেখান", "আঁক", "এঁকে", "প্রজেক্ট", "জেনারেট",
-                "দাও", "করো", "কর", "create", "make", "generate", "draw", "render", "show", "project", "visualize", "paint"
+                "দাও", "করো", "কর", "create", "make", "generate", "draw", "render", "show", "project", "visualize", "paint", "animate"
             ).any { lower.contains(it) }
 
             val isNonVisualSystemQuery = listOf(
@@ -241,6 +263,7 @@ class HoloCanvasEngine {
 
             if (!isPhotoSendOrSchedule && !isNonVisualSystemQuery && mentionsPhotoNoun && mentionsCreateOrShowVerb) {
                 val hasMotionCue = listOf(
+                    "অ্যানিমেশন", "অনিমেশন", "এনিমেশন", "animation", "animate", "storyboard",
                     "ছুটছে", "দৌড়াচ্ছে", "দৌড়াচ্ছে", "জল খাচ্ছে", "পানি খাচ্ছে", "খাচ্ছে",
                     "উড়ছে", "উড়ছে", "হাঁটছে", "সাঁতার কাটছে", "লাফাচ্ছে", "যুদ্ধ করছে",
                     "running", "chasing", "drinking", "flying", "swimming", "walking", "jumping", "fighting"
@@ -248,7 +271,9 @@ class HoloCanvasEngine {
                 val style = when {
                     lower.contains("মূর্তি") || lower.contains("মুর্তি") || lower.contains("statue") -> HoloStyle.STATUE_3D
                     lower.contains("blueprint") || lower.contains("ব্লুপ্রিন্ট") -> HoloStyle.BLUEPRINT
-                    lower.contains("4k") || lower.contains("realistic") || lower.contains("বাস্তব") -> HoloStyle.REALISTIC_4K
+                    lower.contains("হলোগ্রাম") || lower.contains("hologram") -> HoloStyle.BLUE_HOLOGRAM
+                    lower.contains("4k") || lower.contains("realistic") || lower.contains("বাস্তব") ||
+                        lower.contains("ফটো") || lower.contains("ছবি") || lower.contains("photo") || lower.contains("picture") -> HoloStyle.REALISTIC_4K
                     else -> null
                 }
                 return if (hasMotionCue) {
@@ -347,6 +372,7 @@ class HoloCanvasEngine {
 
             val explicitVisualTrigger = listOf(
                 "ফটো", "ছবি", "পিকচার", "ইমেজ", "মূর্তি", "মুর্তি", "হলোগ্রাম", "হলোগ্রাফিক",
+                "অ্যানিমেশন", "অনিমেশন", "এনিমেশন",
                 "প্রজেক্ট কর", "প্রজেকশন", "আঁকো", "আঁক ", "এঁকে দেখাও", "দৃশ্য দেখাও",
                 "ব্লুপ্রিন্ট", "মডেল দেখাও", "৩ডি", "3d ", "জঙ্গলের প্রাণী", "বনের পশু", "বন্যপ্রাণী",
                 "তৈরি করে দাও", "তৈরি করো", "তৈরি কর", "বানিয়ে দাও", "বানিয়ে দাও", "বানাও",
@@ -354,10 +380,11 @@ class HoloCanvasEngine {
                 "statue", "sculpture", "blueprint", "photo", "picture", "portrait", "image of",
                 "generate image", "generate a ", "create an image", "create a photo", "make a photo",
                 "make a picture", "draw ", "show me a ", "show me an ", "show a ", "show an ",
-                "visualize ", "render ", "storyboard", "animation of", "forest animals", "wildlife"
+                "visualize ", "render ", "storyboard", "animation", "animate", "forest animals", "wildlife"
             ).any { evalLower.contains(it) }
 
             val motionActionCues = listOf(
+                "অ্যানিমেশন", "অনিমেশন", "এনিমেশন", "animation", "animate",
                 "ছুটছে", "দৌড়াচ্ছে", "দৌড়াচ্ছে", "জল খাচ্ছে", "পানি খাচ্ছে", "খাচ্ছে",
                 "উড়ছে", "উড়ছে", "হাঁটছে", "সাঁতার কাটছে", "লাফাচ্ছে", "যুদ্ধ করছে", "হাঁকছে",
                 "running", "chasing", "drinking", "flying", "swimming", "walking", "jumping",
@@ -384,8 +411,11 @@ class HoloCanvasEngine {
                     HoloStyle.STATUE_3D
                 evalLower.contains("blueprint") || evalLower.contains("ব্লুপ্রিন্ট") || evalLower.contains("schematic") ->
                     HoloStyle.BLUEPRINT
+                evalLower.contains("হলোগ্রাম") || evalLower.contains("hologram") ->
+                    HoloStyle.BLUE_HOLOGRAM
                 evalLower.contains("4k") || evalLower.contains("realistic") || evalLower.contains("বাস্তব") ||
-                    evalLower.contains("ফটো") || evalLower.contains("photo") || evalLower.contains("মানুষ") ->
+                    evalLower.contains("ফটো") || evalLower.contains("ছবি") || evalLower.contains("photo") ||
+                    evalLower.contains("picture") || evalLower.contains("মানুষ") ->
                     HoloStyle.REALISTIC_4K
                 else -> null
             }
@@ -761,31 +791,35 @@ class HoloCanvasEngine {
         var rawJson: String? = null
         if (GroqChatClient.parseApiKeys(groqKeys).isNotEmpty()) {
             rawJson = runCatching {
-                withTimeout(5_000L) {
+                withTimeout(8_000L) {
                     groqClient.generateChatReply(
                         rawApiKeys = groqKeys,
                         systemPrompt = systemPrompt,
                         history = emptyList(),
                         userPrompt = userPrompt,
-                        temperature = 0.45f
+                        temperature = 0.35f
                     )
                 }
             }.getOrNull()
         }
 
         if (rawJson.isNullOrBlank() && directGeminiKey.isNotBlank()) {
-            rawJson = runCatching {
-                withTimeout(12_000L) {
-                    geminiRestClient.generateContent(
-                        apiKey = directGeminiKey,
-                        model = "gemini-2.5-flash-lite",
-                        prompt = "$systemPrompt\n\nScene request: $userPrompt",
-                        responseMimeType = "application/json",
-                        temperature = 0.45f,
-                        skipDebounce = true
-                    ).text
-                }
-            }.getOrNull()
+            for (model in listOf("gemini-2.5-flash", "gemini-2.0-flash")) {
+                rawJson = runCatching {
+                    withTimeout(12_000L) {
+                        geminiRestClient.generateContent(
+                            apiKey = directGeminiKey,
+                            model = model,
+                            prompt = "$systemPrompt\n\nScene request: $userPrompt",
+                            responseMimeType = "application/json",
+                            temperature = 0.35f,
+                            skipDebounce = true,
+                            fastChatMode = true
+                        ).text
+                    }
+                }.getOrNull()
+                if (!rawJson.isNullOrBlank()) break
+            }
         }
 
         if (!rawJson.isNullOrBlank()) {
@@ -793,143 +827,302 @@ class HoloCanvasEngine {
             if (parsed.size >= 2) return@withContext parsed.take(3)
         }
 
-        // Clean 3-beat fallback translated directly via prompt context
+        // Translate subject cleanly to English FIRST so fallback storyboard frames NEVER send raw Bengali or wrong subject!
+        val enSubject = translateVisualPromptToEnglish(rawPrompt = userPrompt, settings = settings)
         listOf(
-            "Opening wide cinematic shot of: $userPrompt" to "দৃশ্য ১ • সূচনা",
-            "Mid-action dynamic tracking shot of: $userPrompt" to "দৃশ্য ২ • চলমান মুহূর্ত",
-            "Peaceful closing shot completing the action of: $userPrompt" to "দৃশ্য ৩ • সমাপ্তি"
+            "Opening wide cinematic shot of $enSubject in natural environment" to "দৃশ্য ১ • সূচনা",
+            "Dynamic mid-action close-up shot of $enSubject moving vividly" to "দৃশ্য ২ • চলমান মুহূর্ত",
+            "Dramatic final cinematic shot of $enSubject in golden lighting" to "দৃশ্য ৩ • সমাপ্তি"
         )
     }
 
     /**
-     * Translates/refines a user prompt (often in Bengali) into a crisp English image prompt in ~1s
-     * so Gemini Image Generation produces razor-sharp results for any Bengali voice request.
+     * Translates/refines a user prompt (often in Bengali) into a crisp, literal, 100%-accurate English image prompt
+     * so the exact creature, animal, dinosaur, bird, human, or object requested is ALWAYS rendered faithfully.
      */
     suspend fun translateVisualPromptToEnglish(
         rawPrompt: String,
         editInstruction: String? = null,
         settings: AssistantSettings
     ): String = withContext(Dispatchers.IO) {
-        val hasNonAscii = rawPrompt.any { it.code > 127 } || (editInstruction?.any { it.code > 127 } == true)
+        val cleanedSubject = stripVisualCommandFillers(rawPrompt)
+        val hasNonAscii = cleanedSubject.any { it.code > 127 } || (editInstruction?.any { it.code > 127 } == true)
         if (!hasNonAscii && editInstruction.isNullOrBlank()) {
-            return@withContext rawPrompt.trim()
+            return@withContext cleanedSubject.ifBlank { rawPrompt.trim() }
         }
 
         val combined = if (!editInstruction.isNullOrBlank()) {
-            "Original scene: $rawPrompt\nUser edit to apply: $editInstruction\nWrite ONE crisp, vivid English image prompt that combines the original scene with the requested edit."
+            "Original subject: $cleanedSubject\nUser edit to apply: $editInstruction\nWrite ONE short, literal, accurate English image prompt combining the original subject with the edit. Return ONLY the English prompt."
         } else {
-            "Convert this visual request into ONE crisp, vivid English image generation prompt (subject, pose, details, lighting). Return ONLY the English prompt sentence:\n$rawPrompt"
+            "Translate the EXACT subject from this Bengali/English request into ONE short, literal, vivid English image prompt.\n" +
+                "STRICT RULES:\n" +
+                "- Depict ONLY the exact animal, dinosaur, bird, person, object, or scene requested.\n" +
+                "- NEVER substitute a different animal (e.g. dinosaur must be dinosaur, tiger must be Bengal tiger).\n" +
+                "- NEVER add Iron Man, superhero armor, robots, or sci-fi characters unless explicitly requested.\n" +
+                "- Strip Bengali request verbs like 'ফটো তৈরি করে দাও', 'ছবি বানাও', 'অ্যানিমেশন বানাও'.\n" +
+                "- Return ONLY the English visual prompt sentence with no quotes or explanation.\n" +
+                "Request: $cleanedSubject"
         }
 
         val groqKeys = settings.groqApiKeys.trim()
         if (GroqChatClient.parseApiKeys(groqKeys).isNotEmpty()) {
             val fast = runCatching {
-                withTimeout(4_000L) {
+                withTimeout(8_000L) {
                     groqClient.generateChatReply(
                         rawApiKeys = groqKeys,
-                        systemPrompt = "You translate Bengali/English visual requests into a single concise, vivid English image-generation prompt. Output ONLY the English prompt text.",
+                        systemPrompt = "You are a literal Bengali-to-English visual prompt translator for an image generator. Output ONLY the exact English description of the requested subject (animal, dinosaur, bird, human, object, scene). Never invent unrelated characters or Iron Man.",
                         history = emptyList(),
                         userPrompt = combined,
-                        temperature = 0.35f
+                        temperature = 0.15f
                     )
                 }
-            }.getOrNull()?.trim()
-            if (!fast.isNullOrBlank()) return@withContext fast
+            }.getOrNull()?.trim()?.trim('"', '\'', ' ')
+            if (!fast.isNullOrBlank() && fast.none { it in '\u0980'..'\u09FF' }) {
+                return@withContext fast
+            }
         }
 
         val directKey = FirebaseSafeGuard.resolveDirectGeminiApiKey(settings.geminiApiKey.trim())
         if (directKey.isNotBlank()) {
-            val gem = runCatching {
-                withTimeout(7_000L) {
-                    geminiRestClient.generateContent(
-                        apiKey = directKey,
-                        model = "gemini-2.5-flash-lite",
-                        prompt = combined,
-                        temperature = 0.35f,
-                        skipDebounce = true,
-                        fastChatMode = true
-                    ).text.trim()
+            for (model in listOf("gemini-2.5-flash", "gemini-2.0-flash")) {
+                val gem = runCatching {
+                    withTimeout(10_000L) {
+                        geminiRestClient.generateContent(
+                            apiKey = directKey,
+                            model = model,
+                            prompt = combined,
+                            temperature = 0.15f,
+                            skipDebounce = true,
+                            fastChatMode = true
+                        ).text.trim().trim('"', '\'', ' ')
+                    }
+                }.getOrNull()
+                if (!gem.isNullOrBlank() && gem.none { it in '\u0980'..'\u09FF' }) {
+                    return@withContext gem
                 }
-            }.getOrNull()
-            if (!gem.isNullOrBlank()) return@withContext gem.trim('"', '\'', ' ')
+            }
         }
 
-        // Local Bengali -> English visual keyword translator fallback so Pollinations/Imagen ALWAYS gets English
-        val mergedRaw = if (!editInstruction.isNullOrBlank()) "$rawPrompt $editInstruction" else rawPrompt
+        // Rich offline Bengali -> English visual subject dictionary fallback so Pollinations/Imagen ALWAYS gets the exact subject!
+        val mergedRaw = if (!editInstruction.isNullOrBlank()) "$cleanedSubject $editInstruction" else cleanedSubject
         return@withContext translateBengaliVisualFallback(mergedRaw)
     }
 
+    private fun stripVisualCommandFillers(raw: String): String {
+        val noWake = stripWakePhrase(raw)
+        return noWake
+            .replace(
+                Regex(
+                    "(?:ফটোটা|ফটো|ছবিটা|ছবি|পিকচার|ইমেজ|অ্যানিমেশন|অনিমেশন|এনিমেশন|হলোগ্রাম)?\\s*(?:তৈরি\\s*করে\\s*দাও|তৈরি\\s*করো|তৈরি\\s*কর|তৈরি\\s*করতে|বানিয়ে\\s*দাও|বানিয়ে\\s*দাও|বানাও|দেখাও|দেখান|প্রজেক্ট\\s*করো|প্রজেক্ট\\s*কর|আঁকো|এঁকে\\s*দাও)"
+                ),
+                " "
+            )
+            .replace(Regex("^(?:একটা|একটি|আমাকে|আমার\\s*জন্য|প্লিজ)\\s+"), "")
+            .replace(Regex("(?i)\\b(?:create|make|generate|draw|show me|show|render|animate)\\s+(?:a|an|the)?\\s*(?:photo|picture|image|animation|hologram)?\\s*(?:of)?\\b"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim(' ', ',', '.', '।', '?', '!', ':', '-')
+            .ifBlank { noWake.trim() }
+    }
+
     private fun translateBengaliVisualFallback(raw: String): String {
+        // Ordered longest/most-specific phrases first so e.g. "ডাইনোসর" or "জলহস্তী" matches cleanly before shorter stems
         val dict = linkedMapOf(
-            "বাঘের" to "royal bengal tiger",
-            "বাঘ" to "royal bengal tiger",
-            "সিংহ" to "majestic lion",
-            "হাতি" to "giant elephant",
-            "হরিণ" to "graceful deer",
-            "ঘোড়া" to "running horse",
-            "ঘোড়া" to "running horse",
-            "ড্রাগন" to "glowing mythical dragon",
-            "পাখি" to "colorful bird",
-            "মাছ" to "tropical fish",
-            "কুকুর" to "cute dog",
-            "বিড়াল" to "cute cat",
-            "বিড়াল" to "cute cat",
-            "নদীতে" to "at a sparkling river",
-            "নদী" to "sparkling river",
-            "জলপ্রপাত" to "glowing waterfall",
+            // Prehistoric & Reptiles
+            "টি-রেক্স" to "massive Tyrannosaurus rex dinosaur in prehistoric jungle",
+            "টি রেক্স" to "massive Tyrannosaurus rex dinosaur in prehistoric jungle",
+            "ডাইনোসরের" to "realistic majestic Tyrannosaurus rex dinosaur in prehistoric landscape",
+            "ডাইনোসর" to "realistic majestic Tyrannosaurus rex dinosaur in prehistoric landscape",
+            "কুমিরের" to "realistic crocodile beside a river",
+            "কুমির" to "realistic crocodile beside a river",
+            "অজগর" to "giant python snake in tropical forest",
+            "কোবরা" to "king cobra snake",
+            "সাপের" to "realistic wild snake",
+            "সাপ" to "realistic wild snake",
+            "কচ্ছপ" to "realistic green sea turtle",
+            "ব্যাঙ" to "vibrant green tree frog",
+            "গিরগিটি" to "colorful chameleon lizard",
+            "টিকটিকি" to "gecko lizard",
+            // Big Cats & Wild Mammals
+            "রয়্যাল বেঙ্গল টাইগার" to "majestic Royal Bengal tiger with vivid orange and black stripes",
+            "রয়্যাল বেঙ্গল টাইগার" to "majestic Royal Bengal tiger with vivid orange and black stripes",
+            "বাঘের" to "majestic Royal Bengal tiger with orange and black stripes",
+            "বাঘ" to "majestic Royal Bengal tiger with orange and black stripes",
+            "চিতাবাঘ" to "sleek spotted leopard",
+            "চিতা" to "fast spotted cheetah",
+            "সিংহের" to "majestic African lion with full golden mane",
+            "সিংহ" to "majestic African lion with full golden mane",
+            "হাতির" to "giant majestic elephant with tusks",
+            "হাতি" to "giant majestic elephant with tusks",
+            "জিরাফ" to "tall spotted giraffe in savanna",
+            "জেব্রা" to "black and white striped zebra",
+            "গণ্ডার" to "armored rhinoceros in wild grassland",
+            "গন্ডার" to "armored rhinoceros in wild grassland",
+            "জলহস্তী" to "giant hippopotamus in river water",
+            "ভাল্লুক" to "large brown grizzly bear",
+            "ভালুক" to "large brown grizzly bear",
+            "পান্ডা" to "cute giant black and white panda eating bamboo",
+            "নেকড়ে" to "wild grey wolf",
+            "নেকড়ে" to "wild grey wolf",
+            "শিয়াল" to "clever orange wild fox",
+            "শিয়াল" to "clever orange wild fox",
+            "গরিলা" to "powerful silverback gorilla in jungle",
+            "শিম্পাঞ্জি" to "chimpanzee in rainforest",
+            "বানর" to "playful monkey on a tree branch",
+            "ক্যাঙ্গারু" to "kangaroo in Australian outback",
+            "উটপাখি" to "tall ostrich bird",
+            "উট" to "desert camel on golden sand dunes",
+            "হরিণ" to "graceful spotted deer in forest",
+            "ঘোড়া" to "majestic running horse",
+            "ঘোড়া" to "majestic running horse",
+            "গাধা" to "cute grey donkey",
+            "গরু" to "healthy domestic cow in green meadow",
+            "মহিষ" to "water buffalo",
+            "ছাগল" to "white goat on green hillside",
+            "ভেড়া" to "fluffy white sheep in pasture",
+            "ভেড়া" to "fluffy white sheep in pasture",
+            "খরগোশ" to "fluffy cute white rabbit",
+            "কাঠবিড়ালি" to "cute squirrel holding a nut",
+            "কাঠবিড়ালি" to "cute squirrel holding a nut",
+            "ইঁদুর" to "small cute mouse",
+            "বাদুড়" to "flying bat at twilight",
+            "বাদুড়" to "flying bat at twilight",
+            "কুকুর" to "friendly golden retriever dog",
+            "বিড়াল" to "cute fluffy cat",
+            "বিড়াল" to "cute fluffy cat",
+            // Aquatic & Marine Life
+            "নীল তিমি" to "giant blue whale swimming in deep ocean",
+            "তিমি" to "giant humpback whale in deep ocean",
+            "ডলফিন" to "playful dolphin leaping out of blue ocean water",
+            "হাঙর" to "great white shark swimming underwater",
+            "হাঙ্গর" to "great white shark swimming underwater",
+            "অক্টোপাস" to "colorful octopus underwater",
+            "কাঁকড়া" to "red crab on sandy beach",
+            "কাঁকড়া" to "red crab on sandy beach",
+            "চিংড়ি" to "fresh prawn shrimp",
+            "চিংড়ি" to "fresh prawn shrimp",
+            "মাছরাঙা" to "vibrant blue kingfisher bird",
+            "মাছ" to "colorful tropical fish swimming in clear water",
+            // Birds & Insects
+            "ঈগল" to "majestic golden eagle soaring in the sky",
+            "ময়ূর" to "magnificent peacock displaying vibrant iridescent tail feathers",
+            "ময়ূর" to "magnificent peacock displaying vibrant iridescent tail feathers",
+            "টিয়া" to "bright green parrot bird",
+            "টিয়া" to "bright green parrot bird",
+            "কবুতর" to "graceful white pigeon dove",
+            "প্যাঁচা" to "wise horned owl perched on branch",
+            "পেঁচা" to "wise horned owl perched on branch",
+            "পেঙ্গুইন" to "emperor penguin on Antarctic ice",
+            "হাঁস" to "white swan duck swimming on calm pond",
+            "মুরগি" to "colorful rooster chicken on farm",
+            "কাক" to "black crow perched on branch",
+            "চড়ুই" to "small cute sparrow bird",
+            "চড়ুই" to "small cute sparrow bird",
+            "বক" to "white egret heron wading in water",
+            "দোয়েল" to "oriental magpie-robin bird",
+            "দোয়েল" to "oriental magpie-robin bird",
+            "পাখি" to "colorful wild bird perched on branch",
+            "প্রজাপতি" to "vibrant colorful monarch butterfly on flower",
+            "মৌমাছি" to "honeybee pollinating a yellow flower",
+            "মাকড়সা" to "detailed orb-weaver spider on web",
+            "মাকড়সা" to "detailed orb-weaver spider on web",
+            "পিঁপড়ে" to "macro close-up of an ant",
+            "পিঁপড়ে" to "macro close-up of an ant",
+            "ফড়িং" to "iridescent dragonfly",
+            "ফড়িং" to "iridescent dragonfly",
+            // Mythical
+            "ড্রাগন" to "majestic fire-breathing fantasy dragon with wings",
+            "ইউনিকর্ন" to "magical white unicorn with glowing horn",
+            "ফিনিক্স" to "blazing golden phoenix bird rising with fiery wings",
+            // Humans & Professions
+            "মহাকাশচারী" to "astronaut in detailed white spacesuit floating in space",
+            "সৈনিক" to "brave soldier portrait",
+            "ডাক্তার" to "friendly medical doctor in white coat",
+            "শিশু" to "smiling cute young child portrait",
+            "বাচ্চা" to "smiling cute young child portrait",
+            "বৃদ্ধ" to "wise elderly person warm portrait",
+            "মেয়ে" to "natural portrait of a smiling young woman",
+            "মেয়ে" to "natural portrait of a smiling young woman",
+            "ছেলে" to "natural portrait of a smiling young man",
+            "মানুষ" to "realistic human portrait",
+            // Nature & Cosmos
+            "জলপ্রপাত" to "majestic cascading waterfall in lush forest",
             "জল খাচ্ছে" to "drinking clear water",
             "পানি খাচ্ছে" to "drinking clear water",
-            "জঙ্গলের" to "lush green forest",
-            "জঙ্গল" to "lush green forest",
-            "বন" to "deep enchanted forest",
-            "পাহাড়" to "majestic mountains",
-            "পাহাড়" to "majestic mountains",
-            "সমুদ্র" to "blue ocean waves",
-            "আকাশে" to "in a dramatic sky",
-            "আকাশ" to "dramatic starry sky",
-            "চাঁদ" to "glowing full moon",
-            "সূর্য" to "golden sunset sun",
-            "ফুল" to "vibrant blooming flowers",
-            "গাছ" to "lush tree",
-            "গাড়ি" to "futuristic sports car",
-            "গাড়ি" to "futuristic sports car",
-            "বাইক" to "futuristic motorcycle",
-            "রকেট" to "space rocket launching",
-            "বিমান" to "sleek jet airplane",
-            "জাহাজ" to "grand sailing ship",
-            "রোবট" to "futuristic humanoid robot",
-            "আয়রন ম্যান" to "Iron Man futuristic armored suit",
-            "আয়রন ম্যান" to "Iron Man futuristic armored suit",
-            "মহাকাশ" to "deep outer space nebula",
-            "গ্রহ" to "glowing planet in space",
-            "পৃথিবী" to "planet Earth glowing from space",
-            "মূর্তি" to "intricate 3D sculpture statue",
-            "মুর্তি" to "intricate 3D sculpture statue",
-            "তাজমহল" to "Taj Mahal white marble palace",
-            "মন্দির" to "ancient ornate temple",
-            "বাড়ি" to "modern luxury house",
-            "বাড়ি" to "modern luxury house",
-            "ঘর" to "cozy glowing cottage",
-            "মানুষ" to "heroic human portrait",
-            "মেয়ে" to "graceful portrait of a young woman",
-            "মেয়ে" to "graceful portrait of a young woman",
-            "ছেলে" to "portrait of a young man",
+            "নদীতে" to "at a sparkling natural river",
+            "নদী" to "sparkling natural river",
+            "জঙ্গলের" to "lush green tropical jungle",
+            "জঙ্গল" to "lush green tropical jungle",
+            "বন" to "deep sunlit forest",
+            "পাহাড়" to "majestic snow-capped mountains",
+            "পাহাড়" to "majestic snow-capped mountains",
+            "সমুদ্র" to "deep blue ocean waves at sunset",
+            "আকাশে" to "in a dramatic blue sky",
+            "আকাশ" to "dramatic starry night sky",
+            "চাঁদ" to "glowing detailed full moon",
+            "সূর্য" to "golden glowing sun",
+            "গোলাপ" to "blooming red rose flower with morning dew",
+            "পদ্ম" to "pink lotus flower blooming on pond",
+            "ফুল" to "vibrant blooming garden flowers",
+            "গাছ" to "lush ancient banyan tree",
+            "মহাকাশ" to "deep outer space colorful galaxy nebula",
+            "গ্রহ" to "detailed Saturn planet with rings in deep space",
+            "পৃথিবী" to "planet Earth glowing blue from outer space",
+            // Vehicles, Tech & Architecture
+            "হেলিকপ্টার" to "modern helicopter flying in sky",
+            "রকেট" to "space rocket launching with bright flames",
+            "বিমান" to "commercial jet airplane flying above clouds",
+            "জাহাজ" to "grand ship sailing on ocean",
+            "ট্রেন" to "modern high-speed train",
+            "বাস" to "modern city bus on road",
+            "গাড়ি" to "sleek modern sports car",
+            "গাড়ি" to "sleek modern sports car",
+            "বাইক" to "modern sports motorcycle",
+            "সাইকেল" to "modern mountain bicycle",
+            "মোবাইল" to "sleek modern smartphone on dark desk",
+            "ল্যাপটপ" to "modern sleek laptop computer",
+            "কম্পিউটার" to "modern desktop computer setup",
+            "ঘড়ি" to "luxury analog wristwatch macro shot",
+            "ঘড়ি" to "luxury analog wristwatch macro shot",
+            "রোবট" to "modern white humanoid AI robot",
+            "আয়রন ম্যান" to "Iron Man red and gold armored suit",
+            "আয়রন ম্যান" to "Iron Man red and gold armored suit",
+            "তাজমহল" to "Taj Mahal white marble monument in golden sunset light",
+            "মন্দির" to "ornate traditional Indian temple architecture",
+            "মসজিদ" to "grand ornate mosque with domes at twilight",
+            "বাড়ি" to "beautiful modern house with garden",
+            "বাড়ি" to "beautiful modern house with garden",
+            "ঘর" to "cozy countryside cottage",
+            "ফুটবল" to "classic soccer football on green stadium grass",
+            "ক্রিকেট" to "cricket bat and red leather ball on stadium pitch",
+            "বই" to "open hardcover book on wooden table",
+            "কলম" to "elegant fountain pen on notebook",
+            "মূর্তি" to "intricate 3D marble sculpture statue",
+            "মুর্তি" to "intricate 3D marble sculpture statue",
+            // Colors & Motion
             "লাল" to "crimson red",
-            "নীল" to "electric blue",
+            "নীল" to "bright blue",
             "সবুজ" to "emerald green",
+            "হলুদ" to "bright yellow",
             "সোনালী" to "shining golden",
             "সোনালি" to "shining golden",
-            "কালো" to "sleek matte black",
-            "সাদা" to "pure luminous white",
-            "ছুটছে" to "running dynamically",
-            "দৌড়াচ্ছে" to "running fast",
-            "দৌড়াচ্ছে" to "running fast",
-            "উড়ছে" to "flying through the air",
-            "উড়ছে" to "flying through the air"
+            "কালো" to "jet black",
+            "সাদা" to "pure white",
+            "ছুটছে" to "running dynamically in motion",
+            "দৌড়াচ্ছে" to "running fast in action",
+            "দৌড়াচ্ছে" to "running fast in action",
+            "উড়ছে" to "flying gracefully through the sky",
+            "উড়ছে" to "flying gracefully through the sky",
+            "সাঁতার কাটছে" to "swimming gracefully in water",
+            "লাফাচ্ছে" to "leaping dynamically mid-air",
+            "হাঁটছে" to "walking naturally"
         )
         val matched = mutableListOf<String>()
+        var remaining = raw
         for ((bn, en) in dict) {
-            if (raw.contains(bn)) matched.add(en)
+            if (remaining.contains(bn)) {
+                matched.add(en)
+                remaining = remaining.replace(bn, " ")
+            }
         }
         val asciiWords = raw.replace(Regex("[^a-zA-Z0-9\\s,.-]"), " ")
             .replace(Regex("\\s+"), " ")
@@ -940,7 +1133,8 @@ class HoloCanvasEngine {
                 if (isNotEmpty()) append(", ")
                 append(asciiWords)
             }
-            if (isEmpty()) append("futuristic glowing holographic sci-fi artwork")
+            // NEVER fall back to "futuristic sci-fi hologram" (which biases image models to draw Iron Man!)
+            if (isEmpty()) append(raw.trim().ifBlank { "detailed natural wildlife photography" })
         }
     }
 
@@ -963,12 +1157,12 @@ class HoloCanvasEngine {
             editInstructionEn.trim()
         } else {
             englishScenePrompt.trim()
-        }.ifBlank { "futuristic glowing hologram artwork" }
+        }.ifBlank { "detailed natural photograph" }
 
         val styledPrompt = if (referenceBitmapForEdit != null && !editInstructionEn.isNullOrBlank()) {
-            "Edit this holographic projection image: $baseScene. Keep the main subject consistent and render in this style: ${style.promptDirective}."
+            "Edit this image accurately: $baseScene. Keep the exact requested subject consistent and render in this style: ${style.promptDirective}. No watermark, no unrelated characters."
         } else {
-            "$baseScene. Visual style: ${style.promptDirective}. No watermark, no text clutter, centered composition."
+            "Create a high-accuracy image strictly depicting: $baseScene. Visual style: ${style.promptDirective}. Depict ONLY $baseScene accurately, centered composition, no watermark, no text clutter."
         }
 
         // Step 1: Try Gemini 2.5 Flash Image if Gemini API key is saved
@@ -1003,11 +1197,12 @@ class HoloCanvasEngine {
         }
 
         // Step 3 & 4: Free Guaranteed Fallbacks via Pollinations at lightweight 512x512 resolution (prevents OOM)
-        val cleanPrompt = "$baseScene, ${style.promptDirective}, ultra detailed, centered"
+        // Put the exact subject first and clean so Flux/Turbo renders the exact requested animal/dinosaur/object!
+        val cleanPrompt = "$baseScene, ${style.promptDirective}, accurate depiction, sharp focus, no watermark"
             .replace("\n", " ")
             .replace(Regex("\\s+"), " ")
             .trim()
-            .take(320)
+            .take(300)
 
         val encoded = URLEncoder.encode(cleanPrompt, "UTF-8").replace("+", "%20")
         val seedBase = Random.nextInt(10_000, 999_999)

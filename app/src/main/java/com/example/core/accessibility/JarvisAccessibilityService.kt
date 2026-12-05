@@ -53,7 +53,14 @@ class JarvisAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
+        try {
+            handleAccessibilityEventSafely(event)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Accessibility event handled safely after error: ${t.localizedMessage}")
+        }
+    }
 
+    private fun handleAccessibilityEventSafely(event: AccessibilityEvent) {
         val pkg = event.packageName?.toString()?.trim().orEmpty()
         val cls = event.className?.toString()?.trim().orEmpty()
         if (pkg.isNotEmpty()) {

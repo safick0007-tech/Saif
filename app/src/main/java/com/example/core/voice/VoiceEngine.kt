@@ -750,53 +750,80 @@ class VoiceEngine(
                     setDataSource(fis.fd)
                 }
                 setOnPreparedListener { mp ->
-                    val fxApplied = audioFxController.applyHelmetHudEffects(
-                        mediaPlayer = mp,
-                        enabled = settings.cinematicFilterEnabled
-                    )
-                    val fxSuffix = when {
-                        settings.cinematicFilterEnabled && fxApplied -> " • HUD Filter ON"
-                        settings.cinematicFilterEnabled -> " • HUD Filter Ready"
-                        else -> " • Direct Audio"
+                    if (mp !== mediaPlayer) {
+                        runCatching { mp.release() }
+                        return@setOnPreparedListener
                     }
+                    try {
+                        val fxApplied = runCatching {
+                            audioFxController.applyHelmetHudEffects(
+                                mediaPlayer = mp,
+                                enabled = settings.cinematicFilterEnabled
+                            )
+                        }.getOrDefault(false)
+                        val fxSuffix = when {
+                            settings.cinematicFilterEnabled && fxApplied -> " • HUD Filter ON"
+                            settings.cinematicFilterEnabled -> " • HUD Filter Ready"
+                            else -> " • Direct Audio"
+                        }
 
-                    val vizAttached = audioFxController.attachRealtimeVisualizer(
-                        context = context,
-                        audioSessionId = mp.audioSessionId
-                    ) { amplitude, viseme ->
-                        if (runCatching { mp.isPlaying }.getOrDefault(false)) {
-                            _audioLevel.value = amplitude
-                            _visemeLevel.value = amplitude
-                            _visemeShape.value = viseme
+                        val sessionId = runCatching { mp.audioSessionId }.getOrDefault(0)
+                        val vizAttached = if (sessionId > 0) {
+                            runCatching {
+                                audioFxController.attachRealtimeVisualizer(
+                                    context = context,
+                                    audioSessionId = sessionId
+                                ) { amplitude, viseme ->
+                                    if (mp === mediaPlayer && runCatching { mp.isPlaying }.getOrDefault(false)) {
+                                        _audioLevel.value = amplitude
+                                        _visemeLevel.value = amplitude
+                                        _visemeShape.value = viseme
+                                    }
+                                }
+                            }.getOrDefault(false)
+                        } else false
+
+                        if (mp !== mediaPlayer) return@setOnPreparedListener
+                        // Start audio FIRST; begin holographic lip-sync ONLY once MediaPlayer.start() actually begins playing
+                        mp.start()
+                        _ttsEngineStatus.value = "$statusLabel$fxSuffix"
+                        _voiceState.value = VoiceState.SPEAKING
+                        startRealtimeSyncLoop(mp, wavEnvelope, vizAttached)
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "MediaPlayer onPrepared failed safely", t)
+                        stopVisemePulse()
+                        audioFxController.release()
+                        releaseMediaPlayerOnly()
+                        onPlaybackFailed("MediaPlayer start error: ${t.localizedMessage ?: "stopped"}")
+                    }
+                }
+                setOnCompletionListener { mp ->
+                    if (mp !== mediaPlayer) return@setOnCompletionListener
+                    runCatching {
+                        stopVisemePulse()
+                        audioFxController.release()
+                        releaseMediaPlayerOnly()
+                        onSpeechCompleted()
+                    }
+                }
+                setOnErrorListener { mp, what, extra ->
+                    Log.w(TAG, "MediaPlayer error ($what / $extra)")
+                    if (mp === mediaPlayer) {
+                        runCatching {
+                            stopVisemePulse()
+                            audioFxController.release()
+                            releaseMediaPlayerOnly()
+                            onPlaybackFailed("MediaPlayer error ($what / $extra)")
                         }
                     }
-
-                    // Start audio FIRST; begin holographic lip-sync ONLY once MediaPlayer.start() actually begins playing
-                    mp.start()
-                    _ttsEngineStatus.value = "$statusLabel$fxSuffix"
-                    _voiceState.value = VoiceState.SPEAKING
-                    startRealtimeSyncLoop(mp, wavEnvelope, vizAttached)
-                }
-                setOnCompletionListener {
-                    stopVisemePulse()
-                    audioFxController.release()
-                    releaseMediaPlayerOnly()
-                    onSpeechCompleted()
-                }
-                setOnErrorListener { _, what, extra ->
-                    Log.w(TAG, "MediaPlayer error ($what / $extra)")
-                    stopVisemePulse()
-                    audioFxController.release()
-                    releaseMediaPlayerOnly()
-                    onPlaybackFailed("MediaPlayer error ($what / $extra)")
                     true
                 }
                 prepareAsync()
             }
             mediaPlayer = player
             true
-        } catch (e: Exception) {
-            Log.w(TAG, "MediaPlayer setup failed", e)
+        } catch (t: Throwable) {
+            Log.w(TAG, "MediaPlayer setup failed", t)
             stopVisemePulse()
             audioFxController.release()
             releaseMediaPlayerOnly()

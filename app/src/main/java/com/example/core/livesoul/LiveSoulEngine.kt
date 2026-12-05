@@ -111,9 +111,13 @@ class LiveSoulEngine(
     private var receiveJob: Job? = null
     private var playbackJob: Job? = null
 
+    private val audioRecordLock = Any()
+    private val audioTrackLock = Any()
     private var activeSession: LiveSession? = null
     private var activeDirectSession: DirectGeminiLiveSession? = null
+    @Volatile
     private var audioRecord: AudioRecord? = null
+    @Volatile
     private var audioTrack: AudioTrack? = null
     private var echoCanceler: AcousticEchoCanceler? = null
     private var noiseSuppressor: NoiseSuppressor? = null
@@ -394,10 +398,14 @@ class LiveSoulEngine(
         if (isMicPaused.getAndSet(true)) return
         bargeInFlushed.set(true)
         flushPlaybackImmediately("Paused silently")
-        runCatching {
-            audioRecord?.let { rec ->
-                if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                    rec.stop()
+        synchronized(audioRecordLock) {
+            runCatching {
+                audioRecord?.let { rec ->
+                    if (rec.state == AudioRecord.STATE_INITIALIZED &&
+                        rec.recordingState == AudioRecord.RECORDSTATE_RECORDING
+                    ) {
+                        rec.stop()
+                    }
                 }
             }
         }
@@ -423,16 +431,20 @@ class LiveSoulEngine(
     fun resumeListening(): Boolean {
         if (!isRunning.get()) return false
         val hasTransport = activeDirectSession != null || activeSession != null
-        val rec = audioRecord
-        if (!hasTransport || rec == null) return false
-
-        bargeInFlushed.set(false)
-        val started = runCatching {
-            if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
-                rec.startRecording()
+        val started = synchronized(audioRecordLock) {
+            val rec = audioRecord
+            if (!hasTransport || rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
+                false
+            } else {
+                bargeInFlushed.set(false)
+                runCatching {
+                    if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                        rec.startRecording()
+                    }
+                    true
+                }.getOrDefault(false)
             }
-            true
-        }.getOrDefault(false)
+        }
         if (!started) return false
 
         isMicPaused.set(false)
@@ -638,33 +650,48 @@ class LiveSoulEngine(
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(3840)
 
-        // Use USAGE_MEDIA + CONTENT_TYPE_SPEECH with MODE_STREAM and exact minimum buffer size
-        // so incoming 24kHz PCM chunks play loudly and immediately on arrival without pre-buffering delay.
-        val trackBuilder = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setSampleRate(OUTPUT_SAMPLE_RATE)
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                    .build()
-            )
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .setBufferSizeInBytes(minPlayBuf)
+        val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+        val format = AudioFormat.Builder()
+            .setSampleRate(OUTPUT_SAMPLE_RATE)
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+            .build()
 
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-            trackBuilder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+        // Prefer low-latency AudioTrack, falling back cleanly to standard mode with 2x buffer on OEM HALs (MIUI/HyperOS)
+        val track = runCatching {
+            val builder = AudioTrack.Builder()
+                .setAudioAttributes(attrs)
+                .setAudioFormat(format)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .setBufferSizeInBytes(minPlayBuf * 2)
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+            }
+            builder.build().also { t ->
+                if (t.state != AudioTrack.STATE_INITIALIZED) {
+                    runCatching { t.release() }
+                    throw IllegalStateException("Low-latency AudioTrack not initialized")
+                }
+            }
+        }.getOrElse {
+            AudioTrack.Builder()
+                .setAudioAttributes(attrs)
+                .setAudioFormat(format)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .setBufferSizeInBytes(minPlayBuf * 2)
+                .build()
         }
-        val track = trackBuilder.build()
 
-        audioTrack = track
-        track.play()
-        record.startRecording()
+        synchronized(audioTrackLock) {
+            audioTrack = track
+            runCatching { track.play() }
+        }
+        synchronized(audioRecordLock) {
+            runCatching { record.startRecording() }
+        }
     }
 
     private suspend fun runMicrophoneCaptureLoop(
@@ -718,9 +745,20 @@ class LiveSoulEngine(
                     delay(40L)
                     continue
                 }
-                val readCount = record.read(frameBytes, 0, frameBytes.size)
+                val readCount = synchronized(audioRecordLock) {
+                    val activeRec = audioRecord
+                    if (!isRunning.get() || isMicPaused.get() || activeRec !== record ||
+                        activeRec.state != AudioRecord.STATE_INITIALIZED ||
+                        activeRec.recordingState != AudioRecord.RECORDSTATE_RECORDING
+                    ) {
+                        0
+                    } else {
+                        runCatching { activeRec.read(frameBytes, 0, frameBytes.size, AudioRecord.READ_NON_BLOCKING) }
+                            .getOrDefault(-1)
+                    }
+                }
                 if (readCount <= 0) {
-                    delay(10L)
+                    delay(12L)
                     continue
                 }
                 if (isMicPaused.get()) continue
@@ -928,12 +966,12 @@ class LiveSoulEngine(
             }
         } catch (e: CancellationException) {
             throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "Microphone capture loop failed", e)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Microphone capture loop failed", t)
             if (isRunning.get()) {
                 stopSessionInternal(
                     notifyUnexpected = true,
-                    reason = "Microphone stream error: ${e.localizedMessage ?: "Session closed."}"
+                    reason = "Microphone stream error: ${t.localizedMessage ?: "Session closed."}"
                 )
             }
         }
@@ -1206,17 +1244,36 @@ class LiveSoulEngine(
                     } else it
                 }
 
-                if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                    runCatching { track.play() }
+                synchronized(audioTrackLock) {
+                    if (audioTrack === track && track.state == AudioTrack.STATE_INITIALIZED &&
+                        track.playState != AudioTrack.PLAYSTATE_PLAYING
+                    ) {
+                        runCatching { track.play() }
+                    }
                 }
 
-                // Stream immediately in 20ms sub-chunks (960 bytes at 24kHz mono) for zero-delay playback & 50Hz lip-sync
+                // Stream immediately in 20ms sub-chunks (960 bytes at 24kHz mono) with non-blocking lock-guarded writes
+                // so stop/release can NEVER race with a blocked native AudioTrack.write() call!
                 var offset = 0
                 val step = 960
                 while (offset < chunk.size && isRunning.get() && !bargeInFlushed.get() && !isMicPaused.get()) {
                     val len = minOf(step, chunk.size - offset)
-                    val written = track.write(chunk, offset, len, AudioTrack.WRITE_BLOCKING)
-                    if (written <= 0) break
+                    val written = synchronized(audioTrackLock) {
+                        val activeTrack = audioTrack
+                        if (!isRunning.get() || bargeInFlushed.get() || isMicPaused.get() ||
+                            activeTrack !== track || activeTrack.state != AudioTrack.STATE_INITIALIZED
+                        ) {
+                            -1
+                        } else {
+                            runCatching { activeTrack.write(chunk, offset, len, AudioTrack.WRITE_NON_BLOCKING) }
+                                .getOrDefault(-1)
+                        }
+                    }
+                    if (written < 0) break
+                    if (written == 0) {
+                        delay(8L)
+                        continue
+                    }
                     offset += written
                     if (offset < chunk.size && !isMicPaused.get()) {
                         val subAmp = computePcm16Rms(chunk, offset, minOf(step, chunk.size - offset))
@@ -1228,8 +1285,8 @@ class LiveSoulEngine(
             }
         } catch (e: CancellationException) {
             throw e
-        } catch (e: Exception) {
-            Log.w(TAG, "AudioTrack playback loop stopped: ${e.localizedMessage}")
+        } catch (t: Throwable) {
+            Log.w(TAG, "AudioTrack playback loop stopped: ${t.localizedMessage}")
         } finally {
             isJarvisPlayingAudio.set(false)
             playbackEndedAtMs.set(System.currentTimeMillis())
@@ -1247,11 +1304,17 @@ class LiveSoulEngine(
                 // discard stale audio chunks
             }
         }
-        audioTrack?.let { track ->
-            runCatching {
-                track.pause()
-                track.flush()
-                track.play()
+        synchronized(audioTrackLock) {
+            audioTrack?.let { track ->
+                if (track.state == AudioTrack.STATE_INITIALIZED) {
+                    runCatching {
+                        track.pause()
+                        track.flush()
+                        if (isRunning.get() && !isMicPaused.get()) {
+                            track.play()
+                        }
+                    }
+                }
             }
         }
         _state.update {
@@ -1377,26 +1440,42 @@ class LiveSoulEngine(
     }
 
     private fun releaseAudioHardware() {
-        runCatching { echoCanceler?.release() }
-        echoCanceler = null
-        runCatching { noiseSuppressor?.release() }
-        noiseSuppressor = null
-        runCatching { automaticGainControl?.release() }
-        automaticGainControl = null
+        synchronized(audioRecordLock) {
+            runCatching { echoCanceler?.release() }
+            echoCanceler = null
+            runCatching { noiseSuppressor?.release() }
+            noiseSuppressor = null
+            runCatching { automaticGainControl?.release() }
+            automaticGainControl = null
 
-        audioRecord?.let { rec ->
-            runCatching { rec.stop() }
-            runCatching { rec.release() }
+            val rec = audioRecord
+            audioRecord = null
+            if (rec != null) {
+                runCatching {
+                    if (rec.state == AudioRecord.STATE_INITIALIZED &&
+                        rec.recordingState == AudioRecord.RECORDSTATE_RECORDING
+                    ) {
+                        rec.stop()
+                    }
+                }
+                runCatching { rec.release() }
+            }
         }
-        audioRecord = null
 
-        audioTrack?.let { tr ->
-            runCatching { tr.pause() }
-            runCatching { tr.flush() }
-            runCatching { tr.stop() }
-            runCatching { tr.release() }
+        synchronized(audioTrackLock) {
+            val tr = audioTrack
+            audioTrack = null
+            if (tr != null) {
+                runCatching {
+                    if (tr.state == AudioTrack.STATE_INITIALIZED) {
+                        tr.pause()
+                        tr.flush()
+                        tr.stop()
+                    }
+                }
+                runCatching { tr.release() }
+            }
         }
-        audioTrack = null
     }
 
     fun release() {

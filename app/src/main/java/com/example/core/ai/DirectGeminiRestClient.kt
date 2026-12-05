@@ -21,10 +21,10 @@ import java.util.concurrent.atomic.AtomicLong
 
 private const val REST_TAG = "DirectGeminiRest"
 private const val GEMINI_REST_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
-private const val DEFAULT_DIRECT_GEMINI_MODEL = "gemini-2.5-flash-lite"
-private const val RATE_LIMIT_FALLBACK_MODEL = "gemini-2.5-flash"
-private const val SECONDARY_LITE_MODEL = "gemini-2.0-flash-lite"
-private const val TERTIARY_LITE_MODEL = "gemini-2.0-flash"
+private const val DEFAULT_DIRECT_GEMINI_MODEL = "gemini-2.5-flash"
+private const val RATE_LIMIT_FALLBACK_MODEL = "gemini-2.0-flash"
+private const val SECONDARY_LITE_MODEL = "gemini-2.5-flash-lite"
+private const val TERTIARY_LITE_MODEL = "gemini-2.0-flash-lite"
 private const val MIN_REQUEST_INTERVAL_MS = 1_200L
 private const val SERVER_RETRY_DELAY_MS = 350L
 private const val RATE_LIMIT_RETRY_DELAY_MS = 500L
@@ -61,10 +61,16 @@ sealed class GeminiKeyVerificationResult {
  * - Zero-delay failover across fast flash/lite models + zero-thinking budget for sub-second chat replies
  */
 class DirectGeminiRestClient(
-    private val httpClient: OkHttpClient
+    baseHttpClient: OkHttpClient
 ) {
+    private val httpClient: OkHttpClient = baseHttpClient.newBuilder()
+        .connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+        .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+        .writeTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+        .build()
+
     companion object {
-        const val DEFAULT_DIRECT_GEMINI_MODEL = "gemini-2.5-flash-lite"
+        const val DEFAULT_DIRECT_GEMINI_MODEL = "gemini-2.5-flash"
 
         fun isDeprecatedModel(modelName: String): Boolean {
             val cleaned = modelName.trim().removePrefix("models/").trim().lowercase()
@@ -530,7 +536,7 @@ class DirectGeminiRestClient(
                     put("temperature", temperature.toDouble())
                     val maxTok = when {
                         !responseMimeType.isNullOrBlank() -> 2048
-                        fastChatMode -> 320
+                        fastChatMode -> 512
                         else -> 1024
                     }
                     put("maxOutputTokens", maxTok)

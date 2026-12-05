@@ -507,20 +507,27 @@ fun HoloCanvasOverlay(
                                     label = "holo_storyboard_frame"
                                 ) { idx ->
                                     val frame = state.frames[idx.coerceIn(0, state.frames.lastIndex)]
-                                    Image(
-                                        bitmap = frame.bitmap.asImageBitmap(),
-                                        contentDescription = frame.caption.ifBlank { state.currentPrompt },
-                                        contentScale = ContentScale.Fit,
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .padding(8.dp)
-                                            .graphicsLayer {
-                                                scaleX = kbScale
-                                                scaleY = kbScale
-                                                translationX = kbPanX
-                                                translationY = kbPanY
-                                            }
-                                    )
+                                    val safeImg = remember(frame.bitmap, frame.imageBitmap) {
+                                        if (frame.isRenderable) {
+                                            frame.imageBitmap ?: runCatching { frame.bitmap.asImageBitmap() }.getOrNull()
+                                        } else null
+                                    }
+                                    if (safeImg != null && frame.isRenderable) {
+                                        Image(
+                                            bitmap = safeImg,
+                                            contentDescription = frame.caption.ifBlank { state.currentPrompt },
+                                            contentScale = ContentScale.Fit,
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .padding(8.dp)
+                                                .graphicsLayer {
+                                                    scaleX = kbScale
+                                                    scaleY = kbScale
+                                                    translationX = kbPanX
+                                                    translationY = kbPanY
+                                                }
+                                        )
+                                    }
                                 }
 
                                 // Storyboard caption overlay at bottom of stage
@@ -570,13 +577,43 @@ fun HoloCanvasOverlay(
                             state.errorMessage != null -> {
                                 Column(
                                     horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.Center,
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
                                     modifier = Modifier.padding(20.dp)
                                 ) {
                                     Text(
                                         text = state.errorMessage,
                                         style = MaterialTheme.typography.bodySmall.copy(color = HudCrimsonAlert)
                                     )
+                                    if (state.currentPrompt.isNotBlank()) {
+                                        Surface(
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = HoloNeonCyan.copy(alpha = 0.18f),
+                                            border = BorderStroke(1.dp, HoloNeonCyan),
+                                            modifier = Modifier
+                                                .testTag("holo_overlay_retry_button")
+                                                .clickable { onSubmitPromptOrEdit(state.currentPrompt) }
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Refresh,
+                                                    contentDescription = "Retry generating hologram",
+                                                    tint = HoloNeonCyan,
+                                                    modifier = Modifier.size(15.dp)
+                                                )
+                                                Spacer(Modifier.width(5.dp))
+                                                Text(
+                                                    text = "আবার চেষ্টা করুন",
+                                                    style = MaterialTheme.typography.labelSmall.copy(
+                                                        color = HoloNeonCyan,
+                                                        fontWeight = FontWeight.Bold
+                                                    )
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
 
@@ -1439,20 +1476,27 @@ fun InlineHoloCanvasStage(
                                 label = "inline_storyboard_frame"
                             ) { idx ->
                                 val frame = state.frames[idx.coerceIn(0, state.frames.lastIndex)]
-                                Image(
-                                    bitmap = frame.bitmap.asImageBitmap(),
-                                    contentDescription = frame.caption.ifBlank { state.currentPrompt },
-                                    contentScale = ContentScale.Fit,
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .padding(6.dp)
-                                        .graphicsLayer {
-                                            scaleX = kbScale
-                                            scaleY = kbScale
-                                            translationX = kbPanX
-                                            translationY = kbPanY
-                                        }
-                                )
+                                val safeImg = remember(frame.bitmap, frame.imageBitmap) {
+                                    if (frame.isRenderable) {
+                                        frame.imageBitmap ?: runCatching { frame.bitmap.asImageBitmap() }.getOrNull()
+                                    } else null
+                                }
+                                if (safeImg != null && frame.isRenderable) {
+                                    Image(
+                                        bitmap = safeImg,
+                                        contentDescription = frame.caption.ifBlank { state.currentPrompt },
+                                        contentScale = ContentScale.Fit,
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .padding(6.dp)
+                                            .graphicsLayer {
+                                                scaleX = kbScale
+                                                scaleY = kbScale
+                                                translationX = kbPanX
+                                                translationY = kbPanY
+                                            }
+                                    )
+                                }
                             }
 
                             if (currentFrame.caption.isNotBlank()) {
@@ -2404,11 +2448,13 @@ private fun HoloArCameraPreview(
                                 val rot = imageProxy.imageInfo.rotationDegrees
                                 val rotated = if (rot != 0) {
                                     val m = Matrix().apply { postRotate(rot.toFloat()) }
-                                    Bitmap.createBitmap(rawBmp, 0, 0, rawBmp.width, rawBmp.height, m, true)
+                                    Bitmap.createBitmap(rawBmp, 0, 0, rawBmp.width, rawBmp.height, m, true).also {
+                                        if (it !== rawBmp) runCatching { rawBmp.recycle() }
+                                    }
                                 } else {
                                     rawBmp
                                 }
-                                val maxSide = 768
+                                val maxSide = 512
                                 val finalBmp = if (rotated.width > maxSide || rotated.height > maxSide) {
                                     val ratio = maxSide.toFloat() / maxOf(rotated.width, rotated.height).toFloat()
                                     Bitmap.createScaledBitmap(
@@ -2416,7 +2462,9 @@ private fun HoloArCameraPreview(
                                         (rotated.width * ratio).toInt().coerceAtLeast(1),
                                         (rotated.height * ratio).toInt().coerceAtLeast(1),
                                         true
-                                    )
+                                    ).also {
+                                        if (it !== rotated) runCatching { rotated.recycle() }
+                                    }
                                 } else {
                                     rotated
                                 }

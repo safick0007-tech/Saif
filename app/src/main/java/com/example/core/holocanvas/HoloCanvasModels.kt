@@ -1,6 +1,7 @@
 package com.example.core.holocanvas
 
 import android.graphics.Bitmap
+import androidx.compose.ui.graphics.ImageBitmap
 
 enum class HoloCanvasMode {
     FORMULA_BOARD,
@@ -51,8 +52,12 @@ data class HoloFormulaBoard(
 data class HoloStoryboardFrame(
     val bitmap: Bitmap,
     val caption: String,
-    val scenePrompt: String
-)
+    val scenePrompt: String,
+    val imageBitmap: ImageBitmap? = null
+) {
+    val isRenderable: Boolean
+        get() = !bitmap.isRecycled && bitmap.width > 0 && bitmap.height > 0
+}
 
 /**
  * Rich A-to-Z Encyclopedia & Live AR Vision Dossier displayed inside Holo-Canvas

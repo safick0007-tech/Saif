@@ -37,10 +37,10 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 private const val TAG = "JarvisAiEngine"
-private const val DEFAULT_MODEL = "gemini-2.5-flash-lite"
-private const val DEFAULT_DIRECT_MODEL = "gemini-2.5-flash-lite"
+private const val DEFAULT_MODEL = "gemini-2.5-flash"
+private const val DEFAULT_DIRECT_MODEL = "gemini-2.5-flash"
 private const val AI_TIMEOUT_MS = 35_000L
-private const val GROQ_CHAT_TIMEOUT_MS = 3_200L
+private const val GROQ_CHAT_TIMEOUT_MS = 32_000L
 
 data class AiStreamUpdate(
     val partialText: String,
@@ -102,8 +102,9 @@ class JarvisAiEngine {
 
     private val httpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(55, TimeUnit.SECONDS)
+            .connectTimeout(30, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
             .build()
     }
 
@@ -440,14 +441,14 @@ class JarvisAiEngine {
                 emit(AiStreamUpdate(partialText = reply, isFinal = true))
                 return@flow
             } catch (e: TimeoutCancellationException) {
-                groqFailureReason = "Groq timed out after 6s"
-                Log.w(TAG, "Groq Fast Chat timed out after 6s; immediately falling back to Gemini if available")
+                groqFailureReason = "Groq timed out after 30s"
+                Log.w(TAG, "Groq Fast Chat timed out after 30s; immediately falling back to Gemini if available")
                 if (directKey.isBlank()) {
                     emit(
                         AiStreamUpdate(
                             partialText = "",
                             isFinal = true,
-                            error = "Groq Chat timed out after 6 seconds. Add a Gemini API key in Control for automatic fallback."
+                            error = "Groq Chat timed out after 30 seconds. Add a Gemini API key in Control for automatic fallback."
                         )
                     )
                     return@flow
@@ -495,9 +496,9 @@ class JarvisAiEngine {
                 _transientStatus.value = null
             }
             try {
-                // When falling back from Groq, prefer fast lightweight gemini-2.5-flash-lite first (or configured model)
+                // For Gemini text fallback, use gemini-2.5-flash first (automatic fallback to gemini-2.0-flash inside DirectGeminiRestClient)
                 val targetModel = if (fellBackFromGroq) {
-                    "gemini-2.5-flash-lite"
+                    "gemini-2.5-flash"
                 } else {
                     resolveDirectModel(settings)
                 }

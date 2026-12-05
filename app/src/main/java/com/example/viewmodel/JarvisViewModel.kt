@@ -6,6 +6,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
 import android.util.Log
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.viewModelScope
@@ -4177,17 +4178,63 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
         latestHoloCameraFrame.set(null)
         latestHoloCameraFrameAtMs = 0L
+        val oldFrames = _hudState.value.holoCanvas.frames
         _hudState.update {
             it.copy(
                 holoCanvas = it.holoCanvas.copy(
                     isOpen = false,
                     isLoading = false,
+                    frames = emptyList(),
                     isArCameraEnabled = false,
                     isScanningCamera = false,
                     isVoiceListening = false,
                     voicePartialText = ""
                 )
             )
+        }
+        releaseHoloFramesSafely(oldFrames)
+    }
+
+    /**
+     * Releases previous Holo-Canvas Bitmaps / ImageBitmaps after Compose detaches them from the tree,
+     * preventing both OutOfMemoryError crashes and "Cannot draw a recycled bitmap" exceptions.
+     */
+    private fun releaseHoloFramesSafely(
+        oldFrames: List<com.example.core.holocanvas.HoloStoryboardFrame>,
+        keepBitmaps: Set<Bitmap> = emptySet()
+    ) {
+        if (oldFrames.isEmpty()) return
+        viewModelScope.launch(Dispatchers.Default) {
+            delay(750L)
+            val currentlyDisplayed = _hudState.value.holoCanvas.frames.mapTo(HashSet()) { it.bitmap }
+            oldFrames.forEach { frame ->
+                val bmp = frame.bitmap
+                if (bmp !in currentlyDisplayed && bmp !in keepBitmaps && !bmp.isRecycled) {
+                    runCatching { bmp.recycle() }
+                }
+            }
+        }
+    }
+
+    private suspend fun buildSafeHoloFrame(
+        bitmap: Bitmap?,
+        caption: String,
+        scenePrompt: String
+    ): com.example.core.holocanvas.HoloStoryboardFrame? = withContext(Dispatchers.IO) {
+        try {
+            if (bitmap == null || bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) {
+                return@withContext null
+            }
+            val imgBmp = runCatching { bitmap.asImageBitmap() }.getOrNull() ?: return@withContext null
+            com.example.core.holocanvas.HoloStoryboardFrame(
+                bitmap = bitmap,
+                caption = caption,
+                scenePrompt = scenePrompt,
+                imageBitmap = imgBmp
+            )
+        } catch (t: Throwable) {
+            Log.e(TAG, "Failed to prepare HoloStoryboardFrame: ${t.message}", t)
+            null
         }
     }
 
@@ -4358,41 +4405,49 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     fun saveHoloCanvasToGallery(activeFrameIndex: Int) {
         viewModelScope.launch {
-            val canvas = _hudState.value.holoCanvas
-            val bitmapToSave = when {
-                canvas.mode == com.example.core.holocanvas.HoloCanvasMode.FORMULA_BOARD && canvas.formulaBoard != null ->
-                    com.example.core.holocanvas.HoloCanvasMediaExporter.renderFormulaBoardToBitmap(canvas.formulaBoard)
-                canvas.frames.isNotEmpty() ->
-                    canvas.frames[activeFrameIndex.coerceIn(0, canvas.frames.lastIndex)].bitmap
-                else -> null
-            } ?: return@launch
+            try {
+                val canvas = _hudState.value.holoCanvas
+                val bitmapToSave = when {
+                    canvas.mode == com.example.core.holocanvas.HoloCanvasMode.FORMULA_BOARD && canvas.formulaBoard != null ->
+                        com.example.core.holocanvas.HoloCanvasMediaExporter.renderFormulaBoardToBitmap(canvas.formulaBoard)
+                    canvas.frames.isNotEmpty() ->
+                        canvas.frames[activeFrameIndex.coerceIn(0, canvas.frames.lastIndex)].bitmap
+                    else -> null
+                }?.takeIf { !it.isRecycled } ?: return@launch
 
-            val res = com.example.core.holocanvas.HoloCanvasMediaExporter.saveBitmapToGallery(
-                context = appContext,
-                bitmap = bitmapToSave
-            )
-            res.onSuccess { msg -> showToast(msg) }
-                .onFailure { err -> showToast("Save failed: ${err.localizedMessage ?: "Unknown error"}") }
+                val res = com.example.core.holocanvas.HoloCanvasMediaExporter.saveBitmapToGallery(
+                    context = appContext,
+                    bitmap = bitmapToSave
+                )
+                res.onSuccess { msg -> showToast(msg) }
+                    .onFailure { err -> showToast("Save failed: ${err.localizedMessage ?: "Unknown error"}") }
+            } catch (t: Throwable) {
+                showToast("Save failed: ${t.localizedMessage ?: "Try again"}")
+            }
         }
     }
 
     fun shareHoloCanvasProjection(activeFrameIndex: Int) {
         viewModelScope.launch {
-            val canvas = _hudState.value.holoCanvas
-            val bitmapToShare = when {
-                canvas.mode == com.example.core.holocanvas.HoloCanvasMode.FORMULA_BOARD && canvas.formulaBoard != null ->
-                    com.example.core.holocanvas.HoloCanvasMediaExporter.renderFormulaBoardToBitmap(canvas.formulaBoard)
-                canvas.frames.isNotEmpty() ->
-                    canvas.frames[activeFrameIndex.coerceIn(0, canvas.frames.lastIndex)].bitmap
-                else -> null
-            } ?: return@launch
+            try {
+                val canvas = _hudState.value.holoCanvas
+                val bitmapToShare = when {
+                    canvas.mode == com.example.core.holocanvas.HoloCanvasMode.FORMULA_BOARD && canvas.formulaBoard != null ->
+                        com.example.core.holocanvas.HoloCanvasMediaExporter.renderFormulaBoardToBitmap(canvas.formulaBoard)
+                    canvas.frames.isNotEmpty() ->
+                        canvas.frames[activeFrameIndex.coerceIn(0, canvas.frames.lastIndex)].bitmap
+                    else -> null
+                }?.takeIf { !it.isRecycled } ?: return@launch
 
-            val res = com.example.core.holocanvas.HoloCanvasMediaExporter.shareBitmap(
-                context = appContext,
-                bitmap = bitmapToShare,
-                caption = canvas.currentPrompt
-            )
-            res.onFailure { err -> showToast("Share failed: ${err.localizedMessage ?: "Unknown error"}") }
+                val res = com.example.core.holocanvas.HoloCanvasMediaExporter.shareBitmap(
+                    context = appContext,
+                    bitmap = bitmapToShare,
+                    caption = canvas.currentPrompt
+                )
+                res.onFailure { err -> showToast("Share failed: ${err.localizedMessage ?: "Unknown error"}") }
+            } catch (t: Throwable) {
+                showToast("Share failed: ${t.localizedMessage ?: "Try again"}")
+            }
         }
     }
 
@@ -4475,12 +4530,13 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     } catch (e: CancellationException) {
                         throw e
-                    } catch (e: Exception) {
+                    } catch (t: Throwable) {
+                        Log.e(TAG, "Formula whiteboard failed", t)
                         _hudState.update {
                             it.copy(
                                 holoCanvas = it.holoCanvas.copy(
                                     isLoading = false,
-                                    errorMessage = e.localizedMessage ?: "Formula whiteboard failed."
+                                    errorMessage = t.localizedMessage ?: "ফর্মুলা বোর্ড লোড করা যায়নি। আবার চেষ্টা করুন।"
                                 )
                             )
                         }
@@ -4489,6 +4545,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
                 is com.example.core.holocanvas.HoloIntent.SingleProjection -> {
                     val activeStyle = intent.preferredStyle ?: _hudState.value.holoCanvas.selectedStyle
+                    val previousFrames = _hudState.value.holoCanvas.frames
                     _selectedTab.value = JarvisTab.HUD
                     _hudState.update {
                         it.copy(
@@ -4498,6 +4555,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                                 selectedStyle = activeStyle,
                                 currentPrompt = intent.prompt,
                                 baseVisualPrompt = intent.prompt,
+                                frames = emptyList(),
                                 entityDetails = null,
                                 isDetailsExpanded = true,
                                 isScanningCamera = false,
@@ -4507,16 +4565,22 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                             )
                         )
                     }
+                    // Release previous ImageBitmap / Bitmap before allocating a new one to prevent OOM
+                    releaseHoloFramesSafely(previousFrames)
                     try {
-                        // Launch Universal A-to-Z Encyclopedia & Hologram Projection in parallel!
+                        // Launch Universal A-to-Z Encyclopedia & Hologram Projection in parallel
                         val detailsDeferred = async {
-                            runCatching {
+                            try {
                                 holoCanvasEngine.generateEntityDetails(
                                     subjectPrompt = intent.prompt,
                                     settings = curSettings,
                                     explicitGeminiKey = geminiKey
                                 )
-                            }.getOrNull()
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Throwable) {
+                                null
+                            }
                         }
                         val visualDeferred = async {
                             val enPrompt = holoCanvasEngine.translateVisualPromptToEnglish(
@@ -4531,7 +4595,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                             enPrompt to bmp
                         }
 
-                        // Step A (~1s): Show A-to-Z Details & speak immediately without waiting for image finish!
+                        // Step A (~1s): Show A-to-Z Details & speak immediately without waiting for image finish
                         val details = detailsDeferred.await()
                         if (details != null) {
                             _hudState.update {
@@ -4567,13 +4631,14 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                             }
                         }
 
-                        // Step B: Render the Hologram image on Holo-Canvas
+                        // Step B: Safely build & render the Hologram ImageBitmap on Holo-Canvas
                         val (enPrompt, bitmap) = visualDeferred.await()
-                        val frame = com.example.core.holocanvas.HoloStoryboardFrame(
+                        val frame = buildSafeHoloFrame(
                             bitmap = bitmap,
                             caption = details?.title?.ifBlank { intent.prompt } ?: intent.prompt,
                             scenePrompt = enPrompt
-                        )
+                        ) ?: throw IllegalStateException("ছবিটি প্রসেস করা যায়নি। আবার চেষ্টা করুন।")
+
                         _hudState.update {
                             it.copy(
                                 holoCanvas = it.holoCanvas.copy(
@@ -4598,12 +4663,14 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     } catch (e: CancellationException) {
                         throw e
-                    } catch (e: Exception) {
+                    } catch (t: Throwable) {
+                        Log.e(TAG, "Holo-Canvas SingleProjection failed safely", t)
                         _hudState.update {
                             it.copy(
                                 holoCanvas = it.holoCanvas.copy(
                                     isLoading = false,
-                                    errorMessage = e.localizedMessage ?: "Failed to project hologram."
+                                    errorMessage = t.localizedMessage?.takeIf { m -> m.isNotBlank() }
+                                        ?: "ছবি লোড করতে সমস্যা হয়েছে। আবার চেষ্টা করুন।"
                                 )
                             )
                         }
@@ -4684,12 +4751,13 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                             }
                         } catch (e: CancellationException) {
                             throw e
-                        } catch (e: Exception) {
+                        } catch (t: Throwable) {
+                            Log.e(TAG, "AR Camera detect failed safely", t)
                             _hudState.update {
                                 it.copy(
                                     holoCanvas = it.holoCanvas.copy(
                                         isScanningCamera = false,
-                                        errorMessage = e.localizedMessage ?: "অবজেক্ট ডিটেক্ট করা যায়নি। আবার চেষ্টা করুন।"
+                                        errorMessage = t.localizedMessage ?: "অবজেক্ট ডিটেক্ট করা যায়নি। আবার চেষ্টা করুন।"
                                     )
                                 )
                             }
@@ -4806,12 +4874,13 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     } catch (e: CancellationException) {
                         throw e
-                    } catch (e: Exception) {
+                    } catch (t: Throwable) {
+                        Log.e(TAG, "DetectCameraNow failed safely", t)
                         _hudState.update {
                             it.copy(
                                 holoCanvas = it.holoCanvas.copy(
                                     isScanningCamera = false,
-                                    errorMessage = e.localizedMessage ?: "অবজেক্ট ডিটেক্ট করা যায়নি। আবার চেষ্টা করুন।"
+                                    errorMessage = t.localizedMessage ?: "অবজেক্ট ডিটেক্ট করা যায়নি। আবার চেষ্টা করুন।"
                                 )
                             )
                         }
@@ -4820,6 +4889,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
                 is com.example.core.holocanvas.HoloIntent.MotionStoryboard -> {
                     val activeStyle = intent.preferredStyle ?: _hudState.value.holoCanvas.selectedStyle
+                    val previousFrames = _hudState.value.holoCanvas.frames
                     _selectedTab.value = JarvisTab.HUD
                     _hudState.update {
                         it.copy(
@@ -4839,15 +4909,20 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                             )
                         )
                     }
+                    releaseHoloFramesSafely(previousFrames)
                     try {
                         val detailsDeferred = async {
-                            runCatching {
+                            try {
                                 holoCanvasEngine.generateEntityDetails(
                                     subjectPrompt = intent.prompt,
                                     settings = curSettings,
                                     explicitGeminiKey = geminiKey
                                 )
-                            }.getOrNull()
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Throwable) {
+                                null
+                            }
                         }
                         val scenesDeferred = async {
                             holoCanvasEngine.planStoryboardScenes(intent.prompt, curSettings)
@@ -4879,22 +4954,26 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                                     )
                                 )
                             }
-                            val bmp = runCatching {
+                            val bmp = try {
                                 holoCanvasEngine.generateHologramBitmap(
                                     apiKey = geminiKey,
                                     englishScenePrompt = sceneEn,
                                     style = activeStyle
                                 )
-                            }.getOrNull()
-                            if (bmp != null) {
-                                collected.add(
-                                    com.example.core.holocanvas.HoloStoryboardFrame(
-                                        bitmap = bmp,
-                                        caption = captionBn,
-                                        scenePrompt = sceneEn
-                                    )
-                                )
-                                // Update immediately as soon as Frame 1 arrives so user sees animation right away!
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (t: Throwable) {
+                                Log.w(TAG, "Storyboard scene ${idx + 1} failed safely: ${t.message}")
+                                null
+                            }
+                            val safeFrame = buildSafeHoloFrame(
+                                bitmap = bmp,
+                                caption = captionBn,
+                                scenePrompt = sceneEn
+                            )
+                            if (safeFrame != null) {
+                                collected.add(safeFrame)
+                                // Update immediately as soon as Frame 1 arrives so user sees animation right away
                                 _hudState.update {
                                     it.copy(
                                         holoCanvas = it.holoCanvas.copy(
@@ -4907,7 +4986,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                         }
 
                         if (collected.isEmpty()) {
-                            throw IllegalStateException("Could not generate storyboard frames. Check your Gemini API key.")
+                            throw IllegalStateException("স্টোরিবোর্ডের ছবি তৈরি করা যায়নি। ইন্টারনেট সংযোগ দেখে আবার চেষ্টা করুন।")
                         }
                         _hudState.update {
                             it.copy(
@@ -4928,12 +5007,14 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     } catch (e: CancellationException) {
                         throw e
-                    } catch (e: Exception) {
+                    } catch (t: Throwable) {
+                        Log.e(TAG, "MotionStoryboard failed safely", t)
                         _hudState.update {
                             it.copy(
                                 holoCanvas = it.holoCanvas.copy(
                                     isLoading = false,
-                                    errorMessage = e.localizedMessage ?: "Motion storyboard generation failed."
+                                    errorMessage = t.localizedMessage?.takeIf { m -> m.isNotBlank() }
+                                        ?: "স্টোরিবোর্ড তৈরি করা যায়নি। আবার চেষ্টা করুন।"
                                 )
                             )
                         }
@@ -4943,7 +5024,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 is com.example.core.holocanvas.HoloIntent.EditCurrentProjection -> {
                     val cur = _hudState.value.holoCanvas
                     val activeStyle = cur.selectedStyle
-                    val refBmp = cur.frames.firstOrNull()?.bitmap
+                    val previousFrames = cur.frames
+                    val refBmp = previousFrames.firstOrNull()?.bitmap?.takeIf { !it.isRecycled }
                     val baseDesc = cur.baseVisualPrompt.ifBlank { cur.currentPrompt }
                     _hudState.update {
                         it.copy(
@@ -4970,11 +5052,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                             referenceBitmapForEdit = refBmp,
                             editInstructionEn = mergedEn
                         )
-                        val updatedFrame = com.example.core.holocanvas.HoloStoryboardFrame(
+                        val updatedFrame = buildSafeHoloFrame(
                             bitmap = updatedBmp,
                             caption = intent.editInstruction,
                             scenePrompt = mergedEn
-                        )
+                        ) ?: throw IllegalStateException("এডিট করা ছবিটি লোড করা যায়নি। আবার চেষ্টা করুন।")
+
                         _hudState.update {
                             it.copy(
                                 holoCanvas = it.holoCanvas.copy(
@@ -4987,6 +5070,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                                 )
                             )
                         }
+                        releaseHoloFramesSafely(previousFrames, keepBitmaps = setOf(updatedFrame.bitmap))
                         if (speakResult) {
                             val spoken = if (curSettings.languageMode != "EN") {
                                 "স্যার, আপনার নির্দেশ অনুযায়ী হলোগ্রামটি আপডেট করা হয়েছে।"
@@ -4997,12 +5081,14 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     } catch (e: CancellationException) {
                         throw e
-                    } catch (e: Exception) {
+                    } catch (t: Throwable) {
+                        Log.e(TAG, "EditCurrentProjection failed safely", t)
                         _hudState.update {
                             it.copy(
                                 holoCanvas = it.holoCanvas.copy(
                                     isLoading = false,
-                                    errorMessage = e.localizedMessage ?: "Failed to edit hologram."
+                                    errorMessage = t.localizedMessage?.takeIf { m -> m.isNotBlank() }
+                                        ?: "হলোগ্রাম এডিট করা যায়নি। আবার চেষ্টা করুন।"
                                 )
                             )
                         }

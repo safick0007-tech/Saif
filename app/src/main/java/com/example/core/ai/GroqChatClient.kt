@@ -24,24 +24,32 @@ import kotlin.coroutines.resumeWithException
 
 private const val GROQ_TAG = "GroqChatClient"
 private const val GROQ_CHAT_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
-private const val GROQ_TOTAL_DEADLINE_MS = 3_200L
+private const val GROQ_MODELS_ENDPOINT = "https://api.groq.com/openai/v1/models"
+private const val GROQ_HTTP_TIMEOUT_SECONDS = 30L
 
 /**
- * Ultra-fast Groq Chat client (`llama-3.1-8b-instant`) with strict 3.2-second timeout
- * and automatic multi-key rotation.
+ * Resilient Groq Chat client with:
+ * - Ordered model fallback list (`llama-3.3-70b-versatile`, `llama-3.1-8b-instant`, `gemma2-9b-it`)
+ * - Automatic `GET /openai/v1/models` live model discovery & caching when a model returns 404/400
+ * - 30-second connect/read/write timeouts for reliable delivery on slow mobile networks
+ * - Automatic multi-key rotation on 401/403/429/5xx
  */
 class GroqChatClient(
     httpClient: OkHttpClient
 ) {
     private val groqHttpClient: OkHttpClient = httpClient.newBuilder()
-        .connectTimeout(3, TimeUnit.SECONDS)
-        .writeTimeout(3, TimeUnit.SECONDS)
-        .readTimeout(3200, TimeUnit.MILLISECONDS)
-        .callTimeout(3200, TimeUnit.MILLISECONDS)
+        .connectTimeout(GROQ_HTTP_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .readTimeout(GROQ_HTTP_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .writeTimeout(GROQ_HTTP_TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .build()
 
     companion object {
-        const val DEFAULT_GROQ_MODEL = "llama-3.1-8b-instant"
+        val FALLBACK_GROQ_MODELS = listOf(
+            "llama-3.3-70b-versatile",
+            "llama-3.1-8b-instant",
+            "gemma2-9b-it"
+        )
+        const val DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
 
         fun parseApiKeys(rawKeys: String): List<String> =
             rawKeys
@@ -53,6 +61,10 @@ class GroqChatClient(
 
     private val rotationCounter = AtomicInteger(0)
     private val invalidKeysSessionCache = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    private val unavailableModelsCache = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+
+    @Volatile
+    private var cachedWorkingModel: String? = null
 
     suspend fun generateChatReply(
         rawApiKeys: String,
@@ -63,7 +75,7 @@ class GroqChatClient(
         onStatusUpdate: ((String) -> Unit)? = null
     ): String = withContext(Dispatchers.IO) {
         val allKeys = parseApiKeys(rawApiKeys)
-        val keys = allKeys.filterNot { it in invalidKeysSessionCache }
+        val keys = allKeys.filterNot { it in invalidKeysSessionCache }.ifEmpty { allKeys }
         require(keys.isNotEmpty()) { "No valid Groq API keys available." }
 
         val cleanPrompt = userPrompt.trim()
@@ -103,23 +115,10 @@ class GroqChatClient(
             )
         }
 
-        val payloadJson = JSONObject().apply {
-            put("model", DEFAULT_GROQ_MODEL)
-            put("messages", messagesArray)
-            put("temperature", temperature.toDouble())
-            put("max_tokens", 280)
-        }.toString()
-
         val startIndex = (rotationCounter.get() and 0x7FFFFFFF) % keys.size
-        val deadlineMs = System.currentTimeMillis() + GROQ_TOTAL_DEADLINE_MS
         var lastError: Exception? = null
 
         for (attempt in keys.indices) {
-            val remainingMs = deadlineMs - System.currentTimeMillis()
-            if (remainingMs <= 300L) {
-                throw lastError ?: IllegalStateException("Groq request timed out.")
-            }
-
             val keyIndex = (startIndex + attempt) % keys.size
             val apiKey = keys[keyIndex]
 
@@ -127,68 +126,182 @@ class GroqChatClient(
                 onStatusUpdate?.invoke("ROTATING GROQ KEY...")
             }
 
-            try {
-                val request = Request.Builder()
-                    .url(GROQ_CHAT_ENDPOINT)
-                    .addHeader("Authorization", "Bearer $apiKey")
-                    .addHeader("Content-Type", "application/json")
-                    .post(payloadJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
-                    .build()
+            // Build ordered model list: cached confirmed model first, then standard fallback list
+            val modelsToTry = buildList {
+                cachedWorkingModel?.takeIf { it.isNotBlank() && it !in unavailableModelsCache }?.let { add(it) }
+                FALLBACK_GROQ_MODELS.forEach { m ->
+                    if (m !in unavailableModelsCache && m !in this) add(m)
+                }
+            }.toMutableList()
 
-                val callClient = if (attempt == 0) {
-                    groqHttpClient
-                } else {
-                    groqHttpClient.newBuilder()
-                        .callTimeout(remainingMs, TimeUnit.MILLISECONDS)
-                        .readTimeout(remainingMs, TimeUnit.MILLISECONDS)
+            if (modelsToTry.isEmpty()) {
+                modelsToTry.addAll(FALLBACK_GROQ_MODELS)
+            }
+
+            var discoveredFreshModels = false
+            var modelIdx = 0
+            var rotateToNextKey = false
+
+            while (modelIdx < modelsToTry.size) {
+                val modelId = modelsToTry[modelIdx]
+                modelIdx++
+
+                try {
+                    val payloadJson = JSONObject().apply {
+                        put("model", modelId)
+                        put("messages", messagesArray)
+                        put("temperature", temperature.toDouble())
+                        put("max_tokens", 512)
+                    }.toString()
+
+                    val request = Request.Builder()
+                        .url(GROQ_CHAT_ENDPOINT)
+                        .addHeader("Authorization", "Bearer $apiKey")
+                        .addHeader("Content-Type", "application/json")
+                        .post(payloadJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
                         .build()
-                }
 
-                val response = executeCancellable(callClient.newCall(request))
-                response.use { resp ->
-                    val rawBody = resp.body?.string().orEmpty()
-                    if (!resp.isSuccessful) {
-                        val code = resp.code
-                        val apiMsg = extractErrorMessage(rawBody)
-                        Log.w(GROQ_TAG, "Groq key #${keyIndex + 1} failed with HTTP $code: $apiMsg")
-                        lastError = IllegalStateException("Groq HTTP $code: $apiMsg")
-                        if (code == 401 || code == 403) {
-                            invalidKeysSessionCache.add(apiKey)
+                    val response = executeCancellable(groqHttpClient.newCall(request))
+                    val result = response.use { resp ->
+                        val rawBody = resp.body?.string().orEmpty()
+                        if (!resp.isSuccessful) {
+                            val code = resp.code
+                            val apiMsg = extractErrorMessage(rawBody)
+                            Log.w(GROQ_TAG, "Groq key #${keyIndex + 1} model=$modelId failed HTTP $code: $apiMsg")
+                            lastError = IllegalStateException("Groq HTTP $code: $apiMsg")
+
+                            when {
+                                code == 404 || code == 400 -> {
+                                    // Model unavailable or deprecated — cache as unavailable and query /models if not yet done
+                                    unavailableModelsCache.add(modelId)
+                                    if (cachedWorkingModel == modelId) {
+                                        cachedWorkingModel = null
+                                    }
+                                    if (!discoveredFreshModels) {
+                                        discoveredFreshModels = true
+                                        onStatusUpdate?.invoke("DISCOVERING ACTIVE GROQ MODEL...")
+                                        val discovered = discoverActiveGroqChatModels(apiKey)
+                                        for (cand in discovered) {
+                                            if (cand !in unavailableModelsCache && cand !in modelsToTry) {
+                                                modelsToTry.add(modelIdx, cand)
+                                                break
+                                            }
+                                        }
+                                    }
+                                    null // try next model in queue
+                                }
+                                code == 401 || code == 403 -> {
+                                    invalidKeysSessionCache.add(apiKey)
+                                    rotationCounter.set((keyIndex + 1) % keys.size)
+                                    rotateToNextKey = true
+                                    null
+                                }
+                                code == 429 || code in 500..504 -> {
+                                    rotationCounter.set((keyIndex + 1) % keys.size)
+                                    rotateToNextKey = true
+                                    null
+                                }
+                                else -> {
+                                    rotationCounter.set((keyIndex + 1) % keys.size)
+                                    rotateToNextKey = true
+                                    null
+                                }
+                            }
+                        } else {
+                            val content = JSONObject(rawBody)
+                                .optJSONArray("choices")
+                                ?.optJSONObject(0)
+                                ?.optJSONObject("message")
+                                ?.optString("content", "")
+                                ?.trim()
+                                .orEmpty()
+
+                            if (content.isBlank()) {
+                                lastError = IllegalStateException("Groq returned an empty response.")
+                                null
+                            } else {
+                                cachedWorkingModel = modelId
+                                rotationCounter.set(keyIndex)
+                                content
+                            }
                         }
-                        rotationCounter.set((keyIndex + 1) % keys.size)
-                        if (code == 429 || code == 401 || code == 403 || code in 500..504) {
-                            return@use
-                        }
-                        throw lastError!!
                     }
 
-                    val content = JSONObject(rawBody)
-                        .optJSONArray("choices")
-                        ?.optJSONObject(0)
-                        ?.optJSONObject("message")
-                        ?.optString("content", "")
-                        ?.trim()
-                        .orEmpty()
-
-                    if (content.isBlank()) {
-                        lastError = IllegalStateException("Groq returned an empty response.")
-                        return@use
+                    if (result != null) {
+                        return@withContext result
                     }
-
-                    // Keep current healthy key active for fast consecutive turns
-                    rotationCounter.set(keyIndex)
-                    return@withContext content
+                    if (rotateToNextKey) {
+                        break
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(GROQ_TAG, "Groq request error on key #${keyIndex + 1} model=$modelId: ${e.message}")
+                    lastError = e
+                    rotationCounter.set((keyIndex + 1) % keys.size)
+                    break
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(GROQ_TAG, "Groq request error on key #${keyIndex + 1}: ${e.message}")
-                lastError = e
-                rotationCounter.set((keyIndex + 1) % keys.size)
             }
         }
 
         throw lastError ?: IllegalStateException("All configured Groq API keys failed.")
+    }
+
+    /**
+     * Queries `GET https://api.groq.com/openai/v1/models` and returns active `llama`/`qwen`/`gemma`
+     * chat models (explicitly excluding `whisper` audio and `guard` safety classifier models).
+     */
+    private suspend fun discoverActiveGroqChatModels(apiKey: String): List<String> {
+        return try {
+            val req = Request.Builder()
+                .url(GROQ_MODELS_ENDPOINT)
+                .addHeader("Authorization", "Bearer $apiKey")
+                .get()
+                .build()
+
+            executeCancellable(groqHttpClient.newCall(req)).use { resp ->
+                if (!resp.isSuccessful) {
+                    Log.w(GROQ_TAG, "Groq /models lookup returned HTTP ${resp.code}")
+                    return emptyList()
+                }
+                val raw = resp.body?.string().orEmpty()
+                val dataArr = JSONObject(raw).optJSONArray("data") ?: return emptyList()
+                val candidates = mutableListOf<String>()
+                for (i in 0 until dataArr.length()) {
+                    val obj = dataArr.optJSONObject(i) ?: continue
+                    val id = obj.optString("id", "").trim()
+                    if (id.isBlank()) continue
+                    if (obj.has("active") && !obj.optBoolean("active", true)) continue
+                    val lower = id.lowercase()
+                    if (lower.contains("whisper") || lower.contains("guard") ||
+                        lower.contains("tts") || lower.contains("embed") ||
+                        lower.contains("vision") || lower.contains("playai")
+                    ) {
+                        continue
+                    }
+                    if (lower.contains("llama") || lower.contains("qwen") || lower.contains("gemma")) {
+                        candidates.add(id)
+                    }
+                }
+                val prioritized = candidates.sortedWith(
+                    compareByDescending<String> { it.contains("llama-3.3", ignoreCase = true) }
+                        .thenByDescending { it.contains("instant", ignoreCase = true) }
+                        .thenByDescending { it.contains("llama", ignoreCase = true) }
+                        .thenByDescending { it.contains("qwen", ignoreCase = true) }
+                        .thenByDescending { it.contains("gemma", ignoreCase = true) }
+                )
+                prioritized.firstOrNull()?.let { best ->
+                    Log.i(GROQ_TAG, "Auto-discovered active Groq chat model: $best")
+                    cachedWorkingModel = best
+                }
+                prioritized
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(GROQ_TAG, "Groq /models auto-discovery failed: ${e.message}")
+            emptyList()
+        }
     }
 
     private suspend fun executeCancellable(call: Call): Response =

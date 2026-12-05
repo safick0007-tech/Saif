@@ -39,9 +39,9 @@ class HoloCanvasEngine {
 
     private val httpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(38, TimeUnit.SECONDS)
-            .writeTimeout(15, TimeUnit.SECONDS)
+            .connectTimeout(30, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .build()
@@ -980,11 +980,11 @@ class HoloCanvasEngine {
                     prompt = styledPrompt,
                     referenceBitmap = referenceBitmapForEdit
                 )
-                if (bmp != null) return@withContext bmp
+                if (bmp != null && !bmp.isRecycled) return@withContext bmp
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Exception) {
-                Log.w(HOLO_TAG, "Gemini $PRIMARY_GEMINI_IMAGE_MODEL skipped (${e.message})")
+            } catch (t: Throwable) {
+                Log.w(HOLO_TAG, "Gemini $PRIMARY_GEMINI_IMAGE_MODEL skipped (${t.message})")
             }
 
             // Step 2: Try Imagen 4 Fast (`:predict`) on the same Gemini key
@@ -994,40 +994,40 @@ class HoloCanvasEngine {
                     modelName = SECONDARY_IMAGEN_MODEL,
                     prompt = styledPrompt
                 )
-                if (bmp != null) return@withContext bmp
+                if (bmp != null && !bmp.isRecycled) return@withContext bmp
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Exception) {
-                Log.w(HOLO_TAG, "Imagen $SECONDARY_IMAGEN_MODEL skipped (${e.message})")
+            } catch (t: Throwable) {
+                Log.w(HOLO_TAG, "Imagen $SECONDARY_IMAGEN_MODEL skipped (${t.message})")
             }
         }
 
-        // Step 3 & 4: Free Guaranteed Fallbacks via Pollinations v2 (Flux & Turbo) + Legacy Pollinations
+        // Step 3 & 4: Free Guaranteed Fallbacks via Pollinations at lightweight 512x512 resolution (prevents OOM)
         val cleanPrompt = "$baseScene, ${style.promptDirective}, ultra detailed, centered"
             .replace("\n", " ")
             .replace(Regex("\\s+"), " ")
             .trim()
-            .take(360)
+            .take(320)
 
         val encoded = URLEncoder.encode(cleanPrompt, "UTF-8").replace("+", "%20")
         val seedBase = Random.nextInt(10_000, 999_999)
         val fallbackUrls = listOf(
-            "$POLLINATIONS_V2_IMAGE_BASE/$encoded?model=flux&width=768&height=768&nologo=true&seed=$seedBase",
-            "$POLLINATIONS_V2_IMAGE_BASE/$encoded?model=turbo&width=768&height=768&nologo=true&seed=${seedBase + 1}",
-            "$POLLINATIONS_LEGACY_IMAGE_BASE/$encoded?model=flux&width=768&height=768&nologo=true&seed=${seedBase + 2}",
-            "$POLLINATIONS_LEGACY_IMAGE_BASE/$encoded?model=turbo&width=768&height=768&nologo=true&seed=${seedBase + 3}"
+            "$POLLINATIONS_V2_IMAGE_BASE/$encoded?model=flux&width=512&height=512&nologo=true&seed=$seedBase",
+            "$POLLINATIONS_V2_IMAGE_BASE/$encoded?model=turbo&width=512&height=512&nologo=true&seed=${seedBase + 1}",
+            "$POLLINATIONS_LEGACY_IMAGE_BASE/$encoded?width=512&height=512&nologo=true&seed=${seedBase + 2}",
+            "$POLLINATIONS_LEGACY_IMAGE_BASE/$encoded?model=turbo&width=512&height=512&nologo=true&seed=${seedBase + 3}"
         )
 
         var lastError: String? = null
         for ((idx, url) in fallbackUrls.withIndex()) {
             try {
                 val bmp = fetchImageBitmapFromUrl(url)
-                if (bmp != null) return@withContext bmp
+                if (bmp != null && !bmp.isRecycled) return@withContext bmp
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Exception) {
-                lastError = e.localizedMessage
-                Log.w(HOLO_TAG, "Image fallback #${idx + 1} failed: ${e.message}")
+            } catch (t: Throwable) {
+                lastError = t.localizedMessage ?: t.javaClass.simpleName
+                Log.w(HOLO_TAG, "Image fallback #${idx + 1} failed: ${t.message}")
             }
         }
 
@@ -1044,7 +1044,7 @@ class HoloCanvasEngine {
     ): Bitmap? {
         val parts = JSONArray().apply {
             put(JSONObject().put("text", prompt))
-            if (referenceBitmap != null) {
+            if (referenceBitmap != null && !referenceBitmap.isRecycled) {
                 val jpeg = compressBitmapToJpeg(referenceBitmap)
                 val b64 = Base64.encodeToString(jpeg, Base64.NO_WRAP)
                 put(
@@ -1083,7 +1083,7 @@ class HoloCanvasEngine {
 
         httpClient.newCall(req).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
+            if (resp.code != 200) {
                 val msg = extractError(raw)
                 throw IllegalStateException("Gemini Image ($modelName) HTTP ${resp.code}: $msg")
             }
@@ -1100,8 +1100,8 @@ class HoloCanvasEngine {
                     val b64 = inlineObj.optString("data", "")
                     if (b64.isNotBlank()) {
                         val bytes = Base64.decode(b64, Base64.DEFAULT)
-                        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                        if (decoded != null && decoded.width >= 64 && decoded.height >= 64) return decoded
+                        val decoded = decodeSampledRgb565Bitmap(bytes, maxDim = 512)
+                        if (decoded != null && !decoded.isRecycled) return decoded
                     }
                 }
             }
@@ -1131,7 +1131,7 @@ class HoloCanvasEngine {
 
         httpClient.newCall(req).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
+            if (resp.code != 200) {
                 throw IllegalStateException("Imagen ($modelName) HTTP ${resp.code}: ${extractError(raw)}")
             }
             val preds = JSONObject(raw).optJSONArray("predictions") ?: return null
@@ -1140,8 +1140,8 @@ class HoloCanvasEngine {
                 val b64 = pred.optString("bytesBase64Encoded", "")
                 if (b64.isNotBlank()) {
                     val bytes = Base64.decode(b64, Base64.DEFAULT)
-                    val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                    if (decoded != null && decoded.width >= 64 && decoded.height >= 64) return decoded
+                    val decoded = decodeSampledRgb565Bitmap(bytes, maxDim = 512)
+                    if (decoded != null && !decoded.isRecycled) return decoded
                 }
             }
             return null
@@ -1157,27 +1157,85 @@ class HoloCanvasEngine {
             .build()
 
         httpClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
+            // Strictly verify HTTP 200 before reading or decoding image bytes
+            if (resp.code != 200) {
                 throw IllegalStateException("HTTP ${resp.code}")
             }
-            val contentType = resp.header("Content-Type").orEmpty().lowercase()
-            if (contentType.contains("text/html") || contentType.contains("application/json")) {
+            val contentType = resp.header("Content-Type").orEmpty().trim().lowercase()
+            if (!contentType.startsWith("image/")) {
                 throw IllegalStateException("Non-image response ($contentType)")
             }
-            val bytes = resp.body?.bytes() ?: return null
-            if (bytes.size < 1024) {
-                throw IllegalStateException("Empty image payload")
+            val contentLength = resp.body?.contentLength() ?: -1L
+            if (contentLength > 12L * 1024L * 1024L) {
+                throw IllegalStateException("Image payload too large")
             }
-            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-            if (bmp == null || bmp.width < 64 || bmp.height < 64) {
+            val bytes = resp.body?.bytes() ?: return null
+            if (bytes.size < 1024 || bytes.size > 12 * 1024 * 1024) {
+                throw IllegalStateException("Invalid image payload size")
+            }
+            val bmp = decodeSampledRgb565Bitmap(bytes, maxDim = 512)
+            if (bmp == null || bmp.isRecycled) {
                 throw IllegalStateException("Corrupt image bytes")
             }
             return bmp
         }
     }
 
+    /**
+     * OOM-safe two-pass bitmap decoder:
+     * - Measures bounds first (`inJustDecodeBounds = true`)
+     * - Computes `inSampleSize` so max dimension <= 512px
+     * - Decodes using `Bitmap.Config.RGB_565` (half RAM vs ARGB_8888)
+     * - Catches `Throwable` (including `OutOfMemoryError`) so Holo-Canvas can never crash the app
+     */
+    private fun decodeSampledRgb565Bitmap(bytes: ByteArray, maxDim: Int = 512): Bitmap? {
+        return try {
+            val boundsOpts = BitmapFactory.Options().apply {
+                inJustDecodeBounds = true
+            }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, boundsOpts)
+            val srcW = boundsOpts.outWidth
+            val srcH = boundsOpts.outHeight
+            if (srcW < 32 || srcH < 32) return null
+
+            var sampleSize = 1
+            while ((srcW / sampleSize) > maxDim || (srcH / sampleSize) > maxDim) {
+                sampleSize *= 2
+            }
+
+            val decodeOpts = BitmapFactory.Options().apply {
+                inJustDecodeBounds = false
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
+            val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
+                ?: return null
+            if (decoded.isRecycled || decoded.width < 32 || decoded.height < 32) {
+                runCatching { if (!decoded.isRecycled) decoded.recycle() }
+                return null
+            }
+
+            if (decoded.width > maxDim || decoded.height > maxDim) {
+                val ratio = maxDim.toFloat() / maxOf(decoded.width, decoded.height).toFloat()
+                val targetW = (decoded.width * ratio).toInt().coerceAtLeast(32)
+                val targetH = (decoded.height * ratio).toInt().coerceAtLeast(32)
+                val scaled = Bitmap.createScaledBitmap(decoded, targetW, targetH, true)
+                if (scaled !== decoded) {
+                    runCatching { decoded.recycle() }
+                }
+                if (scaled.isRecycled) null else scaled
+            } else {
+                decoded
+            }
+        } catch (t: Throwable) {
+            Log.e(HOLO_TAG, "Safe RGB_565 bitmap decode failed: ${t.message}", t)
+            null
+        }
+    }
+
     private fun compressBitmapToJpeg(bitmap: Bitmap): ByteArray {
-        val maxSide = 768
+        if (bitmap.isRecycled) return ByteArray(0)
+        val maxSide = 512
         val scaled = if (bitmap.width > maxSide || bitmap.height > maxSide) {
             val ratio = maxSide.toFloat() / maxOf(bitmap.width, bitmap.height).toFloat()
             Bitmap.createScaledBitmap(
@@ -1188,7 +1246,10 @@ class HoloCanvasEngine {
             )
         } else bitmap
         val out = ByteArrayOutputStream()
-        scaled.compress(Bitmap.CompressFormat.JPEG, 85, out)
+        scaled.compress(Bitmap.CompressFormat.JPEG, 82, out)
+        if (scaled !== bitmap) {
+            runCatching { scaled.recycle() }
+        }
         return out.toByteArray()
     }
 

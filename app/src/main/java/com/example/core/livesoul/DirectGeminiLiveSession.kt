@@ -60,7 +60,9 @@ internal class DirectGeminiLiveSession private constructor(
 ) {
     private val closed = AtomicBoolean(false)
 
-    fun sendAudioPcm16k(pcmBytes: ByteArray) {
+    fun queueSizeBytes(): Long = runCatching { webSocket.queueSize() }.getOrDefault(0L)
+
+    fun sendAudioPcm(pcmBytes: ByteArray, sampleRateHz: Int = 16_000) {
         if (closed.get() || pcmBytes.isEmpty()) return
         val b64 = Base64.encodeToString(pcmBytes, Base64.NO_WRAP)
         val payload = JSONObject().put(
@@ -69,7 +71,7 @@ internal class DirectGeminiLiveSession private constructor(
                 "mediaChunks",
                 JSONArray().put(
                     JSONObject()
-                        .put("mimeType", "audio/pcm;rate=16000")
+                        .put("mimeType", "audio/pcm;rate=$sampleRateHz")
                         .put("data", b64)
                 )
             )
@@ -78,6 +80,8 @@ internal class DirectGeminiLiveSession private constructor(
             throw LiveWebSocketException(null, "Live WebSocket closed while streaming microphone audio.")
         }
     }
+
+    fun sendAudioPcm16k(pcmBytes: ByteArray) = sendAudioPcm(pcmBytes, 16_000)
 
     fun sendAudioStreamEnd() {
         if (closed.get()) return
@@ -129,8 +133,9 @@ internal class DirectGeminiLiveSession private constructor(
             voiceName: String,
             systemPrompt: String,
             includeRealtimeInputConfig: Boolean = true,
-            connectTimeoutMs: Long = 8_000L,
-            setupCompleteTimeoutMs: Long = 6_000L
+            disableThinkingBudget: Boolean = true,
+            connectTimeoutMs: Long = 10_000L,
+            setupCompleteTimeoutMs: Long = 8_000L
         ): DirectGeminiLiveSession {
             val cleanedKey = apiKey.replace("\\s+".toRegex(), "")
             if (cleanedKey.isBlank()) {
@@ -172,6 +177,12 @@ internal class DirectGeminiLiveSession private constructor(
                             "generationConfig",
                             JSONObject().apply {
                                 put("responseModalities", JSONArray().put("AUDIO"))
+                                if (disableThinkingBudget) {
+                                    put(
+                                        "thinkingConfig",
+                                        JSONObject().put("thinkingBudget", 0)
+                                    )
+                                }
                                 put(
                                     "speechConfig",
                                     JSONObject().put(
@@ -193,10 +204,10 @@ internal class DirectGeminiLiveSession private constructor(
                                     "automaticActivityDetection",
                                     JSONObject().apply {
                                         put("disabled", false)
-                                        put("startOfSpeechSensitivity", "START_SENSITIVITY_LOW")
+                                        put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
                                         put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
-                                        put("prefixPaddingMs", 120)
-                                        put("silenceDurationMs", 400)
+                                        put("prefixPaddingMs", 80)
+                                        put("silenceDurationMs", 250)
                                     }
                                 )
                             )

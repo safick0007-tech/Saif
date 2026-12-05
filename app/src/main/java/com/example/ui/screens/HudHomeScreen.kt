@@ -125,6 +125,7 @@ import com.example.ui.components.HudVolumeFeedbackBar
 import com.example.core.holocanvas.HoloStyle
 import com.example.ui.components.IncomingCallVoiceBanner
 import com.example.ui.components.InlineHoloCanvasStage
+import com.example.ui.components.IronManListeningLightOverlay
 import com.example.ui.components.LiveScreenAssistantCard
 import com.example.ui.components.LiveSoulActiveBanner
 import com.example.ui.components.MoodTelemetryBadge
@@ -703,6 +704,12 @@ fun HudHomeScreen(
                                         fontSizeSp = settings.holographicCaptionSizeSp,
                                         hasBottomAvatar = settings.avatarMode && !settings.avatarFullFocus,
                                         captionUpdatedAtMs = hudState.captionUpdatedAtMs,
+                                        modifier = Modifier.matchParentSize()
+                                    )
+
+                                    // Iron Man Listening Light Effect — reactive sonar rings, visor side-arcs & live 9-bar voice equalizer
+                                    IronManListeningLightOverlay(
+                                        state = hudState.liveSoul,
                                         modifier = Modifier.matchParentSize()
                                     )
 

@@ -398,10 +398,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 _hudState.update { state ->
                     if (soul.isActive) {
                         val isPaused = soul.status == LiveSoulStatus.PAUSED
-                        val liveAmp = when (soul.status) {
-                            LiveSoulStatus.SPEAKING -> soul.outputAmplitude
-                            LiveSoulStatus.LISTENING -> soul.inputAmplitude
-                            LiveSoulStatus.PAUSED -> 0f
+                        val liveAmp = when {
+                            soul.status == LiveSoulStatus.SPEAKING -> soul.outputAmplitude
+                            soul.status == LiveSoulStatus.LISTENING -> if (soul.isUserVoiceDetected) soul.inputAmplitude.coerceAtLeast(0.24f) else soul.inputAmplitude
+                            soul.status == LiveSoulStatus.PAUSED -> 0f
                             else -> 0.15f
                         }
                         val liveViseme = if (soul.status == LiveSoulStatus.SPEAKING) {
@@ -432,10 +432,13 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                             visemeShape = if (isPaused && state.voiceState == VoiceState.SPEAKING) state.visemeShape else liveVisemeShape,
                             spokenCaptionText = updatedCaption,
                             captionUpdatedAtMs = updatedCaptionMs,
-                            activeTaskLabel = when (soul.status) {
-                                LiveSoulStatus.PAUSED -> "LIVE SOUL PAUSED • TAP TO RESUME"
-                                LiveSoulStatus.CONNECTING -> "CONNECTING LIVE SOUL..."
-                                LiveSoulStatus.SPEAKING -> "LIVE SOUL SPEAKING • BARGE-IN READY"
+                            activeTaskLabel = when {
+                                soul.status == LiveSoulStatus.PAUSED -> "LIVE SOUL PAUSED • TAP TO RESUME"
+                                soul.status == LiveSoulStatus.CONNECTING -> "CONNECTING LIVE SOUL..."
+                                soul.status == LiveSoulStatus.SPEAKING -> "JARVIS SPEAKING • BARGE-IN READY"
+                                soul.isUserVoiceDetected -> "● HEARING YOUR VOICE..."
+                                soul.isAwaitingReply -> "⚡ INSTANT REPLY INCOMING..."
+                                soul.isLowBandwidthMode -> "LIVE SOUL • 2G/3G TURBO READY"
                                 else -> "LIVE SOUL ACTIVE • LISTENING"
                             }
                         )

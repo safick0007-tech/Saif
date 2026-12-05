@@ -60,11 +60,13 @@ import kotlin.math.sqrt
 private const val TAG = "LiveSoulEngine"
 private const val INPUT_SAMPLE_RATE = 16_000
 private const val OUTPUT_SAMPLE_RATE = 24_000
-private const val CONNECT_ATTEMPT_TIMEOUT_MS = 8_000L
-private const val SETUP_COMPLETE_TIMEOUT_MS = 6_000L
-private const val SPEECH_END_SILENCE_MS = 680L
-private const val POST_PLAYBACK_ECHO_GUARD_MS = 260L
-private const val PLAYBACK_IDLE_WATCHDOG_MS = 1_100L
+private const val CONNECT_ATTEMPT_TIMEOUT_MS = 10_000L
+private const val SETUP_COMPLETE_TIMEOUT_MS = 8_000L
+private const val SPEECH_END_SILENCE_MS = 420L
+private const val POST_PLAYBACK_ECHO_GUARD_MS = 220L
+private const val PLAYBACK_IDLE_WATCHDOG_MS = 950L
+private const val RESPONSE_NUDGE_WATCHDOG_MS = 2_200L
+private const val WS_BACKPRESSURE_LIMIT_BYTES = 36_000L
 
 // Ordered Gemini Live WebSocket fallback models (native audio first for lowest latency)
 private val DIRECT_LIVE_MODEL_CHAIN = listOf(
@@ -141,6 +143,45 @@ class LiveSoulEngine(
         val net = cm.activeNetwork ?: return false
         val caps = cm.getNetworkCapabilities(net) ?: return false
         return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    /**
+     * Detects 2G, 3G, congested cellular, or low-upstream Wi-Fi so Live Soul automatically
+     * halves upload bandwidth (8kHz PCM) and eliminates bufferbloat on slow mobile links.
+     */
+    private fun isLowBandwidthNetwork(): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return false
+        val net = cm.activeNetwork ?: return true
+        val caps = cm.getNetworkCapabilities(net) ?: return true
+        val upKbps = caps.linkUpstreamBandwidthKbps
+        val isWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        return if (isWifi) {
+            upKbps in 1..2_000
+        } else {
+            // Cellular (2G / 3G / weak 4G / LTE): switch to 8kHz turbo mode unless strong high-speed upload is confirmed
+            upKbps <= 0 || upKbps < 4_500
+        }
+    }
+
+    /**
+     * Clean 2:1 linear-average downsampler from 16kHz PCM16 mono to 8kHz PCM16 mono.
+     * Cuts Live Soul upstream data in half (~16 KB/s only while speaking, 0 KB/s while idle).
+     */
+    private fun downsample16kTo8k(pcm16k: ByteArray): ByteArray {
+        val inSamples = pcm16k.size / 2
+        val outSamples = inSamples / 2
+        if (outSamples <= 0) return pcm16k
+        val inBuf = ByteBuffer.wrap(pcm16k).order(ByteOrder.LITTLE_ENDIAN)
+        val out = ByteArray(outSamples * 2)
+        val outBuf = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until outSamples) {
+            val s1 = inBuf.short.toInt()
+            val s2 = inBuf.short.toInt()
+            val avg = ((s1 + s2) shr 1).coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+            outBuf.putShort(avg.toShort())
+        }
+        return out
     }
 
     fun setAmbientPianoEnabled(enabled: Boolean) {
@@ -367,6 +408,8 @@ class LiveSoulEngine(
                     status = LiveSoulStatus.PAUSED,
                     inputAmplitude = 0f,
                     outputAmplitude = 0f,
+                    isUserVoiceDetected = false,
+                    isAwaitingReply = false,
                     statusDetail = reason
                 )
             } else it
@@ -433,6 +476,7 @@ class LiveSoulEngine(
                     voiceName = voiceName,
                     systemPrompt = systemPrompt,
                     includeRealtimeInputConfig = true,
+                    disableThinkingBudget = true,
                     connectTimeoutMs = CONNECT_ATTEMPT_TIMEOUT_MS,
                     setupCompleteTimeoutMs = SETUP_COMPLETE_TIMEOUT_MS
                 )
@@ -441,24 +485,48 @@ class LiveSoulEngine(
             } catch (err: LiveWebSocketException) {
                 lastErr = err
                 Log.w(TAG, "Direct Live ($modelPath) failed [code=${err.code}]: ${err.rawReason}")
-                // If model rejected realtimeInputConfig with WebSocket code 1007, immediately retry SAME model without realtimeInputConfig
+                // If model rejected thinkingConfig or realtimeInputConfig with WebSocket code 1007,
+                // progressively strip optional setup fields on the SAME fast model before falling back.
                 if (err.code == 1007 && isRunning.get()) {
-                    Log.w(TAG, "Retrying $modelPath setup without realtimeInputConfig after code 1007")
+                    Log.w(TAG, "Retrying $modelPath without thinkingConfig after code 1007")
                     try {
                         return DirectGeminiLiveSession.connect(
                             apiKey = apiKey,
                             modelName = modelPath,
                             voiceName = voiceName,
                             systemPrompt = systemPrompt,
-                            includeRealtimeInputConfig = false,
+                            includeRealtimeInputConfig = true,
+                            disableThinkingBudget = false,
                             connectTimeoutMs = CONNECT_ATTEMPT_TIMEOUT_MS,
                             setupCompleteTimeoutMs = SETUP_COMPLETE_TIMEOUT_MS
                         )
                     } catch (retryCancel: CancellationException) {
                         throw retryCancel
+                    } catch (retryErr: LiveWebSocketException) {
+                        lastErr = retryErr
+                        if (retryErr.code == 1007 && isRunning.get()) {
+                            Log.w(TAG, "Retrying $modelPath with minimal setup after second 1007")
+                            try {
+                                return DirectGeminiLiveSession.connect(
+                                    apiKey = apiKey,
+                                    modelName = modelPath,
+                                    voiceName = voiceName,
+                                    systemPrompt = systemPrompt,
+                                    includeRealtimeInputConfig = false,
+                                    disableThinkingBudget = false,
+                                    connectTimeoutMs = CONNECT_ATTEMPT_TIMEOUT_MS,
+                                    setupCompleteTimeoutMs = SETUP_COMPLETE_TIMEOUT_MS
+                                )
+                            } catch (minCancel: CancellationException) {
+                                throw minCancel
+                            } catch (minErr: Exception) {
+                                lastErr = minErr
+                                Log.w(TAG, "Direct Live ($modelPath minimal setup) failed: ${minErr.message}")
+                            }
+                        }
                     } catch (retryErr: Exception) {
                         lastErr = retryErr
-                        Log.w(TAG, "Direct Live ($modelPath without realtimeInputConfig) failed: ${retryErr.message}")
+                        Log.w(TAG, "Direct Live ($modelPath without thinkingConfig) failed: ${retryErr.message}")
                     }
                 }
             } catch (err: Exception) {
@@ -604,21 +672,34 @@ class LiveSoulEngine(
         directSession: DirectGeminiLiveSession?
     ) {
         val record = audioRecord ?: return
-        // Low-latency 60ms PCM chunk at 16kHz 16-bit mono = 960 samples = 1920 bytes
-        val frameBytes = ByteArray(1920)
-        val silentFrame = ByteArray(1920)
-        val preRollQueue = ArrayDeque<ByteArray>(3)
+        // Crisp 80ms PCM chunk at 16kHz 16-bit mono = 1280 samples = 2560 bytes
+        // Reduces WebSocket JSON framing overhead by 25% while maintaining instant voice-lock response
+        val frameBytes = ByteArray(2560)
+        val silentFrame = ByteArray(2560)
+        val preRollQueue = ArrayDeque<ByteArray>(2)
 
-        var ambientNoiseFloor = 0.008f
+        var ambientNoiseFloor = 0.007f
         var consecutiveSpeechFrames = 0
         var sustainedBargeInFrames = 0
         var userSpeakingTurnActive = false
         var lastUserVoiceAtMs = 0L
-        var awaitingReplyUntilMs = 0L
+        var awaitingReplySinceMs = 0L
+        var reNudgedThisTurn = false
+        var lowBandwidthMode = isLowBandwidthNetwork()
+        var lastNetworkCheckMs = System.currentTimeMillis()
+        _state.update { if (it.isActive) it.copy(isLowBandwidthMode = lowBandwidthMode) else it }
 
-        suspend fun sendPcmFrame(pcm: ByteArray) {
+        suspend fun sendPcmFrame(pcm: ByteArray, isCriticalTail: Boolean = false) {
             if (directSession != null) {
-                directSession.sendAudioPcm16k(pcm)
+                // Backpressure guard: on 2G/congested 3G, never let queued frames accumulate into multi-second lag!
+                if (!isCriticalTail && directSession.queueSizeBytes() > WS_BACKPRESSURE_LIMIT_BYTES) {
+                    return
+                }
+                if (lowBandwidthMode) {
+                    directSession.sendAudioPcm(downsample16kTo8k(pcm), sampleRateHz = 8_000)
+                } else {
+                    directSession.sendAudioPcm(pcm, sampleRateHz = 16_000)
+                }
             } else {
                 firebaseSession?.sendAudioRealtime(InlineData(pcm, "audio/pcm;rate=16000"))
             }
@@ -631,7 +712,8 @@ class LiveSoulEngine(
                     sustainedBargeInFrames = 0
                     userSpeakingTurnActive = false
                     lastUserVoiceAtMs = 0L
-                    awaitingReplyUntilMs = 0L
+                    awaitingReplySinceMs = 0L
+                    reNudgedThisTurn = false
                     preRollQueue.clear()
                     delay(40L)
                     continue
@@ -643,24 +725,35 @@ class LiveSoulEngine(
                 }
                 if (isMicPaused.get()) continue
 
+                val nowMs = System.currentTimeMillis()
+                // Periodically adapt between 8kHz Turbo (2G/3G/weak 4G) and 16kHz HD (strong 4G/5G/Wi-Fi)
+                if (nowMs - lastNetworkCheckMs >= 4_000L) {
+                    lastNetworkCheckMs = nowMs
+                    val updatedLowBw = isLowBandwidthNetwork()
+                    if (updatedLowBw != lowBandwidthMode) {
+                        lowBandwidthMode = updatedLowBw
+                        _state.update { if (it.isActive) it.copy(isLowBandwidthMode = updatedLowBw) else it }
+                    }
+                }
+
                 val chunk = if (readCount == frameBytes.size) frameBytes.copyOf() else frameBytes.copyOf(readCount)
                 val rawRms = computeRawPcm16Rms(chunk)
-                val visualRms = (rawRms * 4.2f).coerceIn(0f, 1f)
-                val nowMs = System.currentTimeMillis()
+                val visualRms = (rawRms * 4.8f).coerceIn(0f, 1f)
                 val manualGate = noiseGateThreshold
 
-                // While JARVIS is actively speaking out the main loudspeaker, guard against speaker bleed self-interrupting!
+                // While JARVIS is actively speaking out the main loudspeaker, guard against speaker bleed self-interrupting
                 if (isJarvisPlayingAudio.get()) {
-                    awaitingReplyUntilMs = 0L
+                    awaitingReplySinceMs = 0L
+                    reNudgedThisTurn = false
                     userSpeakingTurnActive = false
                     consecutiveSpeechFrames = 0
                     preRollQueue.clear()
 
                     // Require strong, unmistakable close human speech over speaker playback to barge in
-                    val bargeThreshold = maxOf(0.28f, manualGate * 2.4f)
+                    val bargeThreshold = maxOf(0.26f, manualGate * 2.3f)
                     if (rawRms > bargeThreshold) {
                         sustainedBargeInFrames++
-                        if (sustainedBargeInFrames >= 6 && bargeInFlushed.compareAndSet(false, true)) {
+                        if (sustainedBargeInFrames >= 5 && bargeInFlushed.compareAndSet(false, true)) {
                             bargeInTriggeredAtMs.set(nowMs)
                             flushPlaybackImmediately("User interrupted")
                             userSpeakingTurnActive = true
@@ -672,7 +765,9 @@ class LiveSoulEngine(
                     }
                     _state.update {
                         if (isMicPaused.get()) it else it.copy(
-                            inputAmplitude = if (rawRms > bargeThreshold * 0.6f) visualRms else 0f
+                            inputAmplitude = if (rawRms > bargeThreshold * 0.6f) visualRms else 0f,
+                            isUserVoiceDetected = false,
+                            isAwaitingReply = false
                         )
                     }
                     continue
@@ -680,22 +775,17 @@ class LiveSoulEngine(
                     sustainedBargeInFrames = 0
                 }
 
-                // Short echo decay guard right after JARVIS finishes speaking so room echo isn't mistaken for user speech
+                // Short echo decay guard right after JARVIS finishes speaking (ZERO idle bytes sent!)
                 val sincePlaybackEnd = nowMs - playbackEndedAtMs.get()
                 if (playbackEndedAtMs.get() > 0L && sincePlaybackEnd in 0 until POST_PLAYBACK_ECHO_GUARD_MS) {
                     preRollQueue.clear()
-                    try {
-                        sendPcmFrame(if (chunk.size == silentFrame.size) silentFrame else ByteArray(chunk.size))
-                    } catch (_: Exception) {
-                        // handled on next active frame
-                    }
                     continue
                 }
 
-                // Adaptive speech threshold: automatically rides above fan/room hum while staying ultra-sensitive to voice
-                val dynamicFloorThreshold = (ambientNoiseFloor * 2.35f).coerceIn(0.013f, 0.085f)
+                // Ultra-responsive adaptive speech threshold so Iron Man light triggers instantaneously on voice
+                val dynamicFloorThreshold = (ambientNoiseFloor * 2.15f).coerceIn(0.009f, 0.075f)
                 val speechStartThreshold = maxOf(manualGate, dynamicFloorThreshold)
-                val speechKeepThreshold = maxOf(manualGate * 0.78f, dynamicFloorThreshold * 0.72f, 0.010f)
+                val speechKeepThreshold = maxOf(manualGate * 0.72f, dynamicFloorThreshold * 0.68f, 0.007f)
 
                 val isVoiceFrame = if (userSpeakingTurnActive) {
                     rawRms >= speechKeepThreshold
@@ -708,28 +798,33 @@ class LiveSoulEngine(
                     lastUserVoiceAtMs = nowMs
                 } else {
                     consecutiveSpeechFrames = 0
-                    // Slowly track ambient room noise floor ONLY during genuinely quiet non-speech frames
+                    // Track ambient room noise floor ONLY during genuinely quiet non-speech frames
                     if (!userSpeakingTurnActive) {
-                        ambientNoiseFloor = (ambientNoiseFloor * 0.94f + rawRms * 0.06f).coerceIn(0.004f, 0.042f)
+                        ambientNoiseFloor = (ambientNoiseFloor * 0.93f + rawRms * 0.07f).coerceIn(0.003f, 0.038f)
                     }
                 }
 
-                // Maintain 120ms (2 frames) pre-roll buffer so the very first syllable of user speech is never clipped
+                // Maintain 160ms (2 frames) pre-roll buffer so the very first syllable is never clipped
                 if (!userSpeakingTurnActive) {
                     if (preRollQueue.size >= 2) preRollQueue.removeFirst()
                     preRollQueue.addLast(chunk)
                 }
 
+                // Lock onto user speech immediately on 1st clear voice frame (or 2nd soft frame)
+                val instantStrongSpeech = isVoiceFrame && rawRms >= speechStartThreshold * 1.15f
                 var startedSpeakingNow = false
-                if (!userSpeakingTurnActive && consecutiveSpeechFrames >= 2) {
+                if (!userSpeakingTurnActive && (instantStrongSpeech || consecutiveSpeechFrames >= 2)) {
                     userSpeakingTurnActive = true
-                    awaitingReplyUntilMs = 0L
+                    awaitingReplySinceMs = 0L
+                    reNudgedThisTurn = false
                     startedSpeakingNow = true
                     _state.update {
                         if (it.isActive && !isMicPaused.get()) {
                             it.copy(
                                 status = LiveSoulStatus.LISTENING,
-                                statusDetail = "LIVE SOUL • HEARING YOU..."
+                                isUserVoiceDetected = true,
+                                isAwaitingReply = false,
+                                statusDetail = "শুনছি স্যার... (HEARING YOU)"
                             )
                         } else it
                     }
@@ -744,14 +839,15 @@ class LiveSoulEngine(
                 _state.update {
                     if (isMicPaused.get()) it else it.copy(
                         inputAmplitude = if (userSpeakingTurnActive || isVoiceFrame) visualRms else 0f,
-                        outputAmplitude = 0f
+                        outputAmplitude = 0f,
+                        isUserVoiceDetected = (userSpeakingTurnActive && !endedSpeakingNow) || isVoiceFrame
                     )
                 }
 
                 try {
                     when {
                         startedSpeakingNow -> {
-                            // Flush 120ms pre-roll + current voice chunk with gentle gain normalization
+                            // Flush pre-roll + current voice chunk with gentle gain normalization
                             while (preRollQueue.isNotEmpty()) {
                                 val pre = preRollQueue.removeFirst()
                                 sendPcmFrame(applySoftVoiceGain(pre, computeRawPcm16Rms(pre)))
@@ -760,50 +856,62 @@ class LiveSoulEngine(
                         }
 
                         endedSpeakingNow -> {
-                            // User finished speaking! Send crisp digital silence tail + official audioStreamEnd signal
-                            // so Gemini Live finalizes VAD and starts streaming voice reply within ~1 second!
-                            repeat(4) {
-                                sendPcmFrame(silentFrame)
+                            // User finished speaking! Send 2 crisp digital silence tail frames + official audioStreamEnd
+                            // so Gemini Live finalizes VAD immediately with zero queued backlog!
+                            repeat(2) {
+                                sendPcmFrame(silentFrame, isCriticalTail = true)
                             }
                             directSession?.sendAudioStreamEnd()
                             userSpeakingTurnActive = false
                             consecutiveSpeechFrames = 0
                             lastUserVoiceAtMs = 0L
                             preRollQueue.clear()
-                            awaitingReplyUntilMs = nowMs + 4_500L
+                            awaitingReplySinceMs = nowMs
+                            reNudgedThisTurn = false
                             _state.update {
                                 if (it.isActive && !isMicPaused.get()) {
                                     it.copy(
                                         status = LiveSoulStatus.LISTENING,
                                         inputAmplitude = 0f,
-                                        statusDetail = "LIVE SOUL • REPLYING..."
+                                        isUserVoiceDetected = false,
+                                        isAwaitingReply = true,
+                                        statusDetail = "⚡ উত্তর আসছে..."
                                     )
                                 } else it
                             }
                         }
 
                         userSpeakingTurnActive -> {
-                            // Active user speech (or short natural pause between words): stream clean voice PCM
+                            // Active user speech (or brief word gap): stream clean voice PCM
                             val outbound = if (isVoiceFrame) {
                                 applySoftVoiceGain(chunk, rawRms)
                             } else {
-                                // Attenuate room noise during brief mid-sentence pauses so VAD hears crisp word gaps
-                                attenuatePcm(chunk, 0.25f)
+                                attenuatePcm(chunk, 0.22f)
                             }
                             sendPcmFrame(outbound)
                         }
 
                         else -> {
-                            // Idle / waiting for reply: stream pure digital silence so fan/traffic noise NEVER stalls Gemini VAD!
-                            if (awaitingReplyUntilMs in 1..nowMs) {
-                                awaitingReplyUntilMs = 0L
-                                _state.update {
-                                    if (it.isActive && !isMicPaused.get() && it.status == LiveSoulStatus.LISTENING) {
-                                        it.copy(statusDetail = "LIVE SOUL ACTIVE • LISTENING")
-                                    } else it
+                            // CRITICAL 2G/3G/4G FIX: ZERO BYTES uploaded while idle!
+                            // Eliminates the 15-30s OkHttp WebSocket bufferbloat caused by streaming continuous silence.
+                            if (awaitingReplySinceMs > 0L) {
+                                val waitedMs = nowMs - awaitingReplySinceMs
+                                if (waitedMs >= RESPONSE_NUDGE_WATCHDOG_MS && !reNudgedThisTurn) {
+                                    reNudgedThisTurn = true
+                                    directSession?.sendAudioStreamEnd()
+                                } else if (waitedMs >= 8_500L) {
+                                    awaitingReplySinceMs = 0L
+                                    reNudgedThisTurn = false
+                                    _state.update {
+                                        if (it.isActive && !isMicPaused.get() && it.status == LiveSoulStatus.LISTENING) {
+                                            it.copy(
+                                                isAwaitingReply = false,
+                                                statusDetail = "LIVE SOUL ACTIVE • LISTENING"
+                                            )
+                                        } else it
+                                    }
                                 }
                             }
-                            sendPcmFrame(if (chunk.size == silentFrame.size) silentFrame else ByteArray(chunk.size))
                         }
                     }
                 } catch (sendErr: Exception) {
@@ -900,6 +1008,7 @@ class LiveSoulEngine(
                         for (pcm in event.pcmAudioChunks) {
                             if (pcm.isNotEmpty()) {
                                 bargeInFlushed.set(false)
+                                _state.update { if (it.isAwaitingReply) it.copy(isAwaitingReply = false) else it }
                                 outChannel.trySend(pcm)
                             }
                         }
@@ -989,6 +1098,7 @@ class LiveSoulEngine(
                                 val pcm = part.inlineData
                                 if (pcm.isNotEmpty()) {
                                     bargeInFlushed.set(false)
+                                    _state.update { if (it.isAwaitingReply) it.copy(isAwaitingReply = false) else it }
                                     outChannel.trySend(pcm)
                                 }
                             }
@@ -1089,6 +1199,8 @@ class LiveSoulEngine(
                         it.copy(
                             status = LiveSoulStatus.SPEAKING,
                             outputAmplitude = amp,
+                            isUserVoiceDetected = false,
+                            isAwaitingReply = false,
                             statusDetail = "LIVE SOUL ACTIVE • SPEAKING"
                         )
                     } else it
@@ -1147,6 +1259,7 @@ class LiveSoulEngine(
                 it.copy(
                     status = LiveSoulStatus.LISTENING,
                     outputAmplitude = 0f,
+                    isAwaitingReply = false,
                     statusDetail = "LIVE SOUL ACTIVE • LISTENING"
                 )
             } else it

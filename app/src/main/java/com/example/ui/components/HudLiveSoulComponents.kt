@@ -11,8 +11,10 @@ import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
@@ -55,9 +57,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -85,7 +90,11 @@ import com.example.ui.theme.HudTextSecondary
 import com.example.ui.theme.JarvisGold
 import com.example.ui.theme.JarvisGoldBright
 import com.example.ui.theme.JarvisThemeModel
+import com.example.ui.theme.LocalJarvisPalette
 import com.example.ui.theme.OrbitronFamily
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
 
 /**
  * Dedicated glowing circular "Live Soul Mode" trigger button placed right beside
@@ -211,35 +220,43 @@ fun LiveSoulActiveBanner(
     modifier: Modifier = Modifier
 ) {
     val isPaused = state.status == LiveSoulStatus.PAUSED
-    val accent = when (state.status) {
-        LiveSoulStatus.SPEAKING -> JarvisGoldBright
-        LiveSoulStatus.LISTENING -> HudEmerald
-        LiveSoulStatus.CONNECTING -> ArcCyanBright
-        LiveSoulStatus.PAUSED -> HudTextMuted
+    val accent = when {
+        state.status == LiveSoulStatus.SPEAKING -> JarvisGoldBright
+        state.isUserVoiceDetected -> HudEmerald
+        state.isAwaitingReply -> JarvisGoldBright
+        state.status == LiveSoulStatus.LISTENING -> ArcCyanBright
+        state.status == LiveSoulStatus.CONNECTING -> ArcCyanBright
+        state.status == LiveSoulStatus.PAUSED -> HudTextMuted
         else -> ArcCyan
     }
-    val statusBadge = when (state.status) {
-        LiveSoulStatus.CONNECTING -> "CONNECTING..."
-        LiveSoulStatus.SPEAKING -> "SPEAKING"
-        LiveSoulStatus.LISTENING -> "LISTENING"
-        LiveSoulStatus.PAUSED -> "PAUSED"
+    val statusBadge = when {
+        state.status == LiveSoulStatus.CONNECTING -> "সংযোগ হচ্ছে..."
+        state.status == LiveSoulStatus.SPEAKING -> "বলছে..."
+        state.isUserVoiceDetected -> "● শুনছি স্যার..."
+        state.isAwaitingReply -> "⚡ উত্তর আসছে..."
+        state.status == LiveSoulStatus.LISTENING -> "বলুন স্যার"
+        state.status == LiveSoulStatus.PAUSED -> "PAUSED"
         else -> "ACTIVE"
     }
     val headerTitle = if (isPaused) {
         "LIVE SOUL PAUSED • MIC MUTED"
+    } else if (state.isUserVoiceDetected) {
+        "LIVE SOUL • শুনছি স্যার (VOICE LOCK)"
+    } else if (state.isAwaitingReply) {
+        "LIVE SOUL • ⚡ উত্তর আসছে..."
     } else {
-        "LIVE SOUL ACTIVE • GEMINI 3.8 LIVE"
+        "LIVE SOUL ACTIVE • GEMINI LIVE"
     }
     val subtitleLine = if (isPaused) {
         "${state.voicePreset} • ${state.statusDetail.ifBlank { "Tap LIVE SOUL to resume" }}"
     } else {
-        "${state.voicePreset} • $statusBadge • Interrupt anytime (Barge-In)"
+        "${state.voicePreset} • $statusBadge • Interrupt anytime"
     }
 
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = HudPanelDark.copy(alpha = 0.96f),
-        border = BorderStroke(1.5.dp, accent),
+        border = BorderStroke(if (state.isUserVoiceDetected) 2.dp else 1.5.dp, accent),
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 14.dp)
@@ -251,7 +268,7 @@ fun LiveSoulActiveBanner(
                 .background(
                     Brush.horizontalGradient(
                         listOf(
-                            accent.copy(alpha = if (isPaused) 0.08f else 0.16f),
+                            accent.copy(alpha = if (isPaused) 0.08f else if (state.isUserVoiceDetected) 0.24f else 0.16f),
                             ArcCyan.copy(alpha = 0.06f),
                             JarvisGold.copy(alpha = 0.08f)
                         )
@@ -295,6 +312,28 @@ fun LiveSoulActiveBanner(
                             ),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                if (!isPaused && state.isLowBandwidthMode) {
+                    Spacer(Modifier.width(6.dp))
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = JarvisGold.copy(alpha = 0.18f),
+                        border = BorderStroke(1.dp, JarvisGoldBright.copy(alpha = 0.7f)),
+                        modifier = Modifier.testTag("live_soul_turbo_badge")
+                    ) {
+                        Text(
+                            text = "2G/3G TURBO",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = OrbitronFamily,
+                                fontSize = 7.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = JarvisGoldBright
+                            ),
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                            maxLines = 1
                         )
                     }
                 }
@@ -864,3 +903,382 @@ fun LiveSoulSettingsCard(
         }
     }
 }
+
+/**
+ * Cinema-grade Iron Man Mark-LVII "Listening Light Effect" rendered directly over the main HUD
+ * Arc Reactor & 3D Holographic Face whenever Live Soul is active.
+ *
+ * Gives instant, unmistakable optical confirmation of every voice phase:
+ * 1. Voice Locked (`isUserVoiceDetected`): Bright glowing emerald-cyan aura, 3 expanding acoustic
+ *    sonar waves, and dual Iron Man helmet visor side-arcs pulsing live with user mic amplitude.
+ * 2. Awaiting Reply (`isAwaitingReply`): High-speed rotating gold-cyan orbital energy arcs.
+ * 3. JARVIS Speaking (`SPEAKING`): Luminous gold-cyan vocal light halo breathing with voice output.
+ * 4. Ready Standby (`LISTENING` quiet): Soft breathing cyan perimeter visor light so the user knows
+ *    the mic is hot and listening.
+ */
+@Composable
+fun IronManListeningLightOverlay(
+    state: LiveSoulUiState,
+    modifier: Modifier = Modifier
+) {
+    if (!state.isActive || state.status == LiveSoulStatus.PAUSED) return
+
+    val palette = LocalJarvisPalette.current
+    val isVoiceLocked = state.isUserVoiceDetected && state.status == LiveSoulStatus.LISTENING
+    val isAwaiting = state.isAwaitingReply && state.status == LiveSoulStatus.LISTENING && !isVoiceLocked
+    val isSpeaking = state.status == LiveSoulStatus.SPEAKING
+    val isConnecting = state.status == LiveSoulStatus.CONNECTING
+
+    val smoothInput by animateFloatAsState(
+        targetValue = if (isVoiceLocked) state.inputAmplitude.coerceIn(0.22f, 1f) else state.inputAmplitude.coerceIn(0f, 1f),
+        animationSpec = tween(durationMillis = 85),
+        label = "ironman_input_amp"
+    )
+    val smoothOutput by animateFloatAsState(
+        targetValue = if (isSpeaking) state.outputAmplitude.coerceIn(0.18f, 1f) else 0f,
+        animationSpec = tween(durationMillis = 85),
+        label = "ironman_output_amp"
+    )
+
+    val infinite = rememberInfiniteTransition(label = "ironman_listening_light")
+    val sonarPhase by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1250, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "sonar_wave_phase"
+    )
+    val orbitalAngle by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1350, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "reply_orbital_angle"
+    )
+    val breathe by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1750, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "standby_breathe"
+    )
+    val eqWavePhase by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = (2.0 * PI).toFloat(),
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 900, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "eq_wave_phase"
+    )
+
+    val lightPrimary = when {
+        isVoiceLocked -> HudEmerald
+        isAwaiting -> JarvisGoldBright
+        isSpeaking -> JarvisGoldBright
+        else -> palette.primaryBright
+    }
+    val lightSecondary = when {
+        isVoiceLocked -> palette.primaryBright
+        isAwaiting -> palette.primaryBright
+        isSpeaking -> palette.primaryBright
+        else -> palette.primary
+    }
+
+    Box(modifier = modifier) {
+        // Full-stage holographic Iron Man light aura & reactive visor arcs (pure visual, zero touch blocking)
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val cx = size.width / 2f
+            val cy = size.height * 0.45f
+            val baseR = (size.minDimension * 0.34f).coerceAtLeast(72.dp.toPx())
+
+            when {
+                isVoiceLocked -> {
+                    val energy = smoothInput.coerceIn(0.25f, 1f)
+                    // 1. Vibrant Iron Man radial hearing glow around the face / reactor
+                    val haloRadius = baseR * (1.38f + energy * 0.28f)
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                HudEmerald.copy(alpha = 0.20f + energy * 0.16f),
+                                lightSecondary.copy(alpha = 0.12f + energy * 0.10f),
+                                Color.Transparent
+                            ),
+                            center = Offset(cx, cy),
+                            radius = haloRadius
+                        ),
+                        radius = haloRadius,
+                        center = Offset(cx, cy)
+                    )
+
+                    // 2. Three expanding Iron Man sonar shockwave rings
+                    for (i in 0 until 3) {
+                        val p = (sonarPhase + i / 3f) % 1f
+                        val ringR = baseR * (0.72f + p * (0.78f + energy * 0.22f))
+                        val alpha = (1f - p) * (0.52f + energy * 0.38f)
+                        drawCircle(
+                            color = (if (i % 2 == 0) HudEmerald else lightSecondary).copy(alpha = alpha.coerceIn(0f, 0.9f)),
+                            radius = ringR,
+                            center = Offset(cx, cy),
+                            style = Stroke(width = (3.2f - p * 2.1f).dp.toPx())
+                        )
+                    }
+
+                    // 3. Dual curved Iron Man Helmet Visor Acoustic Side-Arcs + Reactive Energy Ticks
+                    val arcR = baseR * (1.10f + energy * 0.08f)
+                    val arcTopLeft = Offset(cx - arcR, cy - arcR)
+                    val arcSize = Size(arcR * 2f, arcR * 2f)
+                    val arcStroke = (3.0f + energy * 2.6f).dp.toPx()
+
+                    // Soft outer glow arcs
+                    drawArc(
+                        color = HudEmerald.copy(alpha = 0.28f + energy * 0.25f),
+                        startAngle = 144f,
+                        sweepAngle = 72f,
+                        useCenter = false,
+                        topLeft = arcTopLeft,
+                        size = arcSize,
+                        style = Stroke(width = arcStroke * 2.6f, cap = StrokeCap.Round)
+                    )
+                    drawArc(
+                        color = HudEmerald.copy(alpha = 0.28f + energy * 0.25f),
+                        startAngle = -36f,
+                        sweepAngle = 72f,
+                        useCenter = false,
+                        topLeft = arcTopLeft,
+                        size = arcSize,
+                        style = Stroke(width = arcStroke * 2.6f, cap = StrokeCap.Round)
+                    )
+                    // Sharp luminous core arcs
+                    drawArc(
+                        color = HudEmerald.copy(alpha = 0.95f),
+                        startAngle = 148f,
+                        sweepAngle = 64f,
+                        useCenter = false,
+                        topLeft = arcTopLeft,
+                        size = arcSize,
+                        style = Stroke(width = arcStroke, cap = StrokeCap.Round)
+                    )
+                    drawArc(
+                        color = HudEmerald.copy(alpha = 0.95f),
+                        startAngle = -32f,
+                        sweepAngle = 64f,
+                        useCenter = false,
+                        topLeft = arcTopLeft,
+                        size = arcSize,
+                        style = Stroke(width = arcStroke, cap = StrokeCap.Round)
+                    )
+
+                    // Acoustic laser ticks radiating out from both visor arcs
+                    val tickAngles = listOf(-26f, -15f, -5f, 5f, 15f, 26f, 154f, 165f, 175f, 185f, 195f, 206f)
+                    tickAngles.forEachIndexed { idx, deg ->
+                        val rad = Math.toRadians(deg.toDouble())
+                        val wave = 0.45f + 0.55f * sin(eqWavePhase + idx * 0.9f).let { (it + 1f) * 0.5f }
+                        val tickLen = (6.dp.toPx() + energy * 18.dp.toPx() * wave)
+                        val startX = cx + cos(rad).toFloat() * (arcR + 4.dp.toPx())
+                        val startY = cy + sin(rad).toFloat() * (arcR + 4.dp.toPx())
+                        val endX = cx + cos(rad).toFloat() * (arcR + 4.dp.toPx() + tickLen)
+                        val endY = cy + sin(rad).toFloat() * (arcR + 4.dp.toPx() + tickLen)
+                        drawLine(
+                            color = (if (idx % 2 == 0) HudEmerald else lightSecondary).copy(alpha = 0.85f),
+                            start = Offset(startX, startY),
+                            end = Offset(endX, endY),
+                            strokeWidth = 2.4.dp.toPx(),
+                            cap = StrokeCap.Round
+                        )
+                    }
+                }
+
+                isAwaiting || isConnecting -> {
+                    // Rapid gold-cyan neural lock-on orbital light sweep
+                    val orbitR = baseR * 1.12f
+                    val orbitTopLeft = Offset(cx - orbitR, cy - orbitR)
+                    val orbitSize = Size(orbitR * 2f, orbitR * 2f)
+
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                JarvisGoldBright.copy(alpha = 0.14f + breathe * 0.08f),
+                                lightSecondary.copy(alpha = 0.08f),
+                                Color.Transparent
+                            ),
+                            center = Offset(cx, cy),
+                            radius = orbitR * 1.25f
+                        ),
+                        radius = orbitR * 1.25f,
+                        center = Offset(cx, cy)
+                    )
+                    drawArc(
+                        color = JarvisGoldBright.copy(alpha = 0.92f),
+                        startAngle = orbitalAngle,
+                        sweepAngle = 78f,
+                        useCenter = false,
+                        topLeft = orbitTopLeft,
+                        size = orbitSize,
+                        style = Stroke(width = 3.2.dp.toPx(), cap = StrokeCap.Round)
+                    )
+                    drawArc(
+                        color = lightSecondary.copy(alpha = 0.82f),
+                        startAngle = orbitalAngle + 180f,
+                        sweepAngle = 78f,
+                        useCenter = false,
+                        topLeft = orbitTopLeft,
+                        size = orbitSize,
+                        style = Stroke(width = 2.6.dp.toPx(), cap = StrokeCap.Round)
+                    )
+                }
+
+                isSpeaking -> {
+                    val energy = smoothOutput.coerceIn(0.2f, 1f)
+                    val speakR = baseR * (1.22f + energy * 0.22f)
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                JarvisGoldBright.copy(alpha = 0.14f + energy * 0.15f),
+                                palette.primaryBright.copy(alpha = 0.08f + energy * 0.08f),
+                                Color.Transparent
+                            ),
+                            center = Offset(cx, cy),
+                            radius = speakR
+                        ),
+                        radius = speakR,
+                        center = Offset(cx, cy)
+                    )
+                    val arcR = baseR * (1.06f + energy * 0.06f)
+                    val arcTopLeft = Offset(cx - arcR, cy - arcR)
+                    val arcSize = Size(arcR * 2f, arcR * 2f)
+                    drawArc(
+                        color = JarvisGoldBright.copy(alpha = 0.55f + energy * 0.35f),
+                        startAngle = 152f,
+                        sweepAngle = 56f,
+                        useCenter = false,
+                        topLeft = arcTopLeft,
+                        size = arcSize,
+                        style = Stroke(width = (2.2f + energy * 1.8f).dp.toPx(), cap = StrokeCap.Round)
+                    )
+                    drawArc(
+                        color = JarvisGoldBright.copy(alpha = 0.55f + energy * 0.35f),
+                        startAngle = -28f,
+                        sweepAngle = 56f,
+                        useCenter = false,
+                        topLeft = arcTopLeft,
+                        size = arcSize,
+                        style = Stroke(width = (2.2f + energy * 1.8f).dp.toPx(), cap = StrokeCap.Round)
+                    )
+                }
+
+                else -> {
+                    // Ready Standby: soft breathing cyan Iron Man visor rim so user knows mic is live & ready
+                    val rimR = baseR * (1.08f + breathe * 0.03f)
+                    val rimTopLeft = Offset(cx - rimR, cy - rimR)
+                    val rimSize = Size(rimR * 2f, rimR * 2f)
+                    val rimAlpha = 0.22f + breathe * 0.24f
+                    drawArc(
+                        color = palette.primaryBright.copy(alpha = rimAlpha),
+                        startAngle = 154f,
+                        sweepAngle = 52f,
+                        useCenter = false,
+                        topLeft = rimTopLeft,
+                        size = rimSize,
+                        style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round)
+                    )
+                    drawArc(
+                        color = palette.primaryBright.copy(alpha = rimAlpha),
+                        startAngle = -26f,
+                        sweepAngle = 52f,
+                        useCenter = false,
+                        topLeft = rimTopLeft,
+                        size = rimSize,
+                        style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round)
+                    )
+                }
+            }
+        }
+
+        // Sleek compact Iron Man Voice Status & 9-Bar Live Equalizer Pill anchored at bottom-center of stage
+        val pillLabel = when {
+            isVoiceLocked -> "শুনছি স্যার..."
+            isAwaiting -> "⚡ উত্তর আসছে..."
+            isSpeaking -> "জার্ভিস বলছে..."
+            isConnecting -> "সংযোগ হচ্ছে..."
+            else -> "বলুন স্যার..."
+        }
+        val activeEqLevel = when {
+            isVoiceLocked -> smoothInput
+            isSpeaking -> smoothOutput
+            isAwaiting || isConnecting -> 0.35f + breathe * 0.25f
+            else -> 0.10f + breathe * 0.12f
+        }
+
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = palette.panelDark.copy(alpha = 0.88f),
+            border = BorderStroke(
+                width = if (isVoiceLocked) 1.5.dp else 1.dp,
+                color = lightPrimary.copy(alpha = if (isVoiceLocked) 0.95f else 0.58f)
+            ),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 4.dp)
+                .testTag("ironman_listening_light_pill")
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp)
+            ) {
+                // Pulsing Iron Man optical indicator dot
+                Box(
+                    modifier = Modifier
+                        .size(if (isVoiceLocked) 8.dp else 6.5.dp)
+                        .clip(CircleShape)
+                        .background(lightPrimary.copy(alpha = if (isVoiceLocked) 1f else 0.65f + breathe * 0.35f))
+                )
+
+                // 9-bar live acoustic equalizer
+                Canvas(
+                    modifier = Modifier
+                        .width(38.dp)
+                        .height(14.dp)
+                ) {
+                    val bars = 9
+                    val barW = 2.4.dp.toPx()
+                    val gap = (size.width - bars * barW) / (bars - 1)
+                    val maxH = size.height
+                    val centerIdx = (bars - 1) / 2f
+                    for (i in 0 until bars) {
+                        val bell = 1f - (kotlin.math.abs(i - centerIdx) / (centerIdx + 0.8f)) * 0.45f
+                        val osc = ((sin(eqWavePhase * 1.4f + i * 0.85f) + 1f) * 0.5f)
+                        val barFrac = (0.18f + activeEqLevel * bell * (0.45f + 0.55f * osc)).coerceIn(0.16f, 1f)
+                        val h = maxH * barFrac
+                        val x = i * (barW + gap)
+                        val y = (maxH - h) / 2f
+                        drawRoundRect(
+                            color = if (i % 2 == 0) lightPrimary else lightSecondary,
+                            topLeft = Offset(x, y),
+                            size = Size(barW, h),
+                            cornerRadius = CornerRadius(barW / 2f, barW / 2f)
+                        )
+                    }
+                }
+
+                Text(
+                    text = pillLabel,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = lightPrimary
+                    ),
+                    maxLines = 1
+                )
+            }
+        }
+    }
+}
+

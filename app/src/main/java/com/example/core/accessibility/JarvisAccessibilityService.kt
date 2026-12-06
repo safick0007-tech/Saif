@@ -41,6 +41,11 @@ class JarvisAccessibilityService : AccessibilityService() {
     private var activeShieldReason: String = ""
 
     private var activeOverlayView: View? = null
+    private var agentStopBannerView: View? = null
+    private var agentStopStatusText: TextView? = null
+    private var agentVoiceBtn: Button? = null
+    private var agentStopCallback: (() -> Unit)? = null
+    private var agentVoiceCallback: (() -> Unit)? = null
 
     @Volatile
     private var lastExternalSnapshotAtMs: Long = 0L
@@ -140,6 +145,7 @@ class JarvisAccessibilityService : AccessibilityService() {
         JarvisAccessibilityBridge.clearPendingWhatsAppAutoSend()
         JarvisAccessibilityBridge.clearPendingYouTubeAutoPlay()
         JarvisAccessibilityBridge.clearPendingScheduledAutoSend()
+        dismissAgentStopBannerSafely()
         JarvisAccessibilityBridge.detachService()
         super.onDestroy()
     }
@@ -153,6 +159,7 @@ class JarvisAccessibilityService : AccessibilityService() {
         JarvisAccessibilityBridge.clearPendingScheduledAutoSend("Scheduled photo auto-send aborted by Safety Shield")
         JarvisAccessibilityBridge.clearExternalScreenSnapshot()
         dismissOverlaySafely()
+        dismissAgentStopBannerSafely()
         JarvisAccessibilityBridge.updateForegroundStatus(
             packageName = currentForegroundPkg,
             blocked = true,
@@ -1190,6 +1197,375 @@ class JarvisAccessibilityService : AccessibilityService() {
                 val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
                 wm?.removeViewImmediate(view)
             } catch (_: Exception) {
+                // Already detached
+            }
+        }
+    }
+
+    /**
+     * Safety-shielded interactive UI element snapshot for Mark-LVII's In-App Task Agent.
+     * Strictly skips banking/payment screens, password/PIN/OTP fields, and system bars.
+     */
+    fun captureInteractiveScreenElements(): com.example.core.appagent.InteractiveScreenSnapshot {
+        val safety = reverifyForegroundSafety()
+        if (safety.isBlocked) {
+            dismissAgentStopBannerSafely()
+            return com.example.core.appagent.InteractiveScreenSnapshot(
+                success = false,
+                packageName = currentForegroundPkg,
+                blockedBySafetyShield = true,
+                errorMessage = safety.reason
+            )
+        }
+
+        val root = runCatching { rootInActiveWindow }.getOrNull()
+            ?: return com.example.core.appagent.InteractiveScreenSnapshot(
+                success = false,
+                packageName = currentForegroundPkg,
+                errorMessage = "No active window available."
+            )
+
+        val rootPkg = root.packageName?.toString().orEmpty().ifBlank { currentForegroundPkg }
+        val rootSafety = AccessibilitySafetyShield.evaluatePackage(
+            packageName = rootPkg,
+            className = currentForegroundClass,
+            userExcludedPackages = JarvisAccessibilityBridge.userExcludedPackages.value
+        )
+        if (rootSafety.isBlocked) {
+            engageSafetyShield(rootSafety.reason)
+            return com.example.core.appagent.InteractiveScreenSnapshot(
+                success = false,
+                packageName = rootPkg,
+                blockedBySafetyShield = true,
+                errorMessage = rootSafety.reason
+            )
+        }
+        if (rootPkg.lowercase(Locale.ROOT) in AccessibilitySafetyShield.WHATSAPP_PACKAGES &&
+            detectWhatsAppPaymentInHeader()
+        ) {
+            engageSafetyShield(AccessibilitySafetyShield.FINANCIAL_SHIELD_STATUS)
+            return com.example.core.appagent.InteractiveScreenSnapshot(
+                success = false,
+                packageName = rootPkg,
+                blockedBySafetyShield = true,
+                errorMessage = AccessibilitySafetyShield.FINANCIAL_SHIELD_STATUS
+            )
+        }
+
+        val metrics = resources.displayMetrics
+        val topGuardPx = (metrics.heightPixels * 0.055f).toInt()
+        val bottomGuardPx = (metrics.heightPixels * 0.96f).toInt()
+
+        val elements = mutableListOf<com.example.core.appagent.ScreenUiElement>()
+        val seenKeys = HashSet<String>()
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+
+        while (queue.isNotEmpty() && visited < 480 && elements.size < 55) {
+            val node = queue.removeFirst()
+            visited++
+
+            val nodePkg = node.packageName?.toString().orEmpty()
+            if (nodePkg == "com.android.systemui" || nodePkg == packageName) continue
+            if (node.isPassword) continue
+
+            val viewIdLower = node.viewIdResourceName.orEmpty().lowercase(Locale.ROOT)
+            if (viewIdLower.contains("password") || viewIdLower.contains("pin_input") || viewIdLower.contains("otp")) {
+                continue
+            }
+
+            if (node.isVisibleToUser && node.isEnabled) {
+                val rect = android.graphics.Rect()
+                node.getBoundsInScreen(rect)
+                val cx = rect.centerX()
+                val cy = rect.centerY()
+                val insideSafeArea = rect.width() > 8 && rect.height() > 8 &&
+                    cx in 4 until metrics.widthPixels &&
+                    cy in topGuardPx until bottomGuardPx
+
+                if (insideSafeArea) {
+                    val clsSimple = node.className?.toString()?.substringAfterLast('.').orEmpty()
+                    val isEditable = node.isEditable || clsSimple.contains("EditText", ignoreCase = true)
+                    val isSwitch = node.isCheckable ||
+                        clsSimple.contains("Switch", ignoreCase = true) ||
+                        clsSimple.contains("CheckBox", ignoreCase = true) ||
+                        clsSimple.contains("Toggle", ignoreCase = true)
+                    val isClickable = node.isClickable || isEditable || isSwitch
+                    val txt = node.text?.toString()?.trim().orEmpty()
+                    val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                    val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        node.hintText?.toString()?.trim().orEmpty()
+                    } else ""
+                    val label = when {
+                        txt.isNotBlank() -> txt
+                        desc.isNotBlank() -> desc
+                        hint.isNotBlank() -> hint
+                        isEditable -> "Text input field"
+                        isSwitch -> "Toggle switch"
+                        else -> ""
+                    }.take(85)
+
+                    val checkedState = when {
+                        isSwitch -> if (node.isChecked) "ON" else "OFF"
+                        node.isSelected -> "SELECTED"
+                        else -> ""
+                    }
+
+                    if (label.isNotBlank() && (isClickable || isEditable || isSwitch || label.length >= 3)) {
+                        val dedupKey = "${label.lowercase(Locale.ROOT)}@${cx / 24}_${cy / 24}"
+                        if (seenKeys.add(dedupKey)) {
+                            elements.add(
+                                com.example.core.appagent.ScreenUiElement(
+                                    id = elements.size,
+                                    label = label,
+                                    role = when {
+                                        isEditable -> "Input"
+                                        isSwitch -> "Switch"
+                                        clsSimple.contains("Button", ignoreCase = true) -> "Button"
+                                        clsSimple.contains("Tab", ignoreCase = true) -> "Tab"
+                                        clsSimple.contains("Image", ignoreCase = true) -> "Icon"
+                                        else -> "Item"
+                                    },
+                                    clickable = isClickable,
+                                    editable = isEditable,
+                                    centerX = cx,
+                                    centerY = cy,
+                                    checkedState = checkedState,
+                                    scrollable = node.isScrollable
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { queue.addLast(it) }
+            }
+        }
+
+        return com.example.core.appagent.InteractiveScreenSnapshot(
+            success = elements.isNotEmpty(),
+            packageName = rootPkg,
+            elements = elements
+        )
+    }
+
+    fun getActiveForegroundPackageName(): String {
+        val rootPkg = runCatching { rootInActiveWindow?.packageName?.toString()?.trim().orEmpty() }.getOrDefault("")
+        return rootPkg.ifBlank { currentForegroundPkg }
+    }
+
+    fun executeTapAtCoordinate(x: Int, y: Int): AccessibilityActionResult {
+        val safety = reverifyForegroundSafety()
+        if (safety.isBlocked) {
+            return AccessibilityActionResult(false, safety.reason)
+        }
+        return try {
+            val metrics = resources.displayMetrics
+            val safeX = x.coerceIn(4, (metrics.widthPixels - 4).coerceAtLeast(4)).toFloat()
+            val safeY = y.coerceIn(4, (metrics.heightPixels - 4).coerceAtLeast(4)).toFloat()
+            val path = Path().apply { moveTo(safeX, safeY) }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, 85L)
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            val ok = dispatchGesture(gesture, null, null)
+            AccessibilityActionResult(ok, if (ok) "Tapped ($x, $y)" else "Tap failed")
+        } catch (t: Throwable) {
+            Log.w(TAG, "Coordinate tap failed safely: ${t.message}")
+            AccessibilityActionResult(false, "Tap error: ${t.localizedMessage}")
+        }
+    }
+
+    fun executeFocusAndTypeAtElement(
+        x: Int,
+        y: Int,
+        text: String,
+        submitSearch: Boolean
+    ): AccessibilityActionResult {
+        val safety = reverifyForegroundSafety()
+        if (safety.isBlocked) {
+            return AccessibilityActionResult(false, safety.reason)
+        }
+        if (text.isBlank()) {
+            return AccessibilityActionResult(false, "Empty text")
+        }
+        executeTapAtCoordinate(x, y)
+
+        val root = runCatching { rootInActiveWindow }.getOrNull()
+            ?: return AccessibilityActionResult(false, "No active window")
+
+        // Find focused or nearest editable non-password node
+        var targetNode: AccessibilityNodeInfo? = runCatching {
+            root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        }.getOrNull()?.takeIf { !it.isPassword && (it.isEditable || it.className?.toString()?.contains("EditText", true) == true) }
+
+        if (targetNode == null) {
+            val queue = ArrayDeque<AccessibilityNodeInfo>()
+            queue.add(root)
+            var visited = 0
+            while (queue.isNotEmpty() && visited < 260) {
+                val n = queue.removeFirst()
+                visited++
+                if (n.isPassword) continue
+                val isEd = n.isEditable || n.className?.toString()?.contains("EditText", ignoreCase = true) == true
+                if (isEd && n.isVisibleToUser && n.isEnabled) {
+                    targetNode = n
+                    break
+                }
+                for (i in 0 until n.childCount) {
+                    n.getChild(i)?.let { queue.addLast(it) }
+                }
+            }
+        }
+
+        val node = targetNode ?: return AccessibilityActionResult(false, "No editable field found")
+        if (node.isPassword) {
+            return AccessibilityActionResult(false, "Password field blocked by Safety Shield")
+        }
+
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        }
+        val typed = runCatching {
+            node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        }.getOrDefault(false)
+
+        if (typed && submitSearch) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                runCatching {
+                    node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                }
+            }
+        }
+        return AccessibilityActionResult(typed, if (typed) "Typed '$text'" else "Could not type text")
+    }
+
+    /**
+     * Compact floating top banner with instant red STOP button (and optional Voice Mic trigger
+     * for Hands-Free Pilot Mode) while In-App Task Agent is active.
+     * Uses TYPE_ACCESSIBILITY_OVERLAY (zero SYSTEM_ALERT_WINDOW permission needed).
+     */
+    fun showAgentStopBannerOverlay(
+        statusText: String,
+        onStop: () -> Unit,
+        onVoiceTap: (() -> Unit)? = null
+    ) {
+        mainHandler.post {
+            try {
+                agentStopCallback = onStop
+                agentVoiceCallback = onVoiceTap
+
+                if (agentStopBannerView != null && agentStopStatusText != null) {
+                    agentStopStatusText?.text = statusText
+                    agentVoiceBtn?.visibility = if (onVoiceTap != null) View.VISIBLE else View.GONE
+                    return@post
+                }
+                val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return@post
+                val density = resources.displayMetrics.density
+                fun dp(v: Int): Int = (v * density).toInt()
+
+                val container = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(12), dp(8), dp(10), dp(8))
+                    background = GradientDrawable().apply {
+                        setColor(Color.parseColor("#E604111E"))
+                        cornerRadius = dp(20).toFloat()
+                        setStroke(dp(1), Color.parseColor("#00E5FF"))
+                    }
+                }
+
+                val tv = TextView(this).apply {
+                    text = statusText
+                    setTextColor(Color.parseColor("#E6FCFF"))
+                    textSize = 12f
+                    maxLines = 1
+                }
+                val tvParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(6)
+                }
+
+                val micBtn = Button(this).apply {
+                    text = "বলুন"
+                    setTextColor(Color.parseColor("#04111E"))
+                    textSize = 11f
+                    setPadding(dp(10), dp(4), dp(10), dp(4))
+                    minHeight = dp(32)
+                    minimumHeight = dp(32)
+                    visibility = if (onVoiceTap != null) View.VISIBLE else View.GONE
+                    background = GradientDrawable().apply {
+                        setColor(Color.parseColor("#00E5FF"))
+                        cornerRadius = dp(12).toFloat()
+                    }
+                    setOnClickListener {
+                        agentVoiceCallback?.invoke()
+                    }
+                }
+                val micParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    marginEnd = dp(6)
+                }
+
+                val stopBtn = Button(this).apply {
+                    text = "STOP"
+                    setTextColor(Color.WHITE)
+                    textSize = 11f
+                    setPadding(dp(10), dp(4), dp(10), dp(4))
+                    minHeight = dp(32)
+                    minimumHeight = dp(32)
+                    background = GradientDrawable().apply {
+                        setColor(Color.parseColor("#D32F2F"))
+                        cornerRadius = dp(12).toFloat()
+                    }
+                    setOnClickListener {
+                        val cb = agentStopCallback
+                        dismissAgentStopBannerSafely()
+                        cb?.invoke()
+                    }
+                }
+
+                container.addView(tv, tvParams)
+                container.addView(micBtn, micParams)
+                container.addView(stopBtn)
+
+                val params = WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                    PixelFormat.TRANSLUCENT
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                    y = dp(36)
+                    horizontalMargin = 0.04f
+                }
+
+                wm.addView(container, params)
+                agentStopBannerView = container
+                agentStopStatusText = tv
+                agentVoiceBtn = micBtn
+            } catch (t: Throwable) {
+                Log.w(TAG, "Agent stop banner could not be displayed: ${t.message}")
+            }
+        }
+    }
+
+    fun dismissAgentStopBannerSafely() {
+        val view = agentStopBannerView ?: return
+        agentStopBannerView = null
+        agentStopStatusText = null
+        agentVoiceBtn = null
+        agentStopCallback = null
+        agentVoiceCallback = null
+        mainHandler.post {
+            try {
+                val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+                wm?.removeViewImmediate(view)
+            } catch (_: Throwable) {
                 // Already detached
             }
         }

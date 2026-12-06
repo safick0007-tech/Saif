@@ -510,7 +510,15 @@ private fun MarkLviiApp(
                                 },
                                 onToggleReminder = { viewModel.toggleReminder(it) },
                                 onDeleteReminder = { viewModel.requestDeleteReminder(it) },
-                                onTestNotification = { viewModel.testReminderNotification() }
+                                onTestNotification = { viewModel.testReminderNotification() },
+                                onScanAllAppGuides = { viewModel.scanAndExplainAllInstalledApps(speakSummary = true) },
+                                onSelectAppGuide = { viewModel.selectAppGuideEntry(it) },
+                                onStartInAppTask = { app, goal ->
+                                    viewModel.startInAppTaskAgent(appQuery = app, goal = goal, speakResult = true)
+                                },
+                                onStopInAppTask = { viewModel.stopInAppTaskAgent(disablePilot = true) },
+                                onToggleHandsFreePilot = { viewModel.toggleHandsFreePilot(it) },
+                                onOpenAndGuideApp = { viewModel.openAndGuideAppScreen(it, speakResult = true) }
                             )
 
                             JarvisTab.VAULT -> VaultScreen(

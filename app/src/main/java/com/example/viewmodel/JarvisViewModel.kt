@@ -81,6 +81,7 @@ import com.example.data.ScheduledPhotoJobEntity
 import com.example.data.ScheduledPhotoStatus
 import com.example.data.UndoActionType
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -94,6 +95,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
 
 private const val TAG = "JarvisViewModel"
@@ -249,6 +251,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     val notificationReaderState: StateFlow<NotificationReaderUiState> = NotificationReaderBridge.state
 
     private val holoCanvasEngine = com.example.core.holocanvas.HoloCanvasEngine()
+    private val phoneAppGuideEngine = com.example.core.appagent.PhoneAppGuideEngine()
+    private val inAppTaskAgent = com.example.core.appagent.InAppTaskAgent(deviceActions)
     private val voiceGateCalibrator = com.example.core.livesoul.VoiceGateCalibrator(appContext)
     private val latestHoloCameraFrame = java.util.concurrent.atomic.AtomicReference<Bitmap?>(null)
     @Volatile
@@ -258,6 +262,23 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     private var hologramJob: Job? = null
     private var holoCanvasJob: Job? = null
     private var holoCanvasIdleJob: Job? = null
+    private var appGuideJob: Job? = null
+    private var inAppAgentJob: Job? = null
+    private val holoCoroutineExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        if (throwable is CancellationException) return@CoroutineExceptionHandler
+        Log.e(TAG, "Holo-Canvas coroutine guarded against crash", throwable)
+        _hudState.update {
+            it.copy(
+                holoCanvas = it.holoCanvas.copy(
+                    isLoading = false,
+                    isScanningCamera = false,
+                    loadingStatus = "",
+                    errorMessage = throwable.localizedMessage?.takeIf { m -> m.isNotBlank() }
+                        ?: "ছবি বা অ্যানিমেশন তৈরি করতে সাময়িক সমস্যা হয়েছে। আবার চেষ্টা করুন।"
+                )
+            )
+        }
+    }
     private var liveSoulTranscriptJob: Job? = null
     private var voiceCalibrationJob: Job? = null
     private var volumeFeedbackJob: Job? = null
@@ -431,6 +452,42 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                                     query = parsedMedia.query,
                                     isBangla = parsedMedia.isBangla
                                 )
+                                return@launch
+                            }
+                        }
+
+                        if (settledText != lastLiveSoulMediaTranscript) {
+                            val routed = CommandRouter.route(settledText, emptyList(), emptyList())
+                            when (routed) {
+                                is ParsedCommand.ToggleHandsFreePilot -> {
+                                    lastLiveSoulMediaTranscript = settledText
+                                    toggleHandsFreePilot(routed.enable)
+                                }
+                                is ParsedCommand.GuideAppScreen -> {
+                                    lastLiveSoulMediaTranscript = settledText
+                                    openAndGuideAppScreen(routed.appQuery, speakResult = true)
+                                }
+                                is ParsedCommand.CurrentScreenTask -> {
+                                    lastLiveSoulMediaTranscript = settledText
+                                    runTaskOnCurrentForegroundScreen(routed.goal, speakResult = true)
+                                }
+                                is ParsedCommand.RunInAppTask -> {
+                                    lastLiveSoulMediaTranscript = settledText
+                                    startInAppTaskAgent(
+                                        appQuery = routed.appQuery,
+                                        goal = routed.taskGoal,
+                                        speakResult = true
+                                    )
+                                }
+                                is ParsedCommand.ExplainInstalledApps -> {
+                                    lastLiveSoulMediaTranscript = settledText
+                                    if (routed.specificAppQuery.isNullOrBlank()) {
+                                        scanAndExplainAllInstalledApps(speakSummary = false)
+                                    } else {
+                                        explainSpecificInstalledApp(routed.specificAppQuery, speakResult = false)
+                                    }
+                                }
+                                else -> Unit
                             }
                         }
                     }
@@ -1895,9 +1952,15 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     handleMediaPlaybackControl(cmd.action, cmd.isBangla)
                 }
                 is ParsedCommand.OpenApp -> {
-                    val res = deviceActions.openAppByQuery(cmd.appQuery)
-                    repository.logAction("actions/open_app", res.message)
-                    replyAndSpeak(res.message)
+                    if (_deviceHubState.value.inAppAgent.isHandsFreePilotActive &&
+                        JarvisAccessibilityBridge.state.value.isOperational
+                    ) {
+                        openAndGuideAppScreen(cmd.appQuery, speakResult = true)
+                    } else {
+                        val res = deviceActions.openAppByQuery(cmd.appQuery)
+                        repository.logAction("actions/open_app", res.message)
+                        replyAndSpeak(res.message)
+                    }
                 }
                 is ParsedCommand.ToggleFlashlight -> toggleFlashlight(cmd.enable, speakReply = true)
                 is ParsedCommand.SetRingerMode -> handleSetRingerMode(cmd.target, cmd.isBangla)
@@ -1994,6 +2057,29 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                         rawInput = cmd.rawInput
                     )
                 }
+                is ParsedCommand.ExplainInstalledApps -> {
+                    if (cmd.specificAppQuery.isNullOrBlank()) {
+                        scanAndExplainAllInstalledApps(speakSummary = true)
+                    } else {
+                        explainSpecificInstalledApp(cmd.specificAppQuery, speakResult = true)
+                    }
+                }
+                is ParsedCommand.ToggleHandsFreePilot -> {
+                    toggleHandsFreePilot(cmd.enable)
+                }
+                is ParsedCommand.GuideAppScreen -> {
+                    openAndGuideAppScreen(cmd.appQuery, speakResult = true)
+                }
+                is ParsedCommand.CurrentScreenTask -> {
+                    runTaskOnCurrentForegroundScreen(cmd.goal, speakResult = true)
+                }
+                is ParsedCommand.RunInAppTask -> {
+                    startInAppTaskAgent(
+                        appQuery = cmd.appQuery,
+                        goal = cmd.taskGoal,
+                        speakResult = true
+                    )
+                }
                 is ParsedCommand.AskAi -> {
                     val activeHolo = _hudState.value.hologramScanner
                     val curCanvas = _hudState.value.holoCanvas
@@ -2004,10 +2090,16 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                         isArCameraEnabled = curCanvas.isArCameraEnabled,
                         currentFacing = curCanvas.cameraFacing
                     )
+                    val pilotActive = _deviceHubState.value.inAppAgent.isHandsFreePilotActive
+                    val externalAppOpen = JarvisAccessibilityBridge.state.value.isOperational &&
+                        JarvisAccessibilityBridge.isExternalAppInForeground(appContext.packageName)
+
                     if (activeHolo.isActive && activeHolo.bitmap != null && !activeHolo.isScanning) {
                         askHologramFollowUp(cmd.prompt)
                     } else if (holoIntent != null) {
                         handleHoloCanvasIntent(holoIntent, speakResult = true)
+                    } else if (pilotActive && externalAppOpen && looksLikeInAppActionCommand(cmd.prompt)) {
+                        runTaskOnCurrentForegroundScreen(cmd.prompt, speakResult = true)
                     } else {
                         val hasGroq = com.example.core.ai.GroqChatClient.parseApiKeys(settings.value.groqApiKeys).isNotEmpty()
                         val label = if (hasGroq) "NEURAL CORE // GROQ INSTANT" else "NEURAL CORE // GEMINI 3.8"
@@ -4571,7 +4663,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             curSettings.geminiApiKey.trim().ifBlank { PermanentKeyStore.getGeminiApiKey(appContext) }
         )
 
-        holoCanvasJob = viewModelScope.launch {
+        holoCanvasJob = viewModelScope.launch(holoCoroutineExceptionHandler) {
             when (intent) {
                 is com.example.core.holocanvas.HoloIntent.WakeAndReady,
                 is com.example.core.holocanvas.HoloIntent.CloseCanvas,
@@ -4655,98 +4747,109 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     // Release previous ImageBitmap / Bitmap before allocating a new one to prevent OOM
                     releaseHoloFramesSafely(previousFrames)
                     try {
-                        // Launch Universal A-to-Z Encyclopedia & Hologram Projection in parallel
-                        val detailsDeferred = async {
-                            try {
-                                holoCanvasEngine.generateEntityDetails(
-                                    subjectPrompt = intent.prompt,
-                                    settings = curSettings,
-                                    explicitGeminiKey = geminiKey
-                                )
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (_: Throwable) {
-                                null
+                        // Use supervisorScope + Result inside async so an image failure NEVER propagates
+                        // out of async to crash viewModelScope before await()!
+                        supervisorScope {
+                            val detailsDeferred = async {
+                                try {
+                                    holoCanvasEngine.generateEntityDetails(
+                                        subjectPrompt = intent.prompt,
+                                        settings = curSettings,
+                                        explicitGeminiKey = geminiKey
+                                    )
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (_: Throwable) {
+                                    null
+                                }
                             }
-                        }
-                        val visualDeferred = async {
-                            val enPrompt = holoCanvasEngine.translateVisualPromptToEnglish(
-                                rawPrompt = intent.prompt,
-                                settings = curSettings
-                            )
-                            val bmp = holoCanvasEngine.generateHologramBitmap(
-                                apiKey = geminiKey,
-                                englishScenePrompt = enPrompt,
-                                style = activeStyle
-                            )
-                            enPrompt to bmp
-                        }
+                            val visualDeferred = async {
+                                try {
+                                    val enPrompt = holoCanvasEngine.translateVisualPromptToEnglish(
+                                        rawPrompt = intent.prompt,
+                                        settings = curSettings
+                                    )
+                                    val bmp = holoCanvasEngine.generateHologramBitmap(
+                                        apiKey = geminiKey,
+                                        englishScenePrompt = enPrompt,
+                                        style = activeStyle,
+                                        maxDim = 512
+                                    )
+                                    Result.success(enPrompt to bmp)
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (t: Throwable) {
+                                    Result.failure<Pair<String, Bitmap>>(t)
+                                }
+                            }
 
-                        // Step A (~1s): Show A-to-Z Details & speak immediately without waiting for image finish
-                        val details = detailsDeferred.await()
-                        if (details != null) {
+                            // Step A (~1s): Show A-to-Z Details & speak immediately without waiting for image finish
+                            val details = detailsDeferred.await()
+                            if (details != null) {
+                                _hudState.update {
+                                    it.copy(
+                                        holoCanvas = it.holoCanvas.copy(
+                                            entityDetails = details,
+                                            isDetailsExpanded = true
+                                        ),
+                                        spokenCaptionText = details.spokenSummary,
+                                        captionUpdatedAtMs = System.currentTimeMillis()
+                                    )
+                                }
+                                val dossierText = buildString {
+                                    append("${details.title} (${details.category})\n")
+                                    if (details.shortDescription.isNotBlank()) append("${details.shortDescription}\n")
+                                    if (details.features.isNotEmpty()) {
+                                        append("বৈশিষ্ট্য: ${details.features.joinToString(", ")}\n")
+                                    }
+                                    if (details.usesOrHabitat.isNotBlank()) {
+                                        append("ব্যবহার/পরিচিতি: ${details.usesOrHabitat}\n")
+                                    }
+                                    if (details.aToZFacts.isNotEmpty()) {
+                                        append("A to Z: ${details.aToZFacts.joinToString(" • ")}")
+                                    }
+                                }.trim()
+                                repository.addMessage(
+                                    role = MessageRole.JARVIS,
+                                    content = dossierText,
+                                    mode = InteractionMode.HUD
+                                )
+                                if (speakResult && !liveSoulEngine.state.value.isActive) {
+                                    viewModelScope.launch { runCatching { voiceEngine.speak(details.spokenSummary) } }
+                                }
+                            }
+
+                            // Step B: Safely build & render the Hologram ImageBitmap on Holo-Canvas
+                            val visualResult = visualDeferred.await()
+                            val (enPrompt, bitmap) = visualResult.getOrElse { err -> throw err }
+                            val frame = buildSafeHoloFrame(
+                                bitmap = bitmap,
+                                caption = details?.title?.ifBlank { intent.prompt } ?: intent.prompt,
+                                scenePrompt = enPrompt
+                            ) ?: throw IllegalStateException("ছবিটি প্রসেস করা যায়নি। আবার চেষ্টা করুন।")
+
                             _hudState.update {
                                 it.copy(
                                     holoCanvas = it.holoCanvas.copy(
-                                        entityDetails = details,
-                                        isDetailsExpanded = true
-                                    ),
-                                    spokenCaptionText = details.spokenSummary,
-                                    captionUpdatedAtMs = System.currentTimeMillis()
+                                        isOpen = true,
+                                        mode = com.example.core.holocanvas.HoloCanvasMode.HOLO_IMAGE,
+                                        selectedStyle = activeStyle,
+                                        isLoading = false,
+                                        loadingStatus = "",
+                                        frames = listOf(frame),
+                                        errorMessage = null,
+                                        generationToken = System.currentTimeMillis()
+                                    )
                                 )
                             }
-                            val dossierText = buildString {
-                                append("${details.title} (${details.category})\n")
-                                if (details.shortDescription.isNotBlank()) append("${details.shortDescription}\n")
-                                if (details.features.isNotEmpty()) {
-                                    append("বৈশিষ্ট্য: ${details.features.joinToString(", ")}\n")
+                            if (details == null && speakResult && !liveSoulEngine.state.value.isActive) {
+                                val spoken = if (curSettings.languageMode != "EN") {
+                                    "স্যার, আপনার অনুরোধ অনুযায়ী হলোগ্রাম প্রজেক্ট করা হয়েছে।"
+                                } else {
+                                    "Your hologram projection is live on Holo-Canvas, Sir."
                                 }
-                                if (details.usesOrHabitat.isNotBlank()) {
-                                    append("ব্যবহার/পরিচিতি: ${details.usesOrHabitat}\n")
-                                }
-                                if (details.aToZFacts.isNotEmpty()) {
-                                    append("A to Z: ${details.aToZFacts.joinToString(" • ")}")
-                                }
-                            }.trim()
-                            repository.addMessage(
-                                role = MessageRole.JARVIS,
-                                content = dossierText,
-                                mode = InteractionMode.HUD
-                            )
-                            if (speakResult) {
-                                viewModelScope.launch { voiceEngine.speak(details.spokenSummary) }
+                                viewModelScope.launch { runCatching { voiceEngine.speak(spoken) } }
                             }
-                        }
-
-                        // Step B: Safely build & render the Hologram ImageBitmap on Holo-Canvas
-                        val (enPrompt, bitmap) = visualDeferred.await()
-                        val frame = buildSafeHoloFrame(
-                            bitmap = bitmap,
-                            caption = details?.title?.ifBlank { intent.prompt } ?: intent.prompt,
-                            scenePrompt = enPrompt
-                        ) ?: throw IllegalStateException("ছবিটি প্রসেস করা যায়নি। আবার চেষ্টা করুন।")
-
-                        _hudState.update {
-                            it.copy(
-                                holoCanvas = it.holoCanvas.copy(
-                                    isOpen = true,
-                                    mode = com.example.core.holocanvas.HoloCanvasMode.HOLO_IMAGE,
-                                    selectedStyle = activeStyle,
-                                    isLoading = false,
-                                    loadingStatus = "",
-                                    frames = listOf(frame),
-                                    errorMessage = null,
-                                    generationToken = System.currentTimeMillis()
-                                )
-                            )
-                        }
-                        if (details == null && speakResult) {
-                            val spoken = if (curSettings.languageMode != "EN") {
-                                "স্যার, আপনার অনুরোধ অনুযায়ী হলোগ্রাম প্রজেক্ট করা হয়েছে।"
-                            } else {
-                                "Your hologram projection is live on Holo-Canvas, Sir."
-                            }
-                            viewModelScope.launch { voiceEngine.speak(spoken) }
                         }
                     } catch (e: CancellationException) {
                         throw e
@@ -4998,99 +5101,122 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     }
                     releaseHoloFramesSafely(previousFrames)
                     try {
-                        val detailsDeferred = async {
-                            try {
-                                holoCanvasEngine.generateEntityDetails(
-                                    subjectPrompt = intent.prompt,
-                                    settings = curSettings,
-                                    explicitGeminiKey = geminiKey
-                                )
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (_: Throwable) {
-                                null
-                            }
-                        }
-                        val scenesDeferred = async {
-                            holoCanvasEngine.planStoryboardScenes(intent.prompt, curSettings)
-                        }
-                        val details = detailsDeferred.await()
-                        if (details != null) {
-                            _hudState.update {
-                                it.copy(
-                                    holoCanvas = it.holoCanvas.copy(
-                                        entityDetails = details,
-                                        isDetailsExpanded = true
-                                    ),
-                                    spokenCaptionText = details.spokenSummary,
-                                    captionUpdatedAtMs = System.currentTimeMillis()
-                                )
-                            }
-                            if (speakResult) {
-                                viewModelScope.launch { voiceEngine.speak(details.spokenSummary) }
-                            }
-                        }
-                        val scenes = scenesDeferred.await()
-                        val collected = mutableListOf<com.example.core.holocanvas.HoloStoryboardFrame>()
-                        for ((idx, pair) in scenes.withIndex()) {
-                            val (sceneEn, captionBn) = pair
-                            _hudState.update {
-                                it.copy(
-                                    holoCanvas = it.holoCanvas.copy(
-                                        loadingStatus = "PROJECTING SCENE ${idx + 1}/${scenes.size}..."
+                        // Use supervisorScope + safe catches inside async so storyboard planning or details
+                        // can NEVER propagate an uncaught exception out of async and crash the app!
+                        supervisorScope {
+                            val detailsDeferred = async {
+                                try {
+                                    holoCanvasEngine.generateEntityDetails(
+                                        subjectPrompt = intent.prompt,
+                                        settings = curSettings,
+                                        explicitGeminiKey = geminiKey
                                     )
-                                )
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (_: Throwable) {
+                                    null
+                                }
                             }
-                            val bmp = try {
-                                holoCanvasEngine.generateHologramBitmap(
-                                    apiKey = geminiKey,
-                                    englishScenePrompt = sceneEn,
-                                    style = activeStyle
-                                )
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (t: Throwable) {
-                                Log.w(TAG, "Storyboard scene ${idx + 1} failed safely: ${t.message}")
-                                null
-                            }
-                            val safeFrame = buildSafeHoloFrame(
-                                bitmap = bmp,
-                                caption = captionBn,
-                                scenePrompt = sceneEn
-                            )
-                            if (safeFrame != null) {
-                                collected.add(safeFrame)
-                                // Update immediately as soon as Frame 1 arrives so user sees animation right away
-                                _hudState.update {
-                                    it.copy(
-                                        holoCanvas = it.holoCanvas.copy(
-                                            frames = collected.toList(),
-                                            generationToken = if (idx == 0) System.currentTimeMillis() else it.holoCanvas.generationToken
-                                        )
+                            val scenesDeferred = async {
+                                try {
+                                    holoCanvasEngine.planStoryboardScenes(intent.prompt, curSettings)
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (t: Throwable) {
+                                    Log.w(TAG, "Storyboard scene planning fallback triggered: ${t.message}")
+                                    val safeEn = runCatching {
+                                        holoCanvasEngine.translateVisualPromptToEnglish(intent.prompt, settings = curSettings)
+                                    }.getOrDefault(intent.prompt)
+                                    listOf(
+                                        "Opening wide shot of $safeEn in natural environment" to "দৃশ্য ১ • সূচনা",
+                                        "Dynamic mid-action shot of $safeEn in motion" to "দৃশ্য ২ • চলমান মুহূর্ত",
+                                        "Cinematic closing shot of $safeEn in golden light" to "দৃশ্য ৩ • সমাপ্তি"
                                     )
                                 }
                             }
-                        }
 
-                        if (collected.isEmpty()) {
-                            throw IllegalStateException("স্টোরিবোর্ডের ছবি তৈরি করা যায়নি। ইন্টারনেট সংযোগ দেখে আবার চেষ্টা করুন।")
-                        }
-                        _hudState.update {
-                            it.copy(
-                                holoCanvas = it.holoCanvas.copy(
-                                    isLoading = false,
-                                    loadingStatus = "",
-                                    errorMessage = null
-                                )
-                            )
-                        }
-                        if (details == null && speakResult) {
-                            val spoken = if (curSettings.languageMode != "EN") {
-                                "স্যার, আপনার চলমান দৃশ্যের হলোগ্রাফিক স্টোরিবোর্ড তৈরি হয়ে গেছে।"
-                            } else {
-                                "Your holographic motion storyboard is now playing on Holo-Canvas, Sir."
+                            val details = detailsDeferred.await()
+                            if (details != null) {
+                                _hudState.update {
+                                    it.copy(
+                                        holoCanvas = it.holoCanvas.copy(
+                                            entityDetails = details,
+                                            isDetailsExpanded = true
+                                        ),
+                                        spokenCaptionText = details.spokenSummary,
+                                        captionUpdatedAtMs = System.currentTimeMillis()
+                                    )
+                                }
+                                if (speakResult && !liveSoulEngine.state.value.isActive) {
+                                    viewModelScope.launch { runCatching { voiceEngine.speak(details.spokenSummary) } }
+                                }
                             }
-                            viewModelScope.launch { voiceEngine.speak(spoken) }
+
+                            val scenes = scenesDeferred.await().take(3)
+                            val collected = mutableListOf<com.example.core.holocanvas.HoloStoryboardFrame>()
+                            val storyboardToken = System.currentTimeMillis()
+                            for ((idx, pair) in scenes.withIndex()) {
+                                if (!isActive) break
+                                val (sceneEn, captionBn) = pair
+                                _hudState.update {
+                                    it.copy(
+                                        holoCanvas = it.holoCanvas.copy(
+                                            loadingStatus = "ANIMATING SCENE ${idx + 1}/${scenes.size}..."
+                                        )
+                                    )
+                                }
+                                // Keep storyboard frames lightweight (384x384) to avoid OOM/LMK crashes on 4-5GB RAM devices
+                                val bmp = try {
+                                    holoCanvasEngine.generateHologramBitmap(
+                                        apiKey = geminiKey,
+                                        englishScenePrompt = sceneEn,
+                                        style = activeStyle,
+                                        maxDim = 384
+                                    )
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (t: Throwable) {
+                                    Log.w(TAG, "Storyboard scene ${idx + 1} failed safely: ${t.message}")
+                                    null
+                                }
+                                val safeFrame = buildSafeHoloFrame(
+                                    bitmap = bmp,
+                                    caption = captionBn,
+                                    scenePrompt = sceneEn
+                                )
+                                if (safeFrame != null) {
+                                    collected.add(safeFrame)
+                                    _hudState.update {
+                                        it.copy(
+                                            holoCanvas = it.holoCanvas.copy(
+                                                frames = collected.toList(),
+                                                generationToken = if (collected.size == 1) storyboardToken else it.holoCanvas.generationToken
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (collected.isEmpty()) {
+                                throw IllegalStateException("অ্যানিমেশনের ছবি তৈরি করা যায়নি। ইন্টারনেট সংযোগ দেখে আবার চেষ্টা করুন।")
+                            }
+                            _hudState.update {
+                                it.copy(
+                                    holoCanvas = it.holoCanvas.copy(
+                                        isLoading = false,
+                                        loadingStatus = "",
+                                        errorMessage = null
+                                    )
+                                )
+                            }
+                            if (details == null && speakResult && !liveSoulEngine.state.value.isActive) {
+                                val spoken = if (curSettings.languageMode != "EN") {
+                                    "স্যার, আপনার চলমান দৃশ্যের হলোগ্রাফিক অ্যানিমেশন তৈরি হয়ে গেছে।"
+                                } else {
+                                    "Your holographic motion animation is now playing on Holo-Canvas, Sir."
+                                }
+                                viewModelScope.launch { runCatching { voiceEngine.speak(spoken) } }
+                            }
                         }
                     } catch (e: CancellationException) {
                         throw e
@@ -5185,10 +5311,460 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    // ---- SAFE PHONE APP GUIDE & AI IN-APP TASK AGENT ----
+
+    fun scanAndExplainAllInstalledApps(speakSummary: Boolean = true) {
+        appGuideJob?.cancel()
+        val curSettings = settings.value
+        val geminiKey = com.example.core.ai.FirebaseSafeGuard.resolveDirectGeminiApiKey(
+            curSettings.geminiApiKey.trim().ifBlank { PermanentKeyStore.getGeminiApiKey(appContext) }
+        )
+        val guideHandler = CoroutineExceptionHandler { _, throwable ->
+            if (throwable is CancellationException) return@CoroutineExceptionHandler
+            Log.e(TAG, "App Guide scan guarded against crash", throwable)
+            _deviceHubState.update {
+                it.copy(
+                    appGuide = it.appGuide.copy(
+                        isLoading = false,
+                        errorMessage = "অ্যাপগুলো বিশ্লেষণ করতে সমস্যা হয়েছে। আবার চেষ্টা করুন।"
+                    )
+                )
+            }
+        }
+
+        appGuideJob = viewModelScope.launch(guideHandler) {
+            _deviceHubState.update {
+                it.copy(
+                    appGuide = it.appGuide.copy(
+                        isLoading = true,
+                        errorMessage = null
+                    )
+                )
+            }
+            val apps = withContext(Dispatchers.IO) {
+                deviceActions.listUserInstalledAppsWithFallback()
+            }
+            if (apps.isEmpty()) {
+                _deviceHubState.update {
+                    it.copy(
+                        appGuide = com.example.core.appagent.PhoneAppGuideUiState(
+                            isLoading = false,
+                            errorMessage = "ফোনে কোনো লঞ্চযোগ্য অ্যাপ পাওয়া যায়নি।"
+                        )
+                    )
+                }
+                return@launch
+            }
+            val entries = phoneAppGuideEngine.analyzeInstalledApps(
+                apps = apps,
+                settings = curSettings,
+                explicitGeminiKey = geminiKey
+            )
+            val protectedCount = entries.count { it.isSafetyShieldProtected }
+            val previewLines = entries.take(6).joinToString(" ") { "${it.label} (${it.category}): ${it.purposeBn}" }
+            val bnCount = SystemMonitor.toBengaliDigits(entries.size.toString())
+            val spoken = buildString {
+                append("স্যার, আপনার ফোনে মোট $bnCount টি অ্যাপ স্ক্যান করে প্রতিটির কাজ তালিকাভুক্ত করেছি। ")
+                if (protectedCount > 0) {
+                    append("নিরাপত্তার জন্য ${SystemMonitor.toBengaliDigits(protectedCount.toString())} টি ব্যাংকিং বা পেমেন্ট অ্যাপ সেফটি শিল্ডে সুরক্ষিত রাখা হয়েছে। ")
+                }
+                append("যেমন: ")
+                append(entries.take(3).joinToString(" ") { "${it.label} — ${it.purposeBn}" })
+                append(" সম্পূর্ণ তালিকা ও প্রতিটি অ্যাপের কাজ Actions ট্যাবে দেখতে পাবেন।")
+            }
+
+            _deviceHubState.update {
+                it.copy(
+                    installedApps = apps,
+                    appGuide = com.example.core.appagent.PhoneAppGuideUiState(
+                        isLoading = false,
+                        entries = entries,
+                        summarySpokenBn = spoken,
+                        selectedEntry = entries.firstOrNull(),
+                        errorMessage = null
+                    )
+                )
+            }
+
+            val chatDump = buildString {
+                append("ফোনের অ্যাপ গাইড ($bnCount টি অ্যাপ):\n")
+                entries.take(18).forEach { e ->
+                    val shieldTag = if (e.isSafetyShieldProtected) " [সুরক্ষিত]" else ""
+                    append("• ${e.label} (${e.category})$shieldTag: ${e.purposeBn}\n")
+                }
+            }.trim()
+            repository.addMessage(MessageRole.JARVIS, chatDump, InteractionMode.HUD)
+            repository.logAction("core/app_guide", "Explained ${entries.size} installed apps")
+            if (speakSummary && !liveSoulEngine.state.value.isActive) {
+                viewModelScope.launch { runCatching { voiceEngine.speak(spoken) } }
+            }
+        }
+    }
+
+    fun explainSpecificInstalledApp(appQuery: String, speakResult: Boolean = true) {
+        val clean = appQuery.trim()
+        if (clean.isBlank()) {
+            scanAndExplainAllInstalledApps(speakSummary = speakResult)
+            return
+        }
+        appGuideJob?.cancel()
+        val curSettings = settings.value
+        val geminiKey = com.example.core.ai.FirebaseSafeGuard.resolveDirectGeminiApiKey(
+            curSettings.geminiApiKey.trim().ifBlank { PermanentKeyStore.getGeminiApiKey(appContext) }
+        )
+        appGuideJob = viewModelScope.launch {
+            try {
+                val installed = withContext(Dispatchers.IO) { deviceActions.listLaunchableApps() }
+                val lower = clean.lowercase()
+                val match = installed.firstOrNull {
+                    it.label.lowercase() == lower ||
+                        it.label.lowercase().contains(lower) ||
+                        it.packageName.lowercase().contains(lower)
+                } ?: com.example.core.InstalledAppItem(label = clean, packageName = clean.lowercase(), isSystemApp = false)
+
+                val entry = phoneAppGuideEngine.explainSingleApp(match, curSettings, geminiKey)
+                _deviceHubState.update {
+                    val merged = (listOf(entry) + it.appGuide.entries).distinctBy { e -> e.packageName }
+                    it.copy(
+                        appGuide = it.appGuide.copy(
+                            isLoading = false,
+                            entries = merged,
+                            selectedEntry = entry,
+                            errorMessage = null
+                        )
+                    )
+                }
+                val reply = "স্যার, ${entry.label} (${entry.category}) এর কাজ হলো: ${entry.purposeBn}"
+                repository.addMessage(MessageRole.JARVIS, reply, InteractionMode.HUD)
+                if (speakResult && !liveSoulEngine.state.value.isActive) {
+                    viewModelScope.launch { runCatching { voiceEngine.speak(reply) } }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Log.w(TAG, "explainSpecificInstalledApp failed safely: ${t.message}")
+                showToast("অ্যাপটির তথ্য আনা যায়নি।")
+            }
+        }
+    }
+
+    fun selectAppGuideEntry(entry: com.example.core.appagent.AppGuideEntry?) {
+        _deviceHubState.update {
+            it.copy(appGuide = it.appGuide.copy(selectedEntry = entry))
+        }
+    }
+
+    private fun looksLikeInAppActionCommand(text: String): Boolean {
+        val lower = text.trim().lowercase()
+        val questionOnlyPrefixes = listOf("কেন ", "কবে ", "কে ", "কোথায় ", "কোথায় ", "what is ", "who is ", "why ", "when ")
+        if (questionOnlyPrefixes.any { lower.startsWith(it) || text.startsWith(it) }) return false
+        val actionHints = listOf(
+            "করো", "কর", "খোলো", "খুলো", "চালাও", "ক্লিক", "ট্যাপ", "সার্চ", "খোঁজো", "খোজো",
+            "লেখো", "লিখো", "স্ক্রল", "নামো", "ওপরে", "উপরে", "নিচে", "ব্যাকে", "পেছনে", "হোম",
+            "অন", "অফ", "বন্ধ", "চালু", "লাইক", "সাবস্ক্রাইব", "শেয়ার", "শেয়ার", "পাঠাও", "ডাউনলোড",
+            "প্রথম", "দ্বিতীয়", "দ্বিতীয়", "তৃতীয়", "তৃতীয়", "ওটা", "এটা", "ডানে", "বামে", "সরাও",
+            "tap", "click", "open", "play", "search", "type", "scroll", "swipe", "back", "home",
+            "turn on", "turn off", "select", "next", "previous", "like", "share", "send", "close"
+        )
+        return actionHints.any { lower.contains(it) || text.contains(it) }
+    }
+
+    private fun scheduleHandsFreeFollowUpListen() {
+        if (!_deviceHubState.value.inAppAgent.isHandsFreePilotActive) return
+        viewModelScope.launch {
+            try {
+                delay(700L)
+                var waited = 0L
+                while (voiceEngine.voiceState.value == VoiceState.SPEAKING && waited < 18_000L) {
+                    delay(250L)
+                    waited += 250L
+                }
+                delay(350L)
+                val agentState = _deviceHubState.value.inAppAgent
+                if (agentState.isHandsFreePilotActive && !agentState.isRunning) {
+                    JarvisAccessibilityBridge.showAgentStopBanner(
+                        statusText = "JARVIS PILOT • শুনছি... পরের নির্দেশ বলুন",
+                        onStop = { stopInAppTaskAgent(disablePilot = true) },
+                        onVoiceTap = { triggerHandsFreePilotVoiceListen() }
+                    )
+                    voiceEngine.startOneShotListening()
+                }
+            } catch (_: CancellationException) {
+                // Cancelled cleanly
+            } catch (t: Throwable) {
+                Log.w(TAG, "Hands-free follow-up listen guard: ${t.message}")
+            }
+        }
+    }
+
+    private fun triggerHandsFreePilotVoiceListen() {
+        voiceEngine.stopSpeaking()
+        pauseLiveSoulSilently("Paused for Hands-Free Pilot command")
+        JarvisAccessibilityBridge.showAgentStopBanner(
+            statusText = "JARVIS PILOT • শুনছি... কী করব বলুন",
+            onStop = { stopInAppTaskAgent(disablePilot = true) },
+            onVoiceTap = { triggerHandsFreePilotVoiceListen() }
+        )
+        voiceEngine.startOneShotListening()
+    }
+
+    fun toggleHandsFreePilot(enabled: Boolean) {
+        if (enabled && !JarvisAccessibilityBridge.state.value.isOperational) {
+            _deviceHubState.update {
+                it.copy(
+                    inAppAgent = it.inAppAgent.copy(
+                        isHandsFreePilotActive = false,
+                        needsAccessibilityPermission = true,
+                        errorMessage = "স্যার, হ্যান্ডস-ফ্রি ফুল-ফোন পাইলট চালু করতে প্রথমে Accessibility সার্ভিস অন করে দিন।"
+                    )
+                )
+            }
+            val msg = "স্যার, ফোনে হাত না দিয়ে সব অ্যাপ চালানোর জন্য প্রথমে Accessibility সার্ভিসটি একবার অন করে দিন।"
+            viewModelScope.launch {
+                repository.addMessage(MessageRole.JARVIS, msg, InteractionMode.HUD)
+                runCatching { voiceEngine.speak(msg) }
+            }
+            return
+        }
+
+        if (enabled) {
+            pauseLiveSoulSilently("Hands-Free Full-Phone Pilot active")
+            _deviceHubState.update {
+                it.copy(
+                    inAppAgent = it.inAppAgent.copy(
+                        isHandsFreePilotActive = true,
+                        needsAccessibilityPermission = false,
+                        errorMessage = null,
+                        statusMessage = "হ্যান্ডস-ফ্রি পাইলট চালু — এখন যেকোনো অ্যাপ বা কাজ বলুন।",
+                        completedSummary = "স্যার, হ্যান্ডস-ফ্রি ফুল-ফোন পাইলট চালু হয়েছে। এখন শুধু মুখে বলুন কোন অ্যাপ খুলবো বা কী কাজ করবো — ফোনে হাত দিতে হবে না।"
+                    )
+                )
+            }
+            JarvisAccessibilityBridge.showAgentStopBanner(
+                statusText = "JARVIS PILOT • সক্রিয় — যেকোনো অ্যাপ বা কাজ বলুন",
+                onStop = { stopInAppTaskAgent(disablePilot = true) },
+                onVoiceTap = { triggerHandsFreePilotVoiceListen() }
+            )
+            val msg = "স্যার, হ্যান্ডস-ফ্রি ফুল-ফোন পাইলট চালু করেছি। এখন যেকোনো অ্যাপ খুলে তার গাইডলাইন শুনুন এবং ভিতরের সব কাজ আমাকে দিয়ে করান। বলুন কী করব?"
+            viewModelScope.launch {
+                repository.addMessage(MessageRole.JARVIS, msg, InteractionMode.HUD)
+                repository.logAction("core/in_app_agent", "Enabled Hands-Free Full-Phone Pilot")
+                runCatching { voiceEngine.speak(msg) }
+                scheduleHandsFreeFollowUpListen()
+            }
+        } else {
+            stopInAppTaskAgent(disablePilot = true)
+            val msg = "স্যার, হ্যান্ডস-ফ্রি পাইলট বন্ধ করা হয়েছে।"
+            viewModelScope.launch {
+                repository.addMessage(MessageRole.JARVIS, msg, InteractionMode.HUD)
+                runCatching { voiceEngine.speak(msg) }
+            }
+        }
+    }
+
+    fun openAndGuideAppScreen(
+        appQuery: String?,
+        speakResult: Boolean = true
+    ) {
+        inAppAgentJob?.cancel()
+        inAppTaskAgent.requestStop(dismissBanner = false)
+        pauseLiveSoulSilently("Paused for Live App Guideline")
+        voiceEngine.stopSpeaking()
+
+        val pilotKeepBanner = _deviceHubState.value.inAppAgent.isHandsFreePilotActive
+        val curSettings = settings.value
+        val geminiKey = com.example.core.ai.FirebaseSafeGuard.resolveDirectGeminiApiKey(
+            curSettings.geminiApiKey.trim().ifBlank { PermanentKeyStore.getGeminiApiKey(appContext) }
+        )
+
+        val guideHandler = CoroutineExceptionHandler { _, throwable ->
+            if (throwable is CancellationException) return@CoroutineExceptionHandler
+            Log.e(TAG, "openAndGuideAppScreen guarded", throwable)
+            if (!pilotKeepBanner) JarvisAccessibilityBridge.dismissAgentStopBanner()
+            _deviceHubState.update {
+                it.copy(
+                    inAppAgent = it.inAppAgent.copy(
+                        isRunning = false,
+                        errorMessage = "অ্যাপের গাইডলাইন পড়তে সাময়িক সমস্যা হয়েছে।"
+                    )
+                )
+            }
+        }
+
+        inAppAgentJob = viewModelScope.launch(guideHandler) {
+            val finalState = inAppTaskAgent.openAndGuideApp(
+                appQuery = appQuery,
+                phoneAppGuideEngine = phoneAppGuideEngine,
+                settings = curSettings,
+                explicitGeminiKey = geminiKey,
+                keepHandsFreeBanner = pilotKeepBanner,
+                onVoiceTap = if (pilotKeepBanner) ({ triggerHandsFreePilotVoiceListen() }) else null,
+                onStopAll = { stopInAppTaskAgent(disablePilot = true) },
+                onProgress = { progressState ->
+                    _deviceHubState.update { it.copy(inAppAgent = progressState) }
+                }
+            )
+            val summary = finalState.completedSummary ?: finalState.errorMessage
+            if (!summary.isNullOrBlank()) {
+                repository.addMessage(MessageRole.JARVIS, summary, InteractionMode.HUD)
+                repository.logAction("core/in_app_agent", "Guideline (${finalState.targetAppLabel}): $summary")
+                if (speakResult) {
+                    runCatching { voiceEngine.speak(summary) }
+                    if (pilotKeepBanner && finalState.errorMessage == null) {
+                        scheduleHandsFreeFollowUpListen()
+                    }
+                }
+            }
+        }
+    }
+
+    fun runTaskOnCurrentForegroundScreen(
+        goal: String,
+        speakResult: Boolean = true
+    ) {
+        val cleanGoal = goal.trim()
+        if (cleanGoal.isBlank()) return
+
+        inAppAgentJob?.cancel()
+        inAppTaskAgent.requestStop(dismissBanner = false)
+        pauseLiveSoulSilently("Paused for Current-Screen Task Agent")
+        voiceEngine.stopSpeaking()
+
+        val pilotKeepBanner = _deviceHubState.value.inAppAgent.isHandsFreePilotActive
+        val curSettings = settings.value
+        val geminiKey = com.example.core.ai.FirebaseSafeGuard.resolveDirectGeminiApiKey(
+            curSettings.geminiApiKey.trim().ifBlank { PermanentKeyStore.getGeminiApiKey(appContext) }
+        )
+
+        val agentHandler = CoroutineExceptionHandler { _, throwable ->
+            if (throwable is CancellationException) return@CoroutineExceptionHandler
+            Log.e(TAG, "runTaskOnCurrentForegroundScreen guarded", throwable)
+            if (!pilotKeepBanner) JarvisAccessibilityBridge.dismissAgentStopBanner()
+            _deviceHubState.update {
+                it.copy(
+                    inAppAgent = it.inAppAgent.copy(
+                        isRunning = false,
+                        errorMessage = "স্ক্রিনে কাজ চালানোর সময় সাময়িক সমস্যা হয়েছে।"
+                    )
+                )
+            }
+        }
+
+        inAppAgentJob = viewModelScope.launch(agentHandler) {
+            val finalState = inAppTaskAgent.runTaskOnCurrentScreen(
+                goal = cleanGoal,
+                settings = curSettings,
+                explicitGeminiKey = geminiKey,
+                keepHandsFreeBanner = pilotKeepBanner,
+                onVoiceTap = if (pilotKeepBanner) ({ triggerHandsFreePilotVoiceListen() }) else null,
+                onStopAll = { stopInAppTaskAgent(disablePilot = true) },
+                onProgress = { progressState ->
+                    _deviceHubState.update { it.copy(inAppAgent = progressState) }
+                }
+            )
+            val summary = finalState.completedSummary ?: finalState.errorMessage
+            if (!summary.isNullOrBlank()) {
+                repository.addMessage(MessageRole.JARVIS, summary, InteractionMode.HUD)
+                repository.logAction("core/in_app_agent", "${finalState.targetAppLabel}: $summary")
+                if (speakResult) {
+                    runCatching { voiceEngine.speak(summary) }
+                    if (pilotKeepBanner && finalState.errorMessage == null) {
+                        scheduleHandsFreeFollowUpListen()
+                    }
+                }
+            }
+        }
+    }
+
+    fun startInAppTaskAgent(
+        appQuery: String,
+        goal: String,
+        speakResult: Boolean = true
+    ) {
+        val cleanApp = appQuery.trim()
+        val cleanGoal = goal.trim()
+        if (cleanApp.isBlank() || cleanGoal.isBlank()) {
+            showToast("অ্যাপের নাম এবং কী কাজ করতে হবে তা লিখুন।")
+            return
+        }
+
+        inAppAgentJob?.cancel()
+        inAppTaskAgent.requestStop(dismissBanner = false)
+        pauseLiveSoulSilently("Paused for safe In-App Task Agent")
+        voiceEngine.stopSpeaking()
+
+        val pilotKeepBanner = _deviceHubState.value.inAppAgent.isHandsFreePilotActive
+        val curSettings = settings.value
+        val geminiKey = com.example.core.ai.FirebaseSafeGuard.resolveDirectGeminiApiKey(
+            curSettings.geminiApiKey.trim().ifBlank { PermanentKeyStore.getGeminiApiKey(appContext) }
+        )
+
+        val agentHandler = CoroutineExceptionHandler { _, throwable ->
+            if (throwable is CancellationException) return@CoroutineExceptionHandler
+            Log.e(TAG, "InAppTaskAgent coroutine guarded", throwable)
+            if (!pilotKeepBanner) JarvisAccessibilityBridge.dismissAgentStopBanner()
+            _deviceHubState.update {
+                it.copy(
+                    inAppAgent = it.inAppAgent.copy(
+                        isRunning = false,
+                        errorMessage = "অটোমেশন চালানোর সময় সাময়িক সমস্যা হয়েছে।"
+                    )
+                )
+            }
+        }
+
+        inAppAgentJob = viewModelScope.launch(agentHandler) {
+            val finalState = inAppTaskAgent.runTask(
+                appQuery = cleanApp,
+                goal = cleanGoal,
+                settings = curSettings,
+                explicitGeminiKey = geminiKey,
+                keepHandsFreeBanner = pilotKeepBanner,
+                onVoiceTap = if (pilotKeepBanner) ({ triggerHandsFreePilotVoiceListen() }) else null,
+                onStopAll = { stopInAppTaskAgent(disablePilot = true) },
+                onProgress = { progressState ->
+                    _deviceHubState.update { it.copy(inAppAgent = progressState) }
+                }
+            )
+            val summary = finalState.completedSummary ?: finalState.errorMessage
+            if (!summary.isNullOrBlank()) {
+                repository.addMessage(MessageRole.JARVIS, summary, InteractionMode.HUD)
+                repository.logAction("core/in_app_agent", "${finalState.targetAppLabel}: $summary")
+                if (speakResult) {
+                    runCatching { voiceEngine.speak(summary) }
+                    if (pilotKeepBanner && finalState.errorMessage == null) {
+                        scheduleHandsFreeFollowUpListen()
+                    }
+                }
+            }
+        }
+    }
+
+    fun stopInAppTaskAgent(disablePilot: Boolean = true) {
+        inAppTaskAgent.requestStop(dismissBanner = true)
+        inAppAgentJob?.cancel()
+        inAppAgentJob = null
+        JarvisAccessibilityBridge.dismissAgentStopBanner()
+        _deviceHubState.update {
+            it.copy(
+                inAppAgent = it.inAppAgent.copy(
+                    isRunning = false,
+                    isHandsFreePilotActive = if (disablePilot) false else it.inAppAgent.isHandsFreePilotActive,
+                    statusMessage = "ব্যবহারকারীর নির্দেশে থামানো হয়েছে।",
+                    completedSummary = "স্যার, অ্যাপ অটোমেশন সাথে সাথে থামিয়ে দেওয়া হয়েছে।"
+                )
+            )
+        }
+        showToast("JARVIS In-App Agent থামানো হয়েছে")
+    }
+
     override fun onCleared() {
         super.onCleared()
         holoCanvasJob?.cancel()
         holoCanvasIdleJob?.cancel()
+        appGuideJob?.cancel()
+        inAppAgentJob?.cancel()
+        inAppTaskAgent.requestStop()
         liveSoulTranscriptJob?.cancel()
         voiceCalibrationJob?.cancel()
         volumeFeedbackJob?.cancel()

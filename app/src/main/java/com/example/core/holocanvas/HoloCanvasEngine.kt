@@ -772,8 +772,12 @@ class HoloCanvasEngine {
         settings: AssistantSettings
     ): List<Pair<String, String>> = withContext(Dispatchers.IO) {
         val systemPrompt = """
-            You are a cinematic holographic storyboard director.
-            Break the user's moving action/story description into EXACTLY 3 sequential visual storyboard frames.
+            You are a literal visual storyboard director.
+            Break the user's moving action/animation/story description into EXACTLY 3 sequential visual storyboard frames.
+            STRICT RULES:
+            - Depict ONLY the exact animal, dinosaur, bird, person, object, or scene requested by the user.
+            - NEVER add Iron Man, superhero suits, robots, or unrelated sci-fi characters unless explicitly requested.
+            - Keep the exact same subject, environment, and visual continuity across all 3 frames.
             Return ONLY a valid JSON object:
             {
               "frames": [
@@ -782,7 +786,6 @@ class HoloCanvasEngine {
                 { "prompt_en": "Detailed vivid English visual description of frame 3", "caption_bn": "সংক্ষিপ্ত বাংলা ক্যাপশন (৫-৮ শব্দ)" }
               ]
             }
-            Keep the exact same subject, environment, and visual continuity across all 3 frames.
         """.trimIndent()
 
         val groqKeys = settings.groqApiKeys.trim()
@@ -1150,8 +1153,10 @@ class HoloCanvasEngine {
         englishScenePrompt: String,
         style: HoloStyle,
         referenceBitmapForEdit: Bitmap? = null,
-        editInstructionEn: String? = null
+        editInstructionEn: String? = null,
+        maxDim: Int = 512
     ): Bitmap = withContext(Dispatchers.IO) {
+        val safeMaxDim = maxDim.coerceIn(256, 512)
         val cleanKey = apiKey.replace("\\s+".toRegex(), "")
         val baseScene = if (referenceBitmapForEdit != null && !editInstructionEn.isNullOrBlank()) {
             editInstructionEn.trim()
@@ -1172,7 +1177,8 @@ class HoloCanvasEngine {
                     apiKey = cleanKey,
                     modelName = PRIMARY_GEMINI_IMAGE_MODEL,
                     prompt = styledPrompt,
-                    referenceBitmap = referenceBitmapForEdit
+                    referenceBitmap = referenceBitmapForEdit,
+                    maxDim = safeMaxDim
                 )
                 if (bmp != null && !bmp.isRecycled) return@withContext bmp
             } catch (e: CancellationException) {
@@ -1186,7 +1192,8 @@ class HoloCanvasEngine {
                 val bmp = callImagenPredictModel(
                     apiKey = cleanKey,
                     modelName = SECONDARY_IMAGEN_MODEL,
-                    prompt = styledPrompt
+                    prompt = styledPrompt,
+                    maxDim = safeMaxDim
                 )
                 if (bmp != null && !bmp.isRecycled) return@withContext bmp
             } catch (e: CancellationException) {
@@ -1196,8 +1203,7 @@ class HoloCanvasEngine {
             }
         }
 
-        // Step 3 & 4: Free Guaranteed Fallbacks via Pollinations at lightweight 512x512 resolution (prevents OOM)
-        // Put the exact subject first and clean so Flux/Turbo renders the exact requested animal/dinosaur/object!
+        // Step 3 & 4: Free Guaranteed Fallbacks via Pollinations at lightweight resolution (384px for animation, 512px for single photo)
         val cleanPrompt = "$baseScene, ${style.promptDirective}, accurate depiction, sharp focus, no watermark"
             .replace("\n", " ")
             .replace(Regex("\\s+"), " ")
@@ -1207,16 +1213,16 @@ class HoloCanvasEngine {
         val encoded = URLEncoder.encode(cleanPrompt, "UTF-8").replace("+", "%20")
         val seedBase = Random.nextInt(10_000, 999_999)
         val fallbackUrls = listOf(
-            "$POLLINATIONS_V2_IMAGE_BASE/$encoded?model=flux&width=512&height=512&nologo=true&seed=$seedBase",
-            "$POLLINATIONS_V2_IMAGE_BASE/$encoded?model=turbo&width=512&height=512&nologo=true&seed=${seedBase + 1}",
-            "$POLLINATIONS_LEGACY_IMAGE_BASE/$encoded?width=512&height=512&nologo=true&seed=${seedBase + 2}",
-            "$POLLINATIONS_LEGACY_IMAGE_BASE/$encoded?model=turbo&width=512&height=512&nologo=true&seed=${seedBase + 3}"
+            "$POLLINATIONS_V2_IMAGE_BASE/$encoded?model=flux&width=$safeMaxDim&height=$safeMaxDim&nologo=true&seed=$seedBase",
+            "$POLLINATIONS_V2_IMAGE_BASE/$encoded?model=turbo&width=$safeMaxDim&height=$safeMaxDim&nologo=true&seed=${seedBase + 1}",
+            "$POLLINATIONS_LEGACY_IMAGE_BASE/$encoded?width=$safeMaxDim&height=$safeMaxDim&nologo=true&seed=${seedBase + 2}",
+            "$POLLINATIONS_LEGACY_IMAGE_BASE/$encoded?model=turbo&width=$safeMaxDim&height=$safeMaxDim&nologo=true&seed=${seedBase + 3}"
         )
 
         var lastError: String? = null
         for ((idx, url) in fallbackUrls.withIndex()) {
             try {
-                val bmp = fetchImageBitmapFromUrl(url)
+                val bmp = fetchImageBitmapFromUrl(url, maxDim = safeMaxDim)
                 if (bmp != null && !bmp.isRecycled) return@withContext bmp
             } catch (e: CancellationException) {
                 throw e
@@ -1235,7 +1241,8 @@ class HoloCanvasEngine {
         apiKey: String,
         modelName: String,
         prompt: String,
-        referenceBitmap: Bitmap?
+        referenceBitmap: Bitmap?,
+        maxDim: Int = 512
     ): Bitmap? {
         val parts = JSONArray().apply {
             put(JSONObject().put("text", prompt))
@@ -1294,8 +1301,8 @@ class HoloCanvasEngine {
                     val inlineObj = partObj.optJSONObject("inlineData") ?: partObj.optJSONObject("inline_data") ?: continue
                     val b64 = inlineObj.optString("data", "")
                     if (b64.isNotBlank()) {
-                        val bytes = Base64.decode(b64, Base64.DEFAULT)
-                        val decoded = decodeSampledRgb565Bitmap(bytes, maxDim = 512)
+                        val bytes = runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull() ?: continue
+                        val decoded = decodeSampledSafeBitmap(bytes, maxDim = maxDim)
                         if (decoded != null && !decoded.isRecycled) return decoded
                     }
                 }
@@ -1307,7 +1314,8 @@ class HoloCanvasEngine {
     private fun callImagenPredictModel(
         apiKey: String,
         modelName: String,
-        prompt: String
+        prompt: String,
+        maxDim: Int = 512
     ): Bitmap? {
         val payload = JSONObject().apply {
             put("instances", JSONArray().put(JSONObject().put("prompt", prompt)))
@@ -1334,8 +1342,8 @@ class HoloCanvasEngine {
                 val pred = preds.optJSONObject(i) ?: continue
                 val b64 = pred.optString("bytesBase64Encoded", "")
                 if (b64.isNotBlank()) {
-                    val bytes = Base64.decode(b64, Base64.DEFAULT)
-                    val decoded = decodeSampledRgb565Bitmap(bytes, maxDim = 512)
+                    val bytes = runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull() ?: continue
+                    val decoded = decodeSampledSafeBitmap(bytes, maxDim = maxDim)
                     if (decoded != null && !decoded.isRecycled) return decoded
                 }
             }
@@ -1343,7 +1351,7 @@ class HoloCanvasEngine {
         }
     }
 
-    private fun fetchImageBitmapFromUrl(url: String): Bitmap? {
+    private fun fetchImageBitmapFromUrl(url: String, maxDim: Int = 512): Bitmap? {
         val req = Request.Builder()
             .url(url)
             .header("Accept", "image/jpeg,image/png,image/webp,image/*;q=0.9")
@@ -1352,7 +1360,6 @@ class HoloCanvasEngine {
             .build()
 
         httpClient.newCall(req).execute().use { resp ->
-            // Strictly verify HTTP 200 before reading or decoding image bytes
             if (resp.code != 200) {
                 throw IllegalStateException("HTTP ${resp.code}")
             }
@@ -1361,14 +1368,15 @@ class HoloCanvasEngine {
                 throw IllegalStateException("Non-image response ($contentType)")
             }
             val contentLength = resp.body?.contentLength() ?: -1L
-            if (contentLength > 12L * 1024L * 1024L) {
+            if (contentLength > 8L * 1024L * 1024L) {
                 throw IllegalStateException("Image payload too large")
             }
-            val bytes = resp.body?.bytes() ?: return null
-            if (bytes.size < 1024 || bytes.size > 12 * 1024 * 1024) {
+            val stream = resp.body?.byteStream() ?: return null
+            val bytes = readBoundedBytes(stream, maxBytes = 8 * 1024 * 1024)
+            if (bytes == null || bytes.size < 1024) {
                 throw IllegalStateException("Invalid image payload size")
             }
-            val bmp = decodeSampledRgb565Bitmap(bytes, maxDim = 512)
+            val bmp = decodeSampledSafeBitmap(bytes, maxDim = maxDim)
             if (bmp == null || bmp.isRecycled) {
                 throw IllegalStateException("Corrupt image bytes")
             }
@@ -1376,14 +1384,34 @@ class HoloCanvasEngine {
         }
     }
 
+    private fun readBoundedBytes(input: java.io.InputStream, maxBytes: Int): ByteArray? {
+        return try {
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            var total = 0
+            while (true) {
+                val read = input.read(buf)
+                if (read <= 0) break
+                total += read
+                if (total > maxBytes) return null
+                out.write(buf, 0, read)
+            }
+            out.toByteArray()
+        } catch (t: Throwable) {
+            Log.w(HOLO_TAG, "Bounded stream read failed safely: ${t.message}")
+            null
+        }
+    }
+
     /**
-     * OOM-safe two-pass bitmap decoder:
+     * OOM-safe & GPU-safe two-pass bitmap decoder:
      * - Measures bounds first (`inJustDecodeBounds = true`)
-     * - Computes `inSampleSize` so max dimension <= 512px
-     * - Decodes using `Bitmap.Config.RGB_565` (half RAM vs ARGB_8888)
+     * - Computes `inSampleSize` so max dimension <= maxDim (384px for animation frames, 512px for single photos)
+     * - Decodes using `Bitmap.Config.ARGB_8888` (universally safe across MIUI/Adreno/Mali HWUI/Skia layers;
+     *   at 384x384 it uses only ~576 KB RAM!)
      * - Catches `Throwable` (including `OutOfMemoryError`) so Holo-Canvas can never crash the app
      */
-    private fun decodeSampledRgb565Bitmap(bytes: ByteArray, maxDim: Int = 512): Bitmap? {
+    private fun decodeSampledSafeBitmap(bytes: ByteArray, maxDim: Int = 512): Bitmap? {
         return try {
             val boundsOpts = BitmapFactory.Options().apply {
                 inJustDecodeBounds = true
@@ -1401,7 +1429,7 @@ class HoloCanvasEngine {
             val decodeOpts = BitmapFactory.Options().apply {
                 inJustDecodeBounds = false
                 inSampleSize = sampleSize
-                inPreferredConfig = Bitmap.Config.RGB_565
+                inPreferredConfig = Bitmap.Config.ARGB_8888
             }
             val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
                 ?: return null
@@ -1423,7 +1451,7 @@ class HoloCanvasEngine {
                 decoded
             }
         } catch (t: Throwable) {
-            Log.e(HOLO_TAG, "Safe RGB_565 bitmap decode failed: ${t.message}", t)
+            Log.e(HOLO_TAG, "Safe ARGB_8888 bitmap decode failed: ${t.message}", t)
             null
         }
     }

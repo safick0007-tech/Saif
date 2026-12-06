@@ -691,4 +691,68 @@ object JarvisAccessibilityBridge {
 
         return liveResult
     }
+
+    suspend fun captureInteractiveScreenElements(): com.example.core.appagent.InteractiveScreenSnapshot {
+        val service = serviceRef?.get()
+            ?: return com.example.core.appagent.InteractiveScreenSnapshot(
+                success = false,
+                errorMessage = "Jarvis Accessibility Service is disabled."
+            )
+        return withContext(Dispatchers.Main) {
+            runCatching { service.captureInteractiveScreenElements() }
+                .getOrElse {
+                    com.example.core.appagent.InteractiveScreenSnapshot(
+                        success = false,
+                        errorMessage = it.localizedMessage ?: "Screen capture failed"
+                    )
+                }
+        }
+    }
+
+    suspend fun tapAtCoordinate(x: Int, y: Int): AccessibilityActionResult {
+        val service = serviceRef?.get()
+            ?: return AccessibilityActionResult(false, "Accessibility Service is disabled.")
+        return withContext(Dispatchers.Main) {
+            runCatching { service.executeTapAtCoordinate(x, y) }
+                .getOrElse { AccessibilityActionResult(false, it.localizedMessage ?: "Tap failed") }
+        }
+    }
+
+    suspend fun focusAndTypeAtElement(
+        x: Int,
+        y: Int,
+        text: String,
+        submitSearch: Boolean = true
+    ): AccessibilityActionResult {
+        val service = serviceRef?.get()
+            ?: return AccessibilityActionResult(false, "Accessibility Service is disabled.")
+        return withContext(Dispatchers.Main) {
+            runCatching { service.executeFocusAndTypeAtElement(x, y, text, submitSearch) }
+                .getOrElse { AccessibilityActionResult(false, it.localizedMessage ?: "Typing failed") }
+        }
+    }
+
+    fun getForegroundPackageName(): String {
+        val fromService = runCatching { serviceRef?.get()?.getActiveForegroundPackageName().orEmpty() }.getOrDefault("")
+        return fromService.ifBlank { _state.value.currentForegroundPackage }
+    }
+
+    fun isExternalAppInForeground(selfPackage: String): Boolean {
+        val pkg = getForegroundPackageName().trim()
+        return pkg.isNotBlank() &&
+            !pkg.equals(selfPackage, ignoreCase = true) &&
+            pkg != "com.android.systemui"
+    }
+
+    fun showAgentStopBanner(
+        statusText: String,
+        onStop: () -> Unit,
+        onVoiceTap: (() -> Unit)? = null
+    ) {
+        runCatching { serviceRef?.get()?.showAgentStopBannerOverlay(statusText, onStop, onVoiceTap) }
+    }
+
+    fun dismissAgentStopBanner() {
+        runCatching { serviceRef?.get()?.dismissAgentStopBannerSafely() }
+    }
 }

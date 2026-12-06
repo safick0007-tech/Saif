@@ -52,6 +52,11 @@ sealed interface ParsedCommand {
     data class AccessibilityClick(val targetText: String) : ParsedCommand
     data class AccessibilityType(val text: String) : ParsedCommand
     data class ReadDeviceApps(val homeScreenOnly: Boolean, val rawInput: String) : ParsedCommand
+    data class ExplainInstalledApps(val specificAppQuery: String?, val rawInput: String) : ParsedCommand
+    data class RunInAppTask(val appQuery: String, val taskGoal: String, val rawInput: String) : ParsedCommand
+    data class ToggleHandsFreePilot(val enable: Boolean, val rawInput: String) : ParsedCommand
+    data class GuideAppScreen(val appQuery: String?, val rawInput: String) : ParsedCommand
+    data class CurrentScreenTask(val goal: String, val rawInput: String) : ParsedCommand
     data class AskAi(val prompt: String) : ParsedCommand
 }
 
@@ -62,7 +67,14 @@ object CommandRouter {
         routines: List<RoutineEntity>,
         plugins: List<PluginCommandEntity>
     ): ParsedCommand {
-        val text = rawText.trim()
+        val rawTrimmed = rawText.trim()
+        val text = rawTrimmed
+            .replace(
+                Regex("^(?:hey\\s+|ok\\s+|hello\\s+|হে\\s+|হ্যালো\\s+|ওহে\\s+)?(?:jarvis|জার্ভিস|জারভিস)[,।:\\s-]+", RegexOption.IGNORE_CASE),
+                ""
+            )
+            .trim()
+            .ifBlank { rawTrimmed }
         val lower = text.lowercase()
         val isBangla = text.any { it in '\u0980'..'\u09FF' }
 
@@ -329,6 +341,82 @@ object CommandRouter {
             return ParsedCommand.ReadDeviceApps(homeScreenOnly = true, rawInput = text)
         }
 
+        // 7c.1 Hands-Free Full-Phone Pilot Mode On/Off
+        val wantsPilotOn = (
+            (text.contains("হ্যান্ডস ফ্রি") || text.contains("হ্যান্ডস-ফ্রি") || text.contains("পাইলট") ||
+                text.contains("পুরো ফোন") || text.contains("হাত না দিয়ে") || text.contains("হাত না দিয়ে")) &&
+                (text.contains("চালু") || text.contains("অন") || text.contains("চালাও") || text.contains("কাজ করা") || text.contains("শুরু")) &&
+                !text.contains("বন্ধ") && !text.contains("অফ")
+            ) || (
+            (lower.contains("hands free") || lower.contains("hands-free") || lower.contains("full phone") || lower.contains("pilot mode")) &&
+                (lower.contains("on") || lower.contains("start") || lower.contains("enable") || lower.contains("control")) &&
+                !lower.contains("off") && !lower.contains("stop") && !lower.contains("disable")
+            )
+        if (wantsPilotOn) {
+            return ParsedCommand.ToggleHandsFreePilot(enable = true, rawInput = text)
+        }
+
+        val wantsPilotOff = (
+            (text.contains("হ্যান্ডস ফ্রি") || text.contains("হ্যান্ডস-ফ্রি") || text.contains("পাইলট") || text.contains("অটোমেশন")) &&
+                (text.contains("বন্ধ") || text.contains("অফ") || text.contains("থামাও") || text.contains("স্টপ"))
+            ) || (
+            (lower.contains("hands free") || lower.contains("hands-free") || lower.contains("pilot") || lower.contains("automation")) &&
+                (lower.contains("off") || lower.contains("stop") || lower.contains("disable") || lower.contains("exit"))
+            )
+        if (wantsPilotOff) {
+            return ParsedCommand.ToggleHandsFreePilot(enable = false, rawInput = text)
+        }
+
+        // 7c.2 Open App + Live Screen Guideline ("<App> খুলে তার ভিতরে কি কাজ আছে বলো" / "<App> খুলে গাইডলাইন বলো")
+        val asksGuideline = text.contains("গাইডলাইন") || text.contains("গাইড লাইন") ||
+            text.contains("সব অপশন") || text.contains("ভিতরে কী কী") || text.contains("ভিতরে কি কি") ||
+            text.contains("ভেতরে কী কী") || text.contains("ভেতরে কি কি") ||
+            text.contains("ভিতরে কি কাজ") || text.contains("ভিতরে কী কাজ") ||
+            text.contains("ভেতরে কি কাজ") || text.contains("ভেতরে কী কাজ") ||
+            lower.contains("guideline") || lower.contains("guide me") || lower.contains("guide this screen") ||
+            lower.contains("what options are on screen")
+        if (asksGuideline) {
+            val appFromBn = Regex("^(.{2,32}?)\\s*(?:অ্যাপ(?:টা|টি|টার|টির|ের)?\\s*)?(?:খুলে|ওপেন\\s*করে|-?এর|তে)").find(text)
+                ?.groupValues?.getOrNull(1)?.trim(' ', '-', ',', '।')
+                ?.takeUnless { it.contains("এই") || it.contains("বর্তমান") || it.contains("স্ক্রিন") }
+            val appFromEn = Regex("(?i)(?:open|launch)\\s+([a-zA-Z0-9 ._-]{2,32}?)\\s+(?:and|to)\\s+(?:guide|explain|show)").find(text)
+                ?.groupValues?.getOrNull(1)?.trim()
+            return ParsedCommand.GuideAppScreen(
+                appQuery = appFromBn ?: appFromEn,
+                rawInput = text
+            )
+        }
+
+        // 7c.3 Explain installed apps purpose ("আমার ফোনের সব অ্যাপসের কাজ বলো" / "ক্যানভা অ্যাপটার কাজ কী?")
+        val isOpenAndActPhrase = text.contains("খুলে") || text.contains("ওপেন করে") ||
+            text.contains("ঢুকে") || text.contains("ভিতরে") || text.contains("ভেতরে")
+        val asksAppPurpose = !isOpenAndActPhrase && (
+            (
+                (text.contains("অ্যাপ") || text.contains("অ্যাপস")) &&
+                    (text.contains("কাজ") || text.contains("কাজে লাগে") || text.contains("ব্যবহার") || text.contains("কি করে") || text.contains("কী করে"))
+                ) || (
+                lower.contains("what do my apps do") ||
+                    lower.contains("explain my apps") ||
+                    lower.contains("explain installed apps") ||
+                    lower.contains("purpose of my apps") ||
+                    lower.contains("what does") && lower.contains("app do")
+                )
+            )
+        if (asksAppPurpose) {
+            val isAllAppsAsk = text.contains("সব অ্যাপ") || text.contains("যতগুলো অ্যাপ") ||
+                text.contains("যেসব অ্যাপ") || text.contains("ফোনের অ্যাপ") || text.contains("ফোনে") ||
+                lower.contains("my apps") || lower.contains("installed apps") || lower.contains("all apps")
+            val specificApp = if (isAllAppsAsk) {
+                null
+            } else {
+                Regex("^(.{2,35}?)\\s*(?:অ্যাপটার|অ্যাপটির|অ্যাপের|অ্যাপটা|অ্যাপ)\\s*(?:কাজ|কী|কি)").find(text)
+                    ?.groupValues?.getOrNull(1)?.trim()
+                    ?: Regex("(?i)what does\\s+(.{2,35}?)\\s+app\\s+do").find(text)
+                        ?.groupValues?.getOrNull(1)?.trim()
+            }
+            return ParsedCommand.ExplainInstalledApps(specificAppQuery = specificApp, rawInput = text)
+        }
+
         val asksInstalledApps = (
             (lower.contains("installed app") || lower.contains("my apps") || lower.contains("all apps") ||
                 lower.contains("list app") || lower.contains("list my app") ||
@@ -337,10 +425,56 @@ object CommandRouter {
             (text.contains("অ্যাপ") || text.contains("অ্যাপস")) &&
                 (text.contains("ইনস্টল") || text.contains("ইন্সটল") || text.contains("তালিকা") ||
                     text.contains("লিস্ট") || text.contains("ফোনে") || text.contains("কী কী") || text.contains("কি কি")) &&
-                !text.contains("খোলো") && !text.contains("ওপেন")
+                !text.contains("খোলো") && !text.contains("ওপেন") && !text.contains("ঢুকে") && !text.contains("খুলে")
             )
         if (asksInstalledApps) {
             return ParsedCommand.ReadDeviceApps(homeScreenOnly = false, rawInput = text)
+        }
+
+        // 7d. Safe AI In-App Task Agent ("<App> খুলে <কাজ> করো", "<App>-এ ঢুকে <কাজ> কর", "Open <App> and <task>")
+        val bnInAppTaskRegex = Regex(
+            "^(.{2,32}?)\\s*(?:অ্যাপ(?:টা|টি|টার|টির|ের)?\\s*)?(?:খুলে|ওপেন\\s*করে|এর\\s*ভিতরে\\s*ঢুকে|ভিতরে\\s*ঢুকে|-?এ\\s*ঢুকে|তে\\s*ঢুকে|-?এ\\s*গিয়ে|-?এ\\s*গিয়ে|তে\\s*গিয়ে|তে\\s*গিয়ে)\\s+(.{3,160})$"
+        )
+        bnInAppTaskRegex.find(text)?.let { match ->
+            val appTarget = match.groupValues[1].trim(' ', '-', ',', '।')
+            val goal = match.groupValues[2].trim()
+            val isHoloOrCamera = appTarget.contains("ক্যামেরা") || appTarget.contains("হলো") || appTarget.contains("ক্যানভা")
+            if (appTarget.length >= 2 && goal.length >= 3 && !isHoloOrCamera) {
+                return ParsedCommand.RunInAppTask(appQuery = appTarget, taskGoal = goal, rawInput = text)
+            }
+        }
+        val enInAppTaskRegex = Regex(
+            "^(?:open|launch|go to|inside)\\s+([a-zA-Z0-9 ._-]{2,32}?)\\s+(?:and|then|to)\\s+(.{3,160})$",
+            RegexOption.IGNORE_CASE
+        )
+        enInAppTaskRegex.find(text)?.let { match ->
+            val appTarget = match.groupValues[1].trim()
+            val goal = match.groupValues[2].trim()
+            val targetLower = appTarget.lowercase()
+            if (targetLower !in listOf("camera", "holo canvas", "holo-canvas") && goal.length >= 3) {
+                return ParsedCommand.RunInAppTask(appQuery = appTarget, taskGoal = goal, rawInput = text)
+            }
+        }
+
+        // 7e. Direct Current-Screen Follow-Up Commands ("এখানে <কাজ> করো", "এখন এর ভিতরে <কাজ> করো")
+        val bnCurrentScreenRegex = Regex(
+            "^(?:এখন\\s+)?(?:এখানে|এই\\s*অ্যাপে|এই\\s*অ্যাপের\\s*ভিতরে|এর\\s*ভিতরে|ভিতরে|স্ক্রিনে)\\s+(.{3,160})$"
+        )
+        bnCurrentScreenRegex.find(text)?.let { match ->
+            val goal = match.groupValues[1].trim()
+            if (goal.length >= 3) {
+                return ParsedCommand.CurrentScreenTask(goal = goal, rawInput = text)
+            }
+        }
+        val enCurrentScreenRegex = Regex(
+            "^(?:now\\s+)?(?:here|on this screen|inside this app)\\s+(.{3,160})$",
+            RegexOption.IGNORE_CASE
+        )
+        enCurrentScreenRegex.find(text)?.let { match ->
+            val goal = match.groupValues[1].trim()
+            if (goal.length >= 3) {
+                return ParsedCommand.CurrentScreenTask(goal = goal, rawInput = text)
+            }
         }
 
         // 8. Open installed app (English + Bangla "<App> খোলো")

@@ -323,57 +323,69 @@ class VoiceEngine(
                     }
 
                     override fun onError(error: Int) {
-                        _audioLevel.value = 0f
-                        if (silentMode) {
-                            scheduleRestoreBeepStreams(delayMs = 360L)
-                        }
-                        val isBenign = error == SpeechRecognizer.ERROR_NO_MATCH ||
-                            error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
-                        if (handsFreeActive) {
-                            _voiceState.value = VoiceState.WAKE_STANDBY
-                            mainHandler.postDelayed(
-                                { if (handsFreeActive && _voiceState.value != VoiceState.SPEAKING) startRecognitionInternal(true, true) },
-                                if (isBenign) 500L else 1400L
-                            )
-                        } else {
-                            _voiceState.value = VoiceState.IDLE
-                            if (!isBenign && error != SpeechRecognizer.ERROR_CLIENT) {
-                                onVoiceError(mapSpeechError(error))
+                        runCatching {
+                            _audioLevel.value = 0f
+                            if (silentMode) {
+                                scheduleRestoreBeepStreams(delayMs = 360L)
                             }
+                            val isBenign = error == SpeechRecognizer.ERROR_NO_MATCH ||
+                                error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+                            if (handsFreeActive) {
+                                _voiceState.value = VoiceState.WAKE_STANDBY
+                                mainHandler.postDelayed(
+                                    { if (handsFreeActive && _voiceState.value != VoiceState.SPEAKING) startRecognitionInternal(true, true) },
+                                    if (isBenign) 500L else 1400L
+                                )
+                            } else {
+                                _voiceState.value = VoiceState.IDLE
+                                if (!isBenign && error != SpeechRecognizer.ERROR_CLIENT) {
+                                    onVoiceError(mapSpeechError(error))
+                                }
+                            }
+                        }.onFailure { t ->
+                            Log.e(TAG, "SpeechRecognizer onError handler failed safely", t)
+                            _voiceState.value = VoiceState.IDLE
                         }
                     }
 
                     override fun onResults(results: Bundle?) {
-                        _audioLevel.value = 0f
-                        if (silentMode) {
-                            scheduleRestoreBeepStreams(delayMs = 360L)
-                        }
-                        val spoken = results
-                            ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                            ?.firstOrNull()
-                            ?.trim()
-                            .orEmpty()
-                        _partialTranscript.value = ""
-
-                        if (spoken.isBlank()) {
-                            if (handsFreeActive) {
-                                mainHandler.postDelayed({ startRecognitionInternal(true, true) }, 450L)
-                            } else {
-                                _voiceState.value = VoiceState.IDLE
+                        runCatching {
+                            _audioLevel.value = 0f
+                            if (silentMode) {
+                                scheduleRestoreBeepStreams(delayMs = 360L)
                             }
-                            return
-                        }
+                            val spoken = results
+                                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                                ?.firstOrNull()
+                                ?.trim()
+                                .orEmpty()
+                            _partialTranscript.value = ""
 
-                        handleTranscript(spoken, forWakeWord)
+                            if (spoken.isBlank()) {
+                                if (handsFreeActive) {
+                                    mainHandler.postDelayed({ startRecognitionInternal(true, true) }, 450L)
+                                } else {
+                                    _voiceState.value = VoiceState.IDLE
+                                }
+                                return
+                            }
+
+                            handleTranscript(spoken, forWakeWord)
+                        }.onFailure { t ->
+                            Log.e(TAG, "SpeechRecognizer onResults handler failed safely", t)
+                            _voiceState.value = VoiceState.IDLE
+                        }
                     }
 
                     override fun onPartialResults(partialResults: Bundle?) {
-                        val partial = partialResults
-                            ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                            ?.firstOrNull()
-                            .orEmpty()
-                        if (partial.isNotBlank()) {
-                            _partialTranscript.value = partial
+                        runCatching {
+                            val partial = partialResults
+                                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                                ?.firstOrNull()
+                                .orEmpty()
+                            if (partial.isNotBlank()) {
+                                _partialTranscript.value = partial
+                            }
                         }
                     }
 

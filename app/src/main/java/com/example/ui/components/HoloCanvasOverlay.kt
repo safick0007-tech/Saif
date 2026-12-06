@@ -12,8 +12,8 @@ import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
@@ -23,9 +23,7 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -181,12 +179,13 @@ fun HoloCanvasOverlay(
 
     // Futuristic scanline reveal progress on every fresh generation
     val scanReveal = remember(state.generationToken) { Animatable(0f) }
-    LaunchedEffect(state.generationToken, state.frames.size, state.formulaBoard) {
-        if (state.frames.isNotEmpty() || state.formulaBoard != null) {
+    val hasVisualContent = state.frames.isNotEmpty() || state.formulaBoard != null
+    LaunchedEffect(state.generationToken, hasVisualContent) {
+        if (hasVisualContent) {
             scanReveal.snapTo(0f)
             scanReveal.animateTo(
                 targetValue = 1f,
-                animationSpec = tween(durationMillis = 1150, easing = FastOutSlowInEasing)
+                animationSpec = tween(durationMillis = 1050, easing = FastOutSlowInEasing)
             )
         }
     }
@@ -473,11 +472,13 @@ fun HoloCanvasOverlay(
                         }
                         .pointerInput(state.generationToken) {
                             detectTransformGestures { _, pan, zoom, _ ->
-                                zoomScale = (zoomScale * zoom).coerceIn(0.8f, 3.2f)
-                                panOffsetX = (panOffsetX + pan.x).coerceIn(-280f, 280f)
-                                panOffsetY = (panOffsetY + pan.y).coerceIn(-280f, 280f)
-                                tiltRotY = (tiltRotY + pan.x * 0.08f).coerceIn(-24f, 24f)
-                                tiltRotX = (tiltRotX - pan.y * 0.08f).coerceIn(-20f, 20f)
+                                if (zoom.isFinite() && pan.x.isFinite() && pan.y.isFinite()) {
+                                    zoomScale = (zoomScale * zoom).coerceIn(0.8f, 3.2f)
+                                    panOffsetX = (panOffsetX + pan.x).coerceIn(-280f, 280f)
+                                    panOffsetY = (panOffsetY + pan.y).coerceIn(-280f, 280f)
+                                    tiltRotY = (tiltRotY + pan.x * 0.08f).coerceIn(-24f, 24f)
+                                    tiltRotX = (tiltRotX - pan.y * 0.08f).coerceIn(-20f, 20f)
+                                }
                             }
                         }
                 ) {
@@ -500,13 +501,13 @@ fun HoloCanvasOverlay(
                         modifier = Modifier
                             .fillMaxSize()
                             .graphicsLayer {
-                                scaleX = zoomScale
-                                scaleY = zoomScale
-                                translationX = panOffsetX
-                                translationY = panOffsetY
-                                rotationX = tiltRotX
-                                rotationY = tiltRotY
-                                cameraDistance = 12f * density
+                                scaleX = zoomScale.coerceIn(0.8f, 3.2f)
+                                scaleY = zoomScale.coerceIn(0.8f, 3.2f)
+                                translationX = panOffsetX.coerceIn(-280f, 280f)
+                                translationY = panOffsetY.coerceIn(-280f, 280f)
+                                rotationX = tiltRotX.coerceIn(-20f, 20f)
+                                rotationY = tiltRotY.coerceIn(-24f, 24f)
+                                cameraDistance = (12f * density).coerceAtLeast(8f)
                             }
                             .alpha(if (state.isArCameraEnabled) 0.78f else 1f),
                         contentAlignment = Alignment.Center
@@ -524,21 +525,19 @@ fun HoloCanvasOverlay(
                                 val currentFrame = state.frames[safeIdx]
                                 val isStoryboard = state.frames.size > 1
                                 val kbScale = if (isStoryboard && isPlayingStoryboard) {
-                                    1.04f + (kenBurnsProgress * 0.11f)
+                                    (1.03f + (kenBurnsProgress * 0.09f)).coerceIn(1f, 1.2f)
                                 } else 1f
                                 val kbPanX = if (isStoryboard && isPlayingStoryboard) {
                                     val dir = if (safeIdx % 2 == 0) 1f else -1f
-                                    dir * (kenBurnsProgress - 0.5f) * 28f
+                                    (dir * (kenBurnsProgress - 0.5f) * 22f).coerceIn(-30f, 30f)
                                 } else 0f
                                 val kbPanY = if (isStoryboard && isPlayingStoryboard) {
-                                    (kenBurnsProgress - 0.5f) * 14f
+                                    ((kenBurnsProgress - 0.5f) * 12f).coerceIn(-20f, 20f)
                                 } else 0f
 
-                                AnimatedContent(
+                                Crossfade(
                                     targetState = currentFrame,
-                                    transitionSpec = {
-                                        fadeIn(tween(650)) togetherWith fadeOut(tween(450))
-                                    },
+                                    animationSpec = tween(550),
                                     label = "holo_storyboard_frame"
                                 ) { frame ->
                                     val safeImg = remember(frame.bitmap, frame.imageBitmap) {
@@ -718,8 +717,7 @@ fun HoloCanvasOverlay(
                             drawCircle(
                                 color = HoloNeonCyan.copy(alpha = 0.25f + (i % 3) * 0.12f),
                                 radius = (1.6f + (i % 3) * 0.9f),
-                                center = Offset((w * seedX + xWobble).coerceIn(6f, maxParticleX), h * yNorm),
-                                blendMode = BlendMode.Plus
+                                center = Offset((w * seedX + xWobble).coerceIn(6f, maxParticleX), h * yNorm)
                             )
                         }
 
@@ -752,8 +750,9 @@ fun HoloCanvasOverlay(
                                 color = Color(0xBB030E1C),
                                 border = BorderStroke(1.dp, HoloNeonCyan.copy(alpha = 0.5f))
                             ) {
+                                val displayFrameIdx = activeFrameIndex.coerceIn(0, (state.frames.lastIndex).coerceAtLeast(0))
                                 Text(
-                                    text = "${activeFrameIndex + 1}/${state.frames.size}",
+                                    text = "${displayFrameIdx + 1}/${state.frames.size}",
                                     style = MaterialTheme.typography.labelSmall.copy(
                                         color = HoloNeonCyan,
                                         fontFamily = FontFamily.Monospace,
@@ -1041,12 +1040,13 @@ fun InlineHoloCanvasStage(
 
     // Laser scanline reveal on every new projection
     val scanReveal = remember(state.generationToken) { Animatable(0f) }
-    LaunchedEffect(state.generationToken, state.frames.size, state.formulaBoard) {
-        if (state.frames.isNotEmpty() || state.formulaBoard != null) {
+    val hasInlineVisual = state.frames.isNotEmpty() || state.formulaBoard != null
+    LaunchedEffect(state.generationToken, hasInlineVisual) {
+        if (hasInlineVisual) {
             scanReveal.snapTo(0f)
             scanReveal.animateTo(
                 targetValue = 1f,
-                animationSpec = tween(durationMillis = 1050, easing = FastOutSlowInEasing)
+                animationSpec = tween(durationMillis = 1000, easing = FastOutSlowInEasing)
             )
         }
     }
@@ -1470,11 +1470,13 @@ fun InlineHoloCanvasStage(
                     }
                     .pointerInput(state.generationToken) {
                         detectTransformGestures { _, pan, zoom, _ ->
-                            zoomScale = (zoomScale * zoom).coerceIn(0.8f, 3.2f)
-                            panOffsetX = (panOffsetX + pan.x).coerceIn(-240f, 240f)
-                            panOffsetY = (panOffsetY + pan.y).coerceIn(-240f, 240f)
-                            tiltRotY = (tiltRotY + pan.x * 0.08f).coerceIn(-24f, 24f)
-                            tiltRotX = (tiltRotX - pan.y * 0.08f).coerceIn(-20f, 20f)
+                            if (zoom.isFinite() && pan.x.isFinite() && pan.y.isFinite()) {
+                                zoomScale = (zoomScale * zoom).coerceIn(0.8f, 3.2f)
+                                panOffsetX = (panOffsetX + pan.x).coerceIn(-240f, 240f)
+                                panOffsetY = (panOffsetY + pan.y).coerceIn(-240f, 240f)
+                                tiltRotY = (tiltRotY + pan.x * 0.08f).coerceIn(-24f, 24f)
+                                tiltRotX = (tiltRotX - pan.y * 0.08f).coerceIn(-20f, 20f)
+                            }
                         }
                     }
             ) {
@@ -1495,13 +1497,13 @@ fun InlineHoloCanvasStage(
                     modifier = Modifier
                         .fillMaxSize()
                         .graphicsLayer {
-                            scaleX = zoomScale
-                            scaleY = zoomScale
-                            translationX = panOffsetX
-                            translationY = panOffsetY
-                            rotationX = tiltRotX
-                            rotationY = tiltRotY
-                            cameraDistance = 12f * density
+                            scaleX = zoomScale.coerceIn(0.8f, 3.2f)
+                            scaleY = zoomScale.coerceIn(0.8f, 3.2f)
+                            translationX = panOffsetX.coerceIn(-240f, 240f)
+                            translationY = panOffsetY.coerceIn(-240f, 240f)
+                            rotationX = tiltRotX.coerceIn(-20f, 20f)
+                            rotationY = tiltRotY.coerceIn(-24f, 24f)
+                            cameraDistance = (12f * density).coerceAtLeast(8f)
                         }
                         .alpha(if (state.isArCameraEnabled) 0.8f else 1f),
                     contentAlignment = Alignment.Center
@@ -1519,21 +1521,19 @@ fun InlineHoloCanvasStage(
                             val currentFrame = state.frames[safeIdx]
                             val isStoryboard = state.frames.size > 1
                             val kbScale = if (isStoryboard && isPlayingStoryboard) {
-                                1.04f + (kenBurnsProgress * 0.10f)
+                                (1.03f + (kenBurnsProgress * 0.09f)).coerceIn(1f, 1.2f)
                             } else 1f
                             val kbPanX = if (isStoryboard && isPlayingStoryboard) {
                                 val dir = if (safeIdx % 2 == 0) 1f else -1f
-                                dir * (kenBurnsProgress - 0.5f) * 24f
+                                (dir * (kenBurnsProgress - 0.5f) * 20f).coerceIn(-28f, 28f)
                             } else 0f
                             val kbPanY = if (isStoryboard && isPlayingStoryboard) {
-                                (kenBurnsProgress - 0.5f) * 12f
+                                ((kenBurnsProgress - 0.5f) * 10f).coerceIn(-18f, 18f)
                             } else 0f
 
-                            AnimatedContent(
+                            Crossfade(
                                 targetState = currentFrame,
-                                transitionSpec = {
-                                    fadeIn(tween(600)) togetherWith fadeOut(tween(420))
-                                },
+                                animationSpec = tween(550),
                                 label = "inline_storyboard_frame"
                             ) { frame ->
                                 val safeImg = remember(frame.bitmap, frame.imageBitmap) {
@@ -1857,8 +1857,7 @@ fun InlineHoloCanvasStage(
                         drawCircle(
                             color = HoloNeonCyan.copy(alpha = 0.24f + (i % 3) * 0.12f),
                             radius = (1.5f + (i % 3) * 0.8f),
-                            center = Offset((w * seedX + xWobble).coerceIn(6f, maxParticleX), h * yNorm),
-                            blendMode = BlendMode.Plus
+                            center = Offset((w * seedX + xWobble).coerceIn(6f, maxParticleX), h * yNorm)
                         )
                     }
                     val bLen = 18f
@@ -1889,8 +1888,9 @@ fun InlineHoloCanvasStage(
                             color = Color(0xBB030E1C),
                             border = BorderStroke(1.dp, HoloNeonCyan.copy(alpha = 0.5f))
                         ) {
+                            val displayInlineIdx = activeFrameIndex.coerceIn(0, (state.frames.lastIndex).coerceAtLeast(0))
                             Text(
-                                text = "${activeFrameIndex + 1}/${state.frames.size}",
+                                text = "${displayInlineIdx + 1}/${state.frames.size}",
                                 style = MaterialTheme.typography.labelSmall.copy(
                                     color = HoloNeonCyan,
                                     fontFamily = FontFamily.Monospace,

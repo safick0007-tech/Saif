@@ -246,6 +246,8 @@ data class SmartCardResult(
 
 data class DeviceHubState(
     val installedApps: List<InstalledAppItem> = emptyList(),
+    val appGuide: com.example.core.appagent.PhoneAppGuideUiState = com.example.core.appagent.PhoneAppGuideUiState(),
+    val inAppAgent: com.example.core.appagent.InAppAgentUiState = com.example.core.appagent.InAppAgentUiState(),
     val weatherCard: SmartCardResult? = null,
     val flightCard: SmartCardResult? = null,
     val isLoadingWeather: Boolean = false,

@@ -82,6 +82,7 @@ import com.example.R
 import com.example.core.accessibility.AccessibilityShieldUiState
 import com.example.core.accessibility.SafeGestureDirection
 import com.example.core.accessibility.SafeGlobalAction
+import com.example.core.appagent.AppGuideEntry
 import com.example.data.ReminderEntity
 import com.example.data.RoutineEntity
 import com.example.data.RoutineStep
@@ -144,7 +145,13 @@ fun ActionsHubScreen(
     onCreateReminder: (title: String, note: String, triggerAtMillis: Long, isAlarm: Boolean) -> Unit,
     onToggleReminder: (ReminderEntity) -> Unit,
     onDeleteReminder: (ReminderEntity) -> Unit,
-    onTestNotification: () -> Unit
+    onTestNotification: () -> Unit,
+    onScanAllAppGuides: () -> Unit = {},
+    onSelectAppGuide: (AppGuideEntry?) -> Unit = {},
+    onStartInAppTask: (String, String) -> Unit = { _, _ -> },
+    onStopInAppTask: () -> Unit = {},
+    onToggleHandsFreePilot: (Boolean) -> Unit = {},
+    onOpenAndGuideApp: (String?) -> Unit = {}
 ) {
     var selectedSection by rememberSaveable { mutableStateOf(ActionsSubSection.DEVICE) }
     var showCreateRoutineDialog by remember { mutableStateOf(false) }
@@ -226,7 +233,13 @@ fun ActionsHubScreen(
                 onAccessibilityGesture = onAccessibilityGesture,
                 onAccessibilityClick = onAccessibilityClick,
                 onAccessibilityType = onAccessibilityType,
-                onOpenAccessibilitySettings = onOpenAccessibilitySettings
+                onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+                onScanAllAppGuides = onScanAllAppGuides,
+                onSelectAppGuide = onSelectAppGuide,
+                onStartInAppTask = onStartInAppTask,
+                onStopInAppTask = onStopInAppTask,
+                onToggleHandsFreePilot = onToggleHandsFreePilot,
+                onOpenAndGuideApp = onOpenAndGuideApp
             )
             ActionsSubSection.ROUTINES -> RoutinesSection(
                 routines = routines,
@@ -282,7 +295,13 @@ private fun DeviceAndMediaSection(
     onAccessibilityGesture: (SafeGestureDirection) -> Unit,
     onAccessibilityClick: (String) -> Unit,
     onAccessibilityType: (String) -> Unit,
-    onOpenAccessibilitySettings: () -> Unit
+    onOpenAccessibilitySettings: () -> Unit,
+    onScanAllAppGuides: () -> Unit,
+    onSelectAppGuide: (AppGuideEntry?) -> Unit,
+    onStartInAppTask: (String, String) -> Unit,
+    onStopInAppTask: () -> Unit,
+    onToggleHandsFreePilot: (Boolean) -> Unit,
+    onOpenAndGuideApp: (String?) -> Unit
 ) {
     var volumeSlider by remember(hudState.mediaVolumePercent) {
         mutableFloatStateOf(hudState.mediaVolumePercent.toFloat())
@@ -516,6 +535,24 @@ private fun DeviceAndMediaSection(
                     }
                 }
             }
+        }
+
+        // 1.5 AI Phone App Guide & Safe In-App Task Agent
+        item {
+            AppGuideAndTaskAgentCard(
+                installedApps = hubState.installedApps,
+                appGuide = hubState.appGuide,
+                inAppAgent = hubState.inAppAgent,
+                accessibilityState = accessibilityState,
+                onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+                onLaunchApp = onLaunchApp,
+                onScanAllAppGuides = onScanAllAppGuides,
+                onSelectAppGuide = onSelectAppGuide,
+                onStartInAppTask = onStartInAppTask,
+                onStopInAppTask = onStopInAppTask,
+                onToggleHandsFreePilot = onToggleHandsFreePilot,
+                onOpenAndGuideApp = onOpenAndGuideApp
+            )
         }
 
         // 2. Installed Apps Launcher (open_app)

@@ -190,11 +190,11 @@ fun HoloCanvasOverlay(
         }
     }
 
-    // Storyboard automatic playback loop (cycles every 4.2s with Ken Burns pan/zoom)
+    // Storyboard automatic playback loop (cycles every 2.4s with smooth Ken Burns pan/zoom)
     LaunchedEffect(state.frames.size, isPlayingStoryboard, state.generationToken) {
         if (state.frames.size > 1 && isPlayingStoryboard) {
             while (true) {
-                delay(4_200L)
+                delay(2_400L)
                 activeFrameIndex = (activeFrameIndex + 1) % state.frames.size
             }
         } else if (state.frames.isNotEmpty() && activeFrameIndex >= state.frames.size) {
@@ -1051,11 +1051,11 @@ fun InlineHoloCanvasStage(
         }
     }
 
-    // Automatic storyboard playback loop
+    // Automatic storyboard playback loop (lively 2.4s kinetic frame progression)
     LaunchedEffect(state.frames.size, isPlayingStoryboard, state.generationToken) {
         if (state.frames.size > 1 && isPlayingStoryboard) {
             while (true) {
-                delay(4_000L)
+                delay(2_400L)
                 activeFrameIndex = (activeFrameIndex + 1) % state.frames.size
             }
         } else if (state.frames.isNotEmpty() && activeFrameIndex >= state.frames.size) {

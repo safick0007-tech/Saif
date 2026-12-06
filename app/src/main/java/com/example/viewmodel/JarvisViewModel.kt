@@ -120,6 +120,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     )
     private var userManuallyPausedLiveSoul: Boolean = false
     private var hasAutoStartedForCurrentForeground: Boolean = false
+    private var girlfriendEffectResetJob: Job? = null
+    private var lastAnalyzedLiveSoulReply: String = ""
 
     private val voiceEngine = VoiceEngine(
         context = appContext,
@@ -558,6 +560,13 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                         )
                     }
                 }
+                val liveReplyText = soul.liveJarvisTranscript.trim()
+                if (soul.isActive && soul.status != LiveSoulStatus.PAUSED &&
+                    liveReplyText.length >= 3 && liveReplyText != lastAnalyzedLiveSoulReply
+                ) {
+                    lastAnalyzedLiveSoulReply = liveReplyText
+                    updateGirlfriendChestEffectFromText(liveReplyText)
+                }
             }
         }
 
@@ -865,6 +874,15 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 if (_hudState.value.holoCanvas.isOpen) {
                     closeHoloCanvas()
                 }
+                triggerGirlfriendChestEffect(
+                    com.example.ui.components.GirlfriendReactorEffect.LOVE_HEARTS,
+                    holdDurationMs = 8_500L
+                )
+            } else {
+                girlfriendEffectResetJob?.cancel()
+                _hudState.update {
+                    it.copy(girlfriendReactorEffect = com.example.ui.components.GirlfriendReactorEffect.NORMAL_SPECTRUM)
+                }
             }
 
             val useBangla = cur.languageMode != "EN"
@@ -1025,6 +1043,33 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                         lastSampleTimestamp = now,
                         statusDetail = "Live conversation mood: Cheerful & warm"
                     )
+                }
+            }
+        }
+        // Also trigger her live 8-mode chest Arc Reactor logo effect from conversation sentiment!
+        updateGirlfriendChestEffectFromText(text)
+    }
+
+    private fun updateGirlfriendChestEffectFromText(text: String) {
+        val detected = com.example.ui.components.GirlfriendEmotionClassifier.detectFromText(text) ?: return
+        triggerGirlfriendChestEffect(detected)
+    }
+
+    /**
+     * Activates a conversation-reactive chest Arc Reactor effect on the Holographic Iron Man Girl
+     * and smoothly glides back to the 10-color `NORMAL_SPECTRUM` cycle once the conversation goes free/quiet.
+     */
+    private fun triggerGirlfriendChestEffect(
+        effect: com.example.ui.components.GirlfriendReactorEffect,
+        holdDurationMs: Long = 16_000L
+    ) {
+        _hudState.update { it.copy(girlfriendReactorEffect = effect) }
+        girlfriendEffectResetJob?.cancel()
+        if (effect != com.example.ui.components.GirlfriendReactorEffect.NORMAL_SPECTRUM) {
+            girlfriendEffectResetJob = viewModelScope.launch {
+                delay(holdDurationMs)
+                _hudState.update {
+                    it.copy(girlfriendReactorEffect = com.example.ui.components.GirlfriendReactorEffect.NORMAL_SPECTRUM)
                 }
             }
         }
@@ -1521,6 +1566,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                                 mood = DetectedMood.SAD_TIRED,
                                 timestamp = now
                             )
+                        )
+                    }
+                    if (isGirlfriend) {
+                        triggerGirlfriendChestEffect(
+                            com.example.ui.components.GirlfriendReactorEffect.SOOTHING_AURORA,
+                            holdDurationMs = 18_000L
                         )
                     }
                     repository.logAction(
@@ -2958,6 +3009,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                                 mode = InteractionMode.HUD,
                                 citations = update.citations
                             )
+                            updateGirlfriendChestEffectFromText(finalText)
                             // Speak asynchronously in background so Gemini TTS NEVER blocks HUD text display
                             viewModelScope.launch {
                                 voiceEngine.speak(finalText)
@@ -5467,57 +5519,69 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                                 }
                             }
 
-                            val scenes = scenesDeferred.await().take(3)
-                            val collected = mutableListOf<com.example.core.holocanvas.HoloStoryboardFrame>()
+                            val scenes = scenesDeferred.await().take(4)
                             val storyboardToken = System.currentTimeMillis()
-                            for ((idx, pair) in scenes.withIndex()) {
-                                if (!isActive) break
-                                val (sceneEn, captionBn) = pair
-                                _hudState.update {
-                                    it.copy(
-                                        holoCanvas = it.holoCanvas.copy(
-                                            loadingStatus = "ANIMATING SCENE ${idx + 1}/${scenes.size}..."
-                                        )
-                                    )
-                                }
-                                // Keep storyboard frames lightweight (384x384) to avoid OOM/LMK crashes on 4-5GB RAM devices
-                                val bmp = try {
-                                    holoCanvasEngine.generateHologramBitmap(
-                                        apiKey = geminiKey,
-                                        englishScenePrompt = sceneEn,
-                                        style = activeStyle,
-                                        maxDim = 384
-                                    )
-                                } catch (e: CancellationException) {
-                                    throw e
-                                } catch (t: Throwable) {
-                                    Log.w(TAG, "Storyboard scene ${idx + 1} failed safely: ${t.message}")
-                                    null
-                                }
-                                val safeFrame = buildSafeHoloFrame(
-                                    bitmap = bmp,
-                                    caption = captionBn,
-                                    scenePrompt = sceneEn
-                                )
-                                if (safeFrame != null) {
-                                    collected.add(safeFrame)
-                                    _hudState.update {
-                                        it.copy(
-                                            holoCanvas = it.holoCanvas.copy(
-                                                frames = collected.toList(),
-                                                generationToken = if (collected.size == 1) storyboardToken else it.holoCanvas.generationToken
-                                            )
-                                        )
-                                    }
-                                }
-                            }
+                            val firstSceneEn = scenes.firstOrNull()?.first
+                                ?: holoCanvasEngine.translateVisualPromptToEnglish(intent.prompt, settings = curSettings)
+                            val captionsBn = scenes.map { it.second }
 
-                            if (collected.isEmpty()) {
-                                throw IllegalStateException("অ্যানিমেশনের ছবি তৈরি করা যায়নি। ইন্টারনেট সংযোগ দেখে আবার চেষ্টা করুন।")
-                            }
                             _hudState.update {
                                 it.copy(
                                     holoCanvas = it.holoCanvas.copy(
+                                        loadingStatus = "RENDERING HERO HOLOGRAM..."
+                                    )
+                                )
+                            }
+
+                            val heroBmp = holoCanvasEngine.generateHologramBitmap(
+                                apiKey = geminiKey,
+                                englishScenePrompt = firstSceneEn,
+                                style = activeStyle,
+                                maxDim = 448
+                            )
+
+                            _hudState.update {
+                                it.copy(
+                                    holoCanvas = it.holoCanvas.copy(
+                                        loadingStatus = "SYNTHESIZING 4-FRAME ANIMATION..."
+                                    )
+                                )
+                            }
+
+                            val animatedPairs = holoCanvasEngine.synthesizeKineticAnimationFrames(
+                                heroBitmap = heroBmp,
+                                captions = captionsBn,
+                                style = activeStyle,
+                                targetSize = 384
+                            )
+                            val collected = mutableListOf<com.example.core.holocanvas.HoloStoryboardFrame>()
+                            for ((idx, pair) in animatedPairs.withIndex()) {
+                                val (frameBmp, captionBn) = pair
+                                val safeFrame = buildSafeHoloFrame(
+                                    bitmap = frameBmp,
+                                    caption = captionBn,
+                                    scenePrompt = scenes.getOrNull(idx)?.first ?: firstSceneEn
+                                )
+                                if (safeFrame != null) {
+                                    collected.add(safeFrame)
+                                }
+                            }
+                            if (collected.isEmpty()) {
+                                buildSafeHoloFrame(
+                                    bitmap = heroBmp,
+                                    caption = captionsBn.firstOrNull() ?: intent.prompt,
+                                    scenePrompt = firstSceneEn
+                                )?.let { collected.add(it) }
+                            } else {
+                                // Hero bitmap is no longer needed once all 4 kinetic frames are safely built
+                                runCatching { if (!heroBmp.isRecycled) heroBmp.recycle() }
+                            }
+
+                            _hudState.update {
+                                it.copy(
+                                    holoCanvas = it.holoCanvas.copy(
+                                        frames = collected.toList(),
+                                        generationToken = storyboardToken,
                                         isLoading = false,
                                         loadingStatus = "",
                                         errorMessage = null

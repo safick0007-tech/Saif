@@ -306,6 +306,7 @@ fun HolographicGirlfriendAvatar(
     visemeLevel: Float,
     visemeShape: VisemeShape,
     detectedMood: DetectedMood = DetectedMood.STANDBY,
+    reactorEffect: GirlfriendReactorEffect = GirlfriendReactorEffect.NORMAL_SPECTRUM,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -384,10 +385,21 @@ fun HolographicGirlfriendAvatar(
         initialValue = 0f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 5200, easing = LinearEasing),
+            animation = tween(durationMillis = 3600, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
         label = "gf_particles"
+    )
+
+    // Smooth continuous 10-color spectrum phase for Free / Normal chest Arc Reactor mode
+    val spectrumPhase by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 12000, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "gf_10color_spectrum"
     )
 
     val isSpeaking = reactorState == ReactorState.SPEAKING
@@ -435,18 +447,19 @@ fun HolographicGirlfriendAvatar(
 
             fun px(nx: Float, ny: Float) = Offset(left + drawW * nx, top + drawH * ny)
 
-            val holoCyan = Color(0xFF33E8FF)
-            val holoRose = Color(0xFFFF6E9C)
-            val holoGold = Color(0xFFFFD36E)
+            val (effectPrimary, effectSecondary) = resolveReactorEffectColors(reactorEffect, spectrumPhase)
+            val holoCyan = effectPrimary
+            val holoRose = if (reactorEffect == GirlfriendReactorEffect.FIRE_BLAZE) Color(0xFFFF6D00) else Color(0xFFFF6E9C)
+            val holoGold = effectSecondary
 
-            // 1. Subtle radial-only back-aura behind her bust (zero rectangular edges)
+            // 1. Subtle radial-only back-aura behind her bust synced to active chest effect (zero rectangular edges)
             val auraCenter = px(0.50f, 0.46f)
             val auraIntensity = if (isSpeaking) 0.22f + smoothMouth * 0.14f else if (isListening) 0.20f else 0.14f
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        holoCyan.copy(alpha = auraIntensity),
-                        holoRose.copy(alpha = auraIntensity * 0.40f),
+                        effectPrimary.copy(alpha = auraIntensity),
+                        effectSecondary.copy(alpha = auraIntensity * 0.42f),
                         Color.Transparent
                     ),
                     center = auraCenter,
@@ -544,24 +557,20 @@ fun HolographicGirlfriendAvatar(
                 windPhase = windPhase
             )
 
-            // 8. Voice-Reactive Glowing Blue Triangular Chest Arc Reactor at (0.605, 0.668)
+            // 8. Conversation-Reactive Triangular Chest Arc Reactor at (0.605, 0.668):
+            //    10-color free spectrum, love hearts (🥰😍😘💕💞❤️), angry fireballs (🔥),
+            //    sweet petals & starlight (🌸✨), soothing aurora, focus lightning, galaxy & confetti!
             val reactorCenter = px(0.605f, 0.668f)
-            val pulseBoost = if (isSpeaking) smoothMouth * 0.55f else sin(windPhase) * 0.12f
-            val coreRadius = drawW * (0.145f + pulseBoost * 0.065f)
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        Color.White.copy(alpha = (0.52f + pulseBoost * 0.32f).coerceIn(0f, 0.92f)),
-                        holoCyan.copy(alpha = (0.48f + pulseBoost * 0.30f).coerceIn(0f, 0.85f)),
-                        Color(0xFF0091EA).copy(alpha = 0.22f),
-                        Color.Transparent
-                    ),
-                    center = reactorCenter,
-                    radius = coreRadius
-                ),
-                radius = coreRadius,
-                center = reactorCenter,
-                blendMode = BlendMode.Screen
+            drawGirlfriendChestReactorEffect(
+                effect = reactorEffect,
+                reactorCenter = reactorCenter,
+                drawW = drawW,
+                drawH = drawH,
+                spectrumPhase = spectrumPhase,
+                particlePhase = particlePhase,
+                windPhase = windPhase,
+                smoothMouth = smoothMouth,
+                isSpeaking = isSpeaking
             )
 
             // 9. Rising Holographic Stardust & Voice Spark Particles floating organically around her

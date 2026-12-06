@@ -721,6 +721,7 @@ fun HudHomeScreen(
                                                 visemeLevel = hudState.visemeLevel,
                                                 visemeShape = hudState.visemeShape,
                                                 detectedMood = hudState.moodSensor.detectedMood,
+                                                reactorEffect = hudState.girlfriendReactorEffect,
                                                 modifier = Modifier
                                                     .fillMaxWidth()
                                                     .height(366.dp)
@@ -755,6 +756,7 @@ fun HudHomeScreen(
                                                     visemeLevel = hudState.visemeLevel,
                                                     visemeShape = hudState.visemeShape,
                                                     detectedMood = hudState.moodSensor.detectedMood,
+                                                    reactorEffect = hudState.girlfriendReactorEffect,
                                                     modifier = Modifier
                                                         .fillMaxWidth()
                                                         .height(294.dp)

@@ -63,6 +63,9 @@ class VoiceEngine(
 
     private var currentSettings = AssistantSettings()
     private var handsFreeActive = false
+    private var pilotContinuousMode = false
+    private var pilotPausedForTask = false
+    private var pilotRearmRunnable: Runnable? = null
     private var waitingForWakeCommand = false
     private var speakJob: Job? = null
     private var visemeJob: Job? = null
@@ -179,11 +182,17 @@ class VoiceEngine(
         }
         stopVisemePulse()
         _voiceState.value = if (handsFreeActive) VoiceState.WAKE_STANDBY else VoiceState.IDLE
+        if (pilotContinuousMode && !pilotPausedForTask) {
+            schedulePilotRearm(180L)
+        }
     }
 
     private fun onSpeechCompleted() {
         stopVisemePulse()
         _voiceState.value = VoiceState.IDLE
+        if (pilotContinuousMode && !pilotPausedForTask) {
+            schedulePilotRearm(140L)
+        }
     }
 
     fun startOneShotListening(silentMode: Boolean = true) {
@@ -191,6 +200,81 @@ class VoiceEngine(
         waitingForWakeCommand = false
         mainHandler.post {
             startRecognitionInternal(forWakeWord = false, silentMode = silentMode)
+        }
+    }
+
+    /**
+     * Enables/disables invisible ultra-fast continuous listening for Stealth Hands-Free Pilot Mode.
+     * Automatically re-arms silently after timeouts or command execution with zero floating UI bar.
+     */
+    fun setPilotContinuousMode(enabled: Boolean) {
+        pilotContinuousMode = enabled
+        pilotPausedForTask = false
+        cancelPilotRearm()
+        if (enabled) {
+            if (_voiceState.value != VoiceState.SPEAKING) {
+                schedulePilotRearm(100L)
+            }
+        } else {
+            stopListening()
+        }
+    }
+
+    /**
+     * Temporarily pauses the continuous Pilot microphone while an in-app multi-step task is running,
+     * then resumes listening within 120ms as soon as the task completes.
+     */
+    fun setPilotTaskBusy(busy: Boolean) {
+        pilotPausedForTask = busy
+        if (busy) {
+            cancelPilotRearm()
+            stopRecognizerOnly()
+        } else if (pilotContinuousMode && _voiceState.value != VoiceState.SPEAKING) {
+            schedulePilotRearm(120L)
+        }
+    }
+
+    fun triggerInstantPilotRearm(delayMs: Long = 140L) {
+        if (pilotContinuousMode && !pilotPausedForTask && _voiceState.value != VoiceState.SPEAKING) {
+            schedulePilotRearm(delayMs)
+        }
+    }
+
+    private fun cancelPilotRearm() {
+        pilotRearmRunnable?.let { mainHandler.removeCallbacks(it) }
+        pilotRearmRunnable = null
+    }
+
+    private fun schedulePilotRearm(delayMs: Long) {
+        cancelPilotRearm()
+        if (!pilotContinuousMode || pilotPausedForTask) return
+        val r = Runnable {
+            pilotRearmRunnable = null
+            if (pilotContinuousMode && !pilotPausedForTask &&
+                _voiceState.value != VoiceState.SPEAKING &&
+                _voiceState.value != VoiceState.LISTENING
+            ) {
+                startRecognitionInternal(forWakeWord = false, silentMode = true)
+            }
+        }
+        pilotRearmRunnable = r
+        mainHandler.postDelayed(r, delayMs)
+    }
+
+    private fun stopRecognizerOnly() {
+        mainHandler.post {
+            try {
+                speechRecognizer?.stopListening()
+                speechRecognizer?.cancel()
+            } catch (e: Exception) {
+                Log.w(TAG, "Error pausing SpeechRecognizer", e)
+            }
+            scheduleRestoreBeepStreams(delayMs = 200L)
+            _audioLevel.value = 0f
+            _partialTranscript.value = ""
+            if (_voiceState.value == VoiceState.LISTENING || _voiceState.value == VoiceState.WAKE_STANDBY) {
+                _voiceState.value = VoiceState.IDLE
+            }
         }
     }
 
@@ -203,6 +287,7 @@ class VoiceEngine(
     fun stopListening() {
         handsFreeActive = false
         waitingForWakeCommand = false
+        cancelPilotRearm()
         mainHandler.post {
             try {
                 speechRecognizer?.stopListening()
@@ -336,6 +421,20 @@ class VoiceEngine(
                                     { if (handsFreeActive && _voiceState.value != VoiceState.SPEAKING) startRecognitionInternal(true, true) },
                                     if (isBenign) 500L else 1400L
                                 )
+                            } else if (pilotContinuousMode && !pilotPausedForTask) {
+                                _voiceState.value = VoiceState.IDLE
+                                if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                                    pilotContinuousMode = false
+                                    onVoiceError(mapSpeechError(error))
+                                } else {
+                                    val retryDelay = when {
+                                        isBenign -> 150L
+                                        error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 450L
+                                        error == SpeechRecognizer.ERROR_CLIENT -> 220L
+                                        else -> 650L
+                                    }
+                                    schedulePilotRearm(retryDelay)
+                                }
                             } else {
                                 _voiceState.value = VoiceState.IDLE
                                 if (!isBenign && error != SpeechRecognizer.ERROR_CLIENT) {
@@ -364,6 +463,9 @@ class VoiceEngine(
                             if (spoken.isBlank()) {
                                 if (handsFreeActive) {
                                     mainHandler.postDelayed({ startRecognitionInternal(true, true) }, 450L)
+                                } else if (pilotContinuousMode && !pilotPausedForTask) {
+                                    _voiceState.value = VoiceState.IDLE
+                                    schedulePilotRearm(140L)
                                 } else {
                                     _voiceState.value = VoiceState.IDLE
                                 }
@@ -405,6 +507,12 @@ class VoiceEngine(
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, localeTag)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                if (pilotContinuousMode) {
+                    // Ultra-fast end-of-speech detection so execution begins the moment user finishes speaking
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 550L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 400L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 200L)
+                }
             }
             speechRecognizer?.startListening(intent)
             // Absolute safety restore in case OEM recognizer never delivers a callback
@@ -415,7 +523,11 @@ class VoiceEngine(
             restoreAllBeepStreamsNow()
             Log.e(TAG, "SpeechRecognizer start failed", e)
             _voiceState.value = VoiceState.IDLE
-            onVoiceError("Could not start microphone listener: ${e.localizedMessage ?: "Unknown error"}")
+            if (pilotContinuousMode && !pilotPausedForTask) {
+                schedulePilotRearm(700L)
+            } else {
+                onVoiceError("Could not start microphone listener: ${e.localizedMessage ?: "Unknown error"}")
+            }
         }
     }
 
@@ -424,6 +536,10 @@ class VoiceEngine(
             waitingForWakeCommand = false
             _voiceState.value = if (handsFreeActive) VoiceState.WAKE_STANDBY else VoiceState.IDLE
             onCommandRecognized(spoken)
+            if (pilotContinuousMode && !pilotPausedForTask) {
+                // Re-arm quickly if command executed silently without starting TTS or a busy task
+                schedulePilotRearm(260L)
+            }
             return
         }
 
@@ -468,6 +584,11 @@ class VoiceEngine(
         if (cleanText.isBlank()) return
 
         _currentSpokenText.value = cleanText
+        if (pilotContinuousMode) {
+            // Pause continuous mic cleanly while speaking so JARVIS never hears its own TTS output
+            cancelPilotRearm()
+            stopRecognizerOnly()
+        }
         stopPlaybackResourcesOnly()
         val settingsSnapshot = currentSettings
 
@@ -972,6 +1093,9 @@ class VoiceEngine(
     }
 
     fun release() {
+        pilotContinuousMode = false
+        pilotPausedForTask = false
+        cancelPilotRearm()
         stopListening()
         restoreAllBeepStreamsNow()
         stopSpeaking()

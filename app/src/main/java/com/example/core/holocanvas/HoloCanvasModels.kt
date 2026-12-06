@@ -7,7 +7,8 @@ enum class HoloCanvasMode {
     FORMULA_BOARD,
     HOLO_IMAGE,
     MOTION_STORYBOARD,
-    LIVE_CAMERA_SCAN
+    LIVE_CAMERA_SCAN,
+    YOUTUBE_PLAYER
 }
 
 enum class HoloCameraFacing {
@@ -75,6 +76,23 @@ data class HoloEntityDetails(
     val fromLiveCamera: Boolean = false
 )
 
+data class HoloYouTubeVideoItem(
+    val videoId: String,
+    val title: String,
+    val channelName: String = "",
+    val durationText: String = "",
+    val viewsText: String = "",
+    val thumbnailUrl: String = "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+)
+
+data class HoloYouTubeSession(
+    val query: String,
+    val videoId: String? = null,
+    val title: String = "",
+    val watchUrl: String,
+    val feedItems: List<HoloYouTubeVideoItem> = emptyList()
+)
+
 data class HoloCanvasUiState(
     val isOpen: Boolean = false,
     val mode: HoloCanvasMode = HoloCanvasMode.HOLO_IMAGE,
@@ -86,6 +104,7 @@ data class HoloCanvasUiState(
     val formulaBoard: HoloFormulaBoard? = null,
     val frames: List<HoloStoryboardFrame> = emptyList(),
     val entityDetails: HoloEntityDetails? = null,
+    val youtubeSession: HoloYouTubeSession? = null,
     val isDetailsExpanded: Boolean = true,
     val isArCameraEnabled: Boolean = false,
     val cameraFacing: HoloCameraFacing = HoloCameraFacing.BACK,
@@ -111,4 +130,5 @@ sealed interface HoloIntent {
     ) : HoloIntent
     data class SwitchCameraFacing(val facing: HoloCameraFacing) : HoloIntent
     data class DetectCameraNow(val userQuestion: String) : HoloIntent
+    data class PlayYouTubeInCanvas(val query: String) : HoloIntent
 }

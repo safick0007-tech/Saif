@@ -229,6 +229,7 @@ fun HudHomeScreen(
     onCloseHoloCanvas: () -> Unit = {},
     onSubmitHoloPrompt: (String) -> Unit = {},
     onHoloSilentVoiceClick: () -> Unit = {},
+    ytStudioUnreadCount: Int = 0,
     onNavigateTab: (JarvisTab) -> Unit,
     onOpenVisionTab: () -> Unit,
     onDismissBanner: () -> Unit
@@ -372,10 +373,15 @@ fun HudHomeScreen(
             .padding(horizontal = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
+        val isHoloYouTubeMode = hudState.holoCanvas.isOpen &&
+            hudState.holoCanvas.mode == com.example.core.holocanvas.HoloCanvasMode.YOUTUBE_PLAYER
+        var isYouTubeWebViewTouching by remember(isHoloYouTubeMode) { mutableStateOf(false) }
+
         LazyColumn(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),
+            userScrollEnabled = !isYouTubeWebViewTouching,
             contentPadding = PaddingValues(bottom = 12.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
             horizontalAlignment = Alignment.CenterHorizontally
@@ -641,6 +647,26 @@ fun HudHomeScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
+                                Box {
+                                    HudMiniToggleIconButton(
+                                        icon = Icons.Default.PlayArrow,
+                                        isActive = ytStudioUnreadCount > 0,
+                                        accentColor = Color(0xFFFF2B4A),
+                                        contentDescription = "Open YouTube Viral Studio",
+                                        testTagName = "yt_studio_home_shortcut",
+                                        onClick = { onNavigateTab(JarvisTab.STUDIO) }
+                                    )
+                                    if (ytStudioUnreadCount > 0) {
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.TopEnd)
+                                                .padding(top = 4.dp, end = 4.dp)
+                                                .size(10.dp)
+                                                .clip(CircleShape)
+                                                .background(Color(0xFFFF2B4A))
+                                        )
+                                    }
+                                }
                                 HudMiniToggleIconButton(
                                     icon = Icons.Default.Favorite,
                                     isActive = gfActive,
@@ -672,6 +698,7 @@ fun HudHomeScreen(
 
                         // Main Holographic Stage — Smooth Holographic Morph: Arc Reactor / 3D Face / Girlfriend Hologram <-> Inline Holo-Canvas
                         val stageHeight = when {
+                            isHoloYouTubeMode -> 560.dp
                             hudState.holoCanvas.isOpen -> 485.dp
                             gfActive && settings.avatarFullFocus -> 392.dp
                             gfActive && settings.avatarMode -> 454.dp
@@ -707,6 +734,7 @@ fun HudHomeScreen(
                                     onShareProjection = onShareHoloProjection,
                                     onClearMedia = onClearHoloMedia,
                                     onClose = onCloseHoloCanvas,
+                                    onYouTubeTouchActiveChanged = { isYouTubeWebViewTouching = it },
                                     modifier = Modifier.fillMaxSize()
                                 )
                             } else {

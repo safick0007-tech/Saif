@@ -16,6 +16,9 @@ class JarvisRepository(
     val plugins: Flow<List<PluginCommandEntity>> = db.pluginDao().observePlugins()
     val actionLogs: Flow<List<ActionLogEntity>> = db.actionLogDao().observeLogs()
     val scheduledPhotoJobs: Flow<List<ScheduledPhotoJobEntity>> = db.scheduledPhotoDao().observeJobs()
+    val ytViralMessages: Flow<List<YouTubeViralMessageEntity>> = db.youTubeStudioDao().observeViralMessages()
+    val ytUnreadViralCount: Flow<Int> = db.youTubeStudioDao().observeUnreadViralCount()
+    val ytScheduledUploads: Flow<List<YouTubeScheduledUploadEntity>> = db.youTubeStudioDao().observeScheduledUploads()
     val settings: Flow<AssistantSettings> = preferences.settingsFlow
 
     suspend fun ensureStarterData() {
@@ -230,6 +233,30 @@ class JarvisRepository(
         db.scheduledPhotoDao().deleteJobById(id)
         logAction("scheduler/photo_sender", "Removed scheduled photo job #$id")
     }
+
+    suspend fun insertYouTubeViralMessage(message: YouTubeViralMessageEntity): Long =
+        db.youTubeStudioDao().insertViralMessage(message)
+
+    suspend fun markYouTubeMessageRead(id: Long) =
+        db.youTubeStudioDao().markMessageRead(id)
+
+    suspend fun markAllYouTubeMessagesRead() =
+        db.youTubeStudioDao().markAllMessagesRead()
+
+    suspend fun deleteYouTubeViralMessage(id: Long) =
+        db.youTubeStudioDao().deleteViralMessageById(id)
+
+    suspend fun insertYouTubeScheduledUpload(upload: YouTubeScheduledUploadEntity): Long {
+        val id = db.youTubeStudioDao().insertScheduledUpload(upload)
+        logAction("yt_studio/scheduler", "Scheduled YouTube upload: ${upload.title}")
+        return id
+    }
+
+    suspend fun updateYouTubeUploadStatus(id: Long, status: String) =
+        db.youTubeStudioDao().updateUploadStatus(id, status)
+
+    suspend fun deleteYouTubeScheduledUpload(id: Long) =
+        db.youTubeStudioDao().deleteScheduledUploadById(id)
 
     suspend fun saveRoutine(routine: RoutineEntity): Long {
         val id = db.routineDao().insertRoutine(routine)

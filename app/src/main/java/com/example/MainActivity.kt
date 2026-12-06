@@ -29,13 +29,17 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Memory
+import androidx.compose.material.icons.outlined.PlayCircle
 import androidx.compose.material.icons.outlined.Psychology
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -77,19 +81,27 @@ import com.example.ui.screens.AgentsScreen
 import com.example.ui.screens.ControlDashboardScreen
 import com.example.ui.screens.HudHomeScreen
 import com.example.ui.screens.VaultScreen
+import com.example.core.ytstudio.EXTRA_OPEN_YT_STUDIO
+import com.example.core.ytstudio.EXTRA_YT_STUDIO_SUBTAB
+import com.example.core.ytstudio.StudioSubTab
+import com.example.ui.screens.YouTubeViralStudioScreen
 import com.example.ui.theme.JarvisThemeModel
 import com.example.ui.theme.LocalJarvisPalette
 import com.example.ui.theme.MarkLviiTheme
 import com.example.viewmodel.AgentSubTab
 import com.example.viewmodel.JarvisTab
 import com.example.viewmodel.JarvisViewModel
+import com.example.viewmodel.YouTubeStudioViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import androidx.compose.ui.unit.sp
 
 class MainActivity : ComponentActivity() {
     private val _pendingWakeEvent = MutableStateFlow<WakeWordEvent?>(null)
     private val pendingWakeEvent: StateFlow<WakeWordEvent?> = _pendingWakeEvent.asStateFlow()
+    private val _pendingOpenStudioSubTab = MutableStateFlow<StudioSubTab?>(null)
+    private val pendingOpenStudioSubTab: StateFlow<StudioSubTab?> = _pendingOpenStudioSubTab.asStateFlow()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -128,7 +140,9 @@ class MainActivity : ComponentActivity() {
         setContent {
             MarkLviiApp(
                 pendingWakeEvent = pendingWakeEvent,
-                onConsumeWakeEvent = { _pendingWakeEvent.value = null }
+                onConsumeWakeEvent = { _pendingWakeEvent.value = null },
+                pendingOpenStudioSubTab = pendingOpenStudioSubTab,
+                onConsumeOpenStudio = { _pendingOpenStudioSubTab.value = null }
             )
         }
     }
@@ -146,6 +160,13 @@ class MainActivity : ComponentActivity() {
             intent.removeExtra(JarvisWakeWordService.EXTRA_WAKE_TRAILING_TEXT)
             _pendingWakeEvent.value = WakeWordEvent(trailingCommand = trailing)
         }
+        if (intent?.getBooleanExtra(EXTRA_OPEN_YT_STUDIO, false) == true) {
+            val subRaw = intent.getStringExtra(EXTRA_YT_STUDIO_SUBTAB).orEmpty()
+            val sub = runCatching { StudioSubTab.valueOf(subRaw) }.getOrDefault(StudioSubTab.INBOX)
+            intent.removeExtra(EXTRA_OPEN_YT_STUDIO)
+            intent.removeExtra(EXTRA_YT_STUDIO_SUBTAB)
+            _pendingOpenStudioSubTab.value = sub
+        }
     }
 }
 
@@ -153,7 +174,10 @@ class MainActivity : ComponentActivity() {
 private fun MarkLviiApp(
     pendingWakeEvent: StateFlow<WakeWordEvent?>,
     onConsumeWakeEvent: () -> Unit,
-    viewModel: JarvisViewModel = viewModel()
+    pendingOpenStudioSubTab: StateFlow<StudioSubTab?>,
+    onConsumeOpenStudio: () -> Unit,
+    viewModel: JarvisViewModel = viewModel(),
+    studioViewModel: YouTubeStudioViewModel = viewModel()
 ) {
     val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
     val selectedAgentSubTab by viewModel.selectedAgentSubTab.collectAsStateWithLifecycle()
@@ -179,6 +203,41 @@ private fun MarkLviiApp(
     val notificationReaderState by viewModel.notificationReaderState.collectAsStateWithLifecycle()
     val scheduledPhotoJobs by viewModel.scheduledPhotoJobs.collectAsStateWithLifecycle()
     val geminiKeyVerifyState by viewModel.geminiKeyVerifyState.collectAsStateWithLifecycle()
+    val studioVoiceDirective by viewModel.studioVoiceDirective.collectAsStateWithLifecycle()
+    val studioUiState by studioViewModel.uiState.collectAsStateWithLifecycle()
+    val studioViralMessages by studioViewModel.viralMessages.collectAsStateWithLifecycle()
+    val studioUnreadCount by studioViewModel.unreadViralCount.collectAsStateWithLifecycle()
+    val studioScheduledUploads by studioViewModel.scheduledUploads.collectAsStateWithLifecycle()
+    val openStudioSubTabEvent by pendingOpenStudioSubTab.collectAsStateWithLifecycle()
+
+    LaunchedEffect(openStudioSubTabEvent) {
+        val targetSub = openStudioSubTabEvent ?: return@LaunchedEffect
+        onConsumeOpenStudio()
+        viewModel.selectTab(JarvisTab.STUDIO)
+        studioViewModel.selectSubTab(targetSub)
+    }
+
+    LaunchedEffect(studioVoiceDirective) {
+        val dir = studioVoiceDirective ?: return@LaunchedEffect
+        viewModel.consumeStudioVoiceDirective()
+        studioViewModel.selectSubTab(dir.subTab)
+        if (dir.autoTriggerAction) {
+            when (dir.subTab) {
+                StudioSubTab.INBOX -> studioViewModel.scanLiveViralTrends(
+                    isAutoRadar = false,
+                    speakCallback = { viewModel.speakText(it) }
+                )
+                StudioSubTab.AI_PROMPT -> studioViewModel.generateAtoZBlueprint(
+                    topicOverride = dir.topic.takeIf { it.isNotBlank() },
+                    speakCallback = { viewModel.speakText(it) }
+                )
+                StudioSubTab.CHANNEL_KIT -> studioViewModel.generateChannelKit(
+                    speakCallback = { viewModel.speakText(it) }
+                )
+                else -> Unit
+            }
+        }
+    }
 
     // Automatic runtime READ_CONTACTS request when user issues a WhatsApp command before granting Contacts
     val contactsPermissionLauncher = rememberLauncherForActivityResult(
@@ -302,21 +361,42 @@ private fun MarkLviiApp(
                                         selected = selected,
                                         onClick = { viewModel.selectTab(tab) },
                                         icon = {
-                                            Icon(
-                                                imageVector = tabIcon(tab, selected),
-                                                contentDescription = tab.title
-                                            )
+                                            if (tab == JarvisTab.STUDIO && studioUnreadCount > 0) {
+                                                BadgedBox(
+                                                    badge = {
+                                                        Badge(containerColor = Color(0xFFFF2B4A)) {
+                                                            Text(
+                                                                text = if (studioUnreadCount > 9) "9+" else "$studioUnreadCount",
+                                                                color = Color.White,
+                                                                fontSize = 9.sp
+                                                            )
+                                                        }
+                                                    }
+                                                ) {
+                                                    Icon(
+                                                        imageVector = tabIcon(tab, selected),
+                                                        contentDescription = tab.title
+                                                    )
+                                                }
+                                            } else {
+                                                Icon(
+                                                    imageVector = tabIcon(tab, selected),
+                                                    contentDescription = tab.title
+                                                )
+                                            }
                                         },
                                         label = {
                                             Text(
                                                 text = tab.title,
-                                                style = MaterialTheme.typography.labelSmall
+                                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                                maxLines = 1,
+                                                softWrap = false
                                             )
                                         },
                                         colors = NavigationBarItemDefaults.colors(
-                                            selectedIconColor = palette.primaryBright,
-                                            selectedTextColor = palette.primary,
-                                            indicatorColor = palette.primary.copy(alpha = 0.18f),
+                                            selectedIconColor = if (tab == JarvisTab.STUDIO) Color(0xFFFF4D67) else palette.primaryBright,
+                                            selectedTextColor = if (tab == JarvisTab.STUDIO) Color(0xFFFF4D67) else palette.primary,
+                                            indicatorColor = if (tab == JarvisTab.STUDIO) Color(0x33FF2B4A) else palette.primary.copy(alpha = 0.18f),
                                             unselectedIconColor = palette.textMuted,
                                             unselectedTextColor = palette.textMuted
                                         ),
@@ -345,18 +425,37 @@ private fun MarkLviiApp(
                                         selected = selected,
                                         onClick = { viewModel.selectTab(tab) },
                                         icon = {
-                                            Icon(
-                                                imageVector = tabIcon(tab, selected),
-                                                contentDescription = tab.title
-                                            )
+                                            if (tab == JarvisTab.STUDIO && studioUnreadCount > 0) {
+                                                BadgedBox(
+                                                    badge = {
+                                                        Badge(containerColor = Color(0xFFFF2B4A)) {
+                                                            Text(
+                                                                text = if (studioUnreadCount > 9) "9+" else "$studioUnreadCount",
+                                                                color = Color.White,
+                                                                fontSize = 9.sp
+                                                            )
+                                                        }
+                                                    }
+                                                ) {
+                                                    Icon(
+                                                        imageVector = tabIcon(tab, selected),
+                                                        contentDescription = tab.title
+                                                    )
+                                                }
+                                            } else {
+                                                Icon(
+                                                    imageVector = tabIcon(tab, selected),
+                                                    contentDescription = tab.title
+                                                )
+                                            }
                                         },
                                         label = {
                                             Text(tab.title, style = MaterialTheme.typography.labelSmall)
                                         },
                                         colors = NavigationRailItemDefaults.colors(
-                                            selectedIconColor = palette.primaryBright,
-                                            selectedTextColor = palette.primary,
-                                            indicatorColor = palette.primary.copy(alpha = 0.20f),
+                                            selectedIconColor = if (tab == JarvisTab.STUDIO) Color(0xFFFF4D67) else palette.primaryBright,
+                                            selectedTextColor = if (tab == JarvisTab.STUDIO) Color(0xFFFF4D67) else palette.primary,
+                                            indicatorColor = if (tab == JarvisTab.STUDIO) Color(0x33FF2B4A) else palette.primary.copy(alpha = 0.20f),
                                             unselectedIconColor = palette.textMuted,
                                             unselectedTextColor = palette.textMuted
                                         ),
@@ -451,12 +550,81 @@ private fun MarkLviiApp(
                                 onCloseHoloCanvas = { viewModel.closeHoloCanvas() },
                                 onSubmitHoloPrompt = { viewModel.submitHoloCanvasPrompt(it) },
                                 onHoloSilentVoiceClick = { viewModel.toggleHoloCanvasSilentVoice() },
+                                ytStudioUnreadCount = studioUnreadCount,
                                 onNavigateTab = { viewModel.selectTab(it) },
                                 onOpenVisionTab = {
                                     viewModel.selectAgentSubTab(AgentSubTab.VISION)
                                     viewModel.selectTab(JarvisTab.AGENTS)
                                 },
                                 onDismissBanner = { viewModel.dismissBanner() }
+                            )
+
+                            JarvisTab.STUDIO -> YouTubeViralStudioScreen(
+                                uiState = studioUiState,
+                                viralMessages = studioViralMessages,
+                                unreadCount = studioUnreadCount,
+                                scheduledUploads = studioScheduledUploads,
+                                isAccessibilityReady = accessibilityState.isServiceConnected,
+                                onSelectSubTab = { studioViewModel.selectSubTab(it) },
+                                onDismissBanner = { studioViewModel.dismissBanner() },
+                                onSaveProfile = { ch, niche, fmt, auto, hrs ->
+                                    studioViewModel.saveChannelProfile(ch, niche, fmt, auto, hrs)
+                                },
+                                onScanLiveViralTrends = {
+                                    studioViewModel.scanLiveViralTrends(
+                                        isAutoRadar = false,
+                                        speakCallback = { viewModel.speakText(it) }
+                                    )
+                                },
+                                onUpdateBlueprintInput = { t, f -> studioViewModel.updateBlueprintInput(t, f) },
+                                onGenerateBlueprint = { t, f ->
+                                    studioViewModel.generateAtoZBlueprint(
+                                        topicOverride = t,
+                                        formatOverride = f,
+                                        speakCallback = { viewModel.speakText(it) }
+                                    )
+                                },
+                                onOpenBlueprintFromInbox = { studioViewModel.openBlueprintFromInbox(it) },
+                                onDeleteInboxMessage = { studioViewModel.deleteMessage(it) },
+                                onVideoPickedForCritic = { studioViewModel.onVideoPickedForCritic(it) },
+                                onUpdateVideoGoalNote = { studioViewModel.updateVideoGoalNote(it) },
+                                onAnalyzePickedVideo = {
+                                    studioViewModel.analyzePickedVideo(
+                                        speakCallback = { viewModel.speakText(it) }
+                                    )
+                                },
+                                onTransferBlueprintToScheduler = { studioViewModel.transferBlueprintToScheduler(it) },
+                                onTransferVideoReportToScheduler = {
+                                    studioUiState.activeVideoReport?.let {
+                                        studioViewModel.transferVideoReportToScheduler(it)
+                                    }
+                                },
+                                onVideoPickedForScheduler = { studioViewModel.onVideoPickedForScheduler(it) },
+                                onUpdateSchedulerDraft = { studioViewModel.updateSchedulerDraft(it) },
+                                onSelectPeakSlot = { studioViewModel.selectPeakSlot(it) },
+                                onSaveScheduledPlan = {
+                                    studioViewModel.saveScheduledVideoPlan(
+                                        speakCallback = { viewModel.speakText(it) }
+                                    )
+                                },
+                                onSendToYouTubeUpload = { studioViewModel.sendDraftToYouTubeUpload(it) },
+                                onDeleteScheduledUpload = { studioViewModel.deleteScheduledUpload(it) },
+                                onUpdateChannelNiche = { studioViewModel.updateChannelNicheInput(it) },
+                                onGenerateChannelKit = {
+                                    studioViewModel.generateChannelKit(
+                                        speakCallback = { viewModel.speakText(it) }
+                                    )
+                                },
+                                onLaunchGuidedChannelCreation = { studioViewModel.launchGuidedChannelCreation() },
+                                onStartHandsFreeStudioPilot = { goal ->
+                                    viewModel.startInAppTaskAgent(
+                                        appQuery = "YouTube",
+                                        goal = goal,
+                                        speakResult = true
+                                    )
+                                },
+                                onOpenAccessibilitySettings = { viewModel.openAccessibilitySettings() },
+                                onSpeakText = { viewModel.speakText(it) }
                             )
 
                             JarvisTab.AGENTS -> AgentsScreen(
@@ -640,6 +808,7 @@ private fun MarkLviiApp(
 
 private fun tabIcon(tab: JarvisTab, selected: Boolean): ImageVector = when (tab) {
     JarvisTab.HUD -> if (selected) Icons.Filled.Home else Icons.Outlined.Home
+    JarvisTab.STUDIO -> if (selected) Icons.Filled.PlayCircle else Icons.Outlined.PlayCircle
     JarvisTab.AGENTS -> if (selected) Icons.Filled.Psychology else Icons.Outlined.Psychology
     JarvisTab.ACTIONS -> if (selected) Icons.Filled.Bolt else Icons.Outlined.Bolt
     JarvisTab.VAULT -> if (selected) Icons.Filled.Memory else Icons.Outlined.Memory

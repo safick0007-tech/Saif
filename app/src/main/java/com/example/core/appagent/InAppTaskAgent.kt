@@ -211,7 +211,7 @@ class InAppTaskAgent(
                 onProgress(fail)
                 return@withContext fail
             }
-            delay(1_900L)
+            delay(1_000L)
         } else {
             val fgPkg = JarvisAccessibilityBridge.getForegroundPackageName()
             val matchedFg = installed.firstOrNull { it.packageName.equals(fgPkg, ignoreCase = true) }
@@ -347,6 +347,16 @@ class InAppTaskAgent(
         val appLabel = installed.firstOrNull { it.packageName.equals(fgPkg, ignoreCase = true) }?.label
             ?: fgPkg.substringAfterLast('.').ifBlank { "বর্তমান অ্যাপ" }
 
+        // ZERO-LATENCY LOCAL FAST-PATH: executes direct gestures, send, type+send, play video, and visible label taps in <100ms!
+        tryInstantLocalAction(
+            goal = goal,
+            appLabel = appLabel,
+            keepHandsFreeBanner = keepHandsFreeBanner
+        )?.let { instantResult ->
+            onProgress(instantResult)
+            return@withContext instantResult
+        }
+
         executeAgentLoop(
             initialAppLabel = appLabel,
             goal = goal,
@@ -358,6 +368,202 @@ class InAppTaskAgent(
             stopHandler = stopHandler,
             onProgress = onProgress
         )
+    }
+
+    /**
+     * Executes common single-step hands-free Pilot actions directly on the live Accessibility tree
+     * with ZERO network/LLM latency (<100ms), while strictly enforcing AccessibilitySafetyShield.
+     */
+    private suspend fun tryInstantLocalAction(
+        goal: String,
+        appLabel: String,
+        keepHandsFreeBanner: Boolean
+    ): InAppAgentUiState? {
+        val text = goal.trim()
+        val lower = text.lowercase(Locale.ROOT)
+
+        fun instantDone(summary: String, stepNote: String): InAppAgentUiState = InAppAgentUiState(
+            isRunning = false,
+            isHandsFreePilotActive = keepHandsFreeBanner,
+            targetAppLabel = appLabel,
+            goal = text,
+            currentStep = 1,
+            stepHistory = listOf(stepNote),
+            completedSummary = summary
+        )
+
+        // 1. Instant directional scroll / swipe / global nav
+        when {
+            lower.contains("scroll down") || lower.contains("swipe up") ||
+                text.contains("নিচের থেকে উপরে") || text.contains("নিচে থেকে উপরে") ||
+                text.contains("উপরের দিকে টান") || text.contains("নিচে স্ক্রল") ||
+                text.contains("নিচে নামো") || text.contains("পরের ভিডিও") || text.contains("পরের রিল") -> {
+                val res = JarvisAccessibilityBridge.performGesture(SafeGestureDirection.SCROLL_DOWN)
+                if (res.success) return instantDone("নিচে স্ক্রল করা হয়েছে।", "তাৎক্ষণিক স্ক্রল ডাউন")
+            }
+            lower.contains("scroll up") || lower.contains("swipe down") ||
+                text.contains("উপরের থেকে নিচে") || text.contains("উপরে থেকে নিচে") ||
+                text.contains("নিচের দিকে টান") || text.contains("উপরে স্ক্রল") ||
+                text.contains("উপরে ওঠো") || text.contains("উপরে উঠো") || text.contains("আগের ভিডিও") -> {
+                val res = JarvisAccessibilityBridge.performGesture(SafeGestureDirection.SCROLL_UP)
+                if (res.success) return instantDone("উপরে স্ক্রল করা হয়েছে।", "তাৎক্ষণিক স্ক্রল আপ")
+            }
+            lower.contains("swipe left") || text.contains("ডান থেকে বামে") || text.contains("বামে টান") || text.contains("বামে সরা") -> {
+                val res = JarvisAccessibilityBridge.performGesture(SafeGestureDirection.SWIPE_LEFT)
+                if (res.success) return instantDone("বামে সরানো হয়েছে।", "তাৎক্ষণিক সোয়াইপ লেফট")
+            }
+            lower.contains("swipe right") || text.contains("বাম থেকে ডানে") || text.contains("ডানে টান") || text.contains("ডানে সরা") -> {
+                val res = JarvisAccessibilityBridge.performGesture(SafeGestureDirection.SWIPE_RIGHT)
+                if (res.success) return instantDone("ডানে সরানো হয়েছে।", "তাৎক্ষণিক সোয়াইপ রাইট")
+            }
+            lower == "back" || lower == "go back" || text.contains("পিছনে") || text.contains("পেছনে") || text.contains("ব্যাক") -> {
+                val res = JarvisAccessibilityBridge.performGlobalAction(SafeGlobalAction.BACK)
+                if (res.success) return instantDone("আগের স্ক্রিনে যাওয়া হয়েছে।", "তাৎক্ষণিক ব্যাক")
+            }
+            lower == "home" || lower == "go home" || text.contains("হোমে যাও") || text == "হোম" -> {
+                val res = JarvisAccessibilityBridge.performGlobalAction(SafeGlobalAction.HOME)
+                if (res.success) return instantDone("হোম স্ক্রিনে যাওয়া হয়েছে।", "তাৎক্ষণিক হোম")
+            }
+        }
+
+        // Capture live UI snapshot once for instant local typing / send / video-play / button tap
+        val snapshot = JarvisAccessibilityBridge.captureInteractiveScreenElements()
+        if (snapshot.blockedBySafetyShield) {
+            return InAppAgentUiState(
+                isRunning = false,
+                isHandsFreePilotActive = keepHandsFreeBanner,
+                targetAppLabel = appLabel,
+                goal = text,
+                errorMessage = "সেফটি শিল্ড সুরক্ষা: সংবেদনশীল বা ব্যাংকিং স্ক্রিনে জার্ভিস নিরাপদে বিরতি নিয়েছে।"
+            )
+        }
+        if (!snapshot.success || snapshot.elements.isEmpty()) return null
+
+        // 2. Instant Type (+ optional Auto-Send) into visible text field
+        val typeMatch = Regex(
+            "^(?:type|write|enter\\s+text|টাইপ\\s*করো|টাইপ\\s*কর|লেখো|লিখো|লিখে\\s*দাও|মেসেজ\\s*লেখো|মেসেজ\\s*লিখো)\\s+(.+)$",
+            RegexOption.IGNORE_CASE
+        ).find(text)
+        if (typeMatch != null) {
+            val rawBody = typeMatch.groupValues[1].trim()
+            val wantsSend = rawBody.contains("সেন্ড") ||
+                rawBody.contains("পাঠিয়ে দাও") ||
+                rawBody.contains("পাঠিয়ে দাও") ||
+                rawBody.endsWith("পাঠাও") ||
+                rawBody.lowercase(Locale.ROOT).endsWith(" and send") ||
+                rawBody.lowercase(Locale.ROOT).endsWith(" then send")
+            val cleanBody = rawBody
+                .replace(Regex("(?:\\s*(?:এবং|আর|করে)?\\s*(?:সেন্ড\\s*করো|সেন্ড\\s*কর|সেন্ড|পাঠিয়ে\\s*দাও|পাঠিয়ে\\s*দাও|পাঠাও)|\\s+(?:and|then)\\s+send)$", RegexOption.IGNORE_CASE), "")
+                .trim()
+            val editableNode = snapshot.elements.firstOrNull { it.editable }
+            if (editableNode != null && cleanBody.isNotBlank()) {
+                val typed = JarvisAccessibilityBridge.focusAndTypeAtElement(
+                    x = editableNode.centerX,
+                    y = editableNode.centerY,
+                    text = cleanBody,
+                    submitSearch = !wantsSend
+                )
+                if (typed.success) {
+                    if (wantsSend) {
+                        delay(180L)
+                        val refreshed = JarvisAccessibilityBridge.captureInteractiveScreenElements()
+                        val sendBtn = findSendButtonElement(refreshed.elements.ifEmpty { snapshot.elements })
+                        if (sendBtn != null && !isSensitiveElement(sendBtn.label)) {
+                            JarvisAccessibilityBridge.tapAtCoordinate(sendBtn.centerX, sendBtn.centerY)
+                            return instantDone("'$cleanBody' লিখে সেন্ড করা হয়েছে।", "তাৎক্ষণিক টাইপ ও সেন্ড: $cleanBody")
+                        }
+                    }
+                    return instantDone("'$cleanBody' লেখা হয়েছে।", "তাৎক্ষণিক টাইপ: $cleanBody")
+                }
+            }
+        }
+
+        // 3. Instant Send Button tap ("সেন্ড করো", "মেসেজ সেন্ড করো", "পাঠিয়ে দাও", "পাঠাও", "send")
+        val isSendRequest = lower == "send" || lower == "send it" || lower == "send message" ||
+            lower == "press send" || lower == "tap send" ||
+            text == "সেন্ড" || text == "সেন্ড করো" || text == "সেন্ড কর" ||
+            text == "মেসেজ সেন্ড করো" || text == "মেসেজ সেন্ড কর" ||
+            text == "মেসেজ পাঠাও" || text == "মেসেজ পাঠিয়ে দাও" || text == "মেসেজ পাঠিয়ে দাও" ||
+            text == "পাঠিয়ে দাও" || text == "পাঠিয়ে দাও" || text == "পাঠাও"
+        if (isSendRequest) {
+            val sendBtn = findSendButtonElement(snapshot.elements)
+            if (sendBtn != null && !isSensitiveElement(sendBtn.label)) {
+                JarvisAccessibilityBridge.tapAtCoordinate(sendBtn.centerX, sendBtn.centerY)
+                return instantDone("মেসেজ সেন্ড করা হয়েছে।", "তাৎক্ষণিক সেন্ড ট্যাপ: ${sendBtn.label}")
+            }
+        }
+
+        // 4. Instant Video Play / First or Second Video Tap ("ভিডিও প্লে করো", "ভিডিও পেলে করো", "প্রথম ভিডিও চালাও")
+        val isVideoPlayCmd = lower.contains("play video") || lower.contains("play this video") ||
+            lower.contains("play first video") || lower.contains("play the first video") ||
+            lower.contains("play second video") ||
+            text.contains("ভিডিও প্লে") || text.contains("ভিডিও পেলে") || text.contains("ভিডিও চালাও") ||
+            text.contains("ভিডিওটা চালাও") || text.contains("প্রথম ভিডিও") ||
+            text.contains("দ্বিতীয় ভিডিও") || text.contains("দ্বিতীয় ভিডিও") ||
+            text == "প্লে করো" || text == "পেলে করো"
+        if (isVideoPlayCmd) {
+            val pickSecond = lower.contains("second") || text.contains("দ্বিতীয়") || text.contains("দ্বিতীয়")
+            // First check for an explicit Play button on screen
+            val explicitPlay = if (!pickSecond) {
+                snapshot.elements.firstOrNull { el ->
+                    el.clickable && !isSensitiveElement(el.label) &&
+                        (el.label.equals("Play", true) || el.label.equals("Play video", true) ||
+                            el.label.contains("play video", true) || el.label.contains("প্লে", true))
+                }
+            } else null
+
+            val candidate = explicitPlay ?: run {
+                val contentCards = snapshot.elements
+                    .filter { el ->
+                        el.clickable && !el.editable && !isSensitiveElement(el.label) &&
+                            el.centerY in 260..1850 &&
+                            el.label.length >= 6 &&
+                            !el.label.equals("Search", true) &&
+                            !el.label.equals("Home", true) &&
+                            !el.label.equals("Shorts", true) &&
+                            !el.label.equals("Subscriptions", true)
+                    }
+                    .sortedBy { it.centerY }
+                if (pickSecond) contentCards.getOrNull(1) ?: contentCards.firstOrNull()
+                else contentCards.firstOrNull()
+            }
+
+            if (candidate != null) {
+                JarvisAccessibilityBridge.tapAtCoordinate(candidate.centerX, candidate.centerY)
+                return instantDone("ভিডিও চালু করা হয়েছে।", "তাৎক্ষণিক ভিডিও প্লে: ${candidate.label.take(40)}")
+            }
+        }
+
+        // 5. Instant Direct Visible Label Match ("<label> ক্লিক/ট্যাপ/খোলো")
+        val directLabel = Regex("^(?:tap|click|press|open|ট্যাপ|ক্লিক|খোলো)\\s+(?:on\\s+)?(.{2,40})$", RegexOption.IGNORE_CASE)
+            .find(text)?.groupValues?.getOrNull(1)?.trim()
+            ?: Regex("^(.{2,40}?)\\s+(?:বাটনে\\s+|অপশনে\\s+)?(?:ট্যাপ|ক্লিক|চাপো|খোলো)\\s*(?:করো|কর)?$")
+                .find(text)?.groupValues?.getOrNull(1)?.trim()
+        if (!directLabel.isNullOrBlank()) {
+            val targetEl = snapshot.elements.firstOrNull { el ->
+                el.clickable && !isSensitiveElement(el.label) &&
+                    el.label.contains(directLabel, ignoreCase = true)
+            }
+            if (targetEl != null) {
+                JarvisAccessibilityBridge.tapAtCoordinate(targetEl.centerX, targetEl.centerY)
+                return instantDone("'${targetEl.label}' ট্যাপ করা হয়েছে।", "তাৎক্ষণিক ট্যাপ: ${targetEl.label}")
+            }
+        }
+
+        return null
+    }
+
+    private fun findSendButtonElement(elements: List<ScreenUiElement>): ScreenUiElement? {
+        val sendKeywords = listOf("send", "পাঠান", "পাঠাও", "post", "reply", "submit")
+        return elements.firstOrNull { el ->
+            el.clickable && !el.editable && !isSensitiveElement(el.label) &&
+                sendKeywords.any { kw -> el.label.equals(kw, ignoreCase = true) }
+        } ?: elements.firstOrNull { el ->
+            el.clickable && !el.editable && !isSensitiveElement(el.label) &&
+                sendKeywords.any { kw -> el.label.contains(kw, ignoreCase = true) } &&
+                !el.label.contains("money", ignoreCase = true) &&
+                !el.label.contains("টাকা", ignoreCase = true)
+        }
     }
 
     suspend fun runTask(
@@ -461,8 +667,8 @@ class InAppTaskAgent(
             return@withContext fail
         }
 
-        // Wait for app UI to settle on screen
-        delay(1_800L)
+        // Wait briefly for app UI to settle on screen
+        delay(950L)
 
         executeAgentLoop(
             initialAppLabel = matchedApp.label,
@@ -548,7 +754,7 @@ class InAppTaskAgent(
                 }
 
                 if (!snapshot.success || snapshot.elements.isEmpty()) {
-                    delay(1_000L)
+                    delay(450L)
                     continue
                 }
 
@@ -668,7 +874,7 @@ class InAppTaskAgent(
                             onVoiceTap = onVoiceTap
                         )
                         JarvisAccessibilityBridge.tapAtCoordinate(target.centerX, target.centerY)
-                        delay(1_450L)
+                        delay(480L)
                     }
 
                     "TYPE_TEXT" -> {
@@ -677,7 +883,7 @@ class InAppTaskAgent(
                         val textToType = decision.text.trim()
                         if (target == null || textToType.isBlank()) {
                             history.add("ধাপ $step: টাইপ করার ঘর পাওয়া যায়নি")
-                            delay(900L)
+                            delay(420L)
                             continue
                         }
                         val note = decision.thoughtBn.ifBlank { "'$textToType' লিখে সার্চ করা হচ্ছে" }
@@ -694,7 +900,7 @@ class InAppTaskAgent(
                             text = textToType,
                             submitSearch = decision.pressEnter
                         )
-                        delay(1_600L)
+                        delay(550L)
                     }
 
                     "SCROLL_DOWN" -> {
@@ -702,7 +908,7 @@ class InAppTaskAgent(
                         history.add("ধাপ $step: $note")
                         emitProgress(step, note)
                         JarvisAccessibilityBridge.performGesture(SafeGestureDirection.SCROLL_DOWN)
-                        delay(1_150L)
+                        delay(340L)
                     }
 
                     "SCROLL_UP" -> {
@@ -710,7 +916,7 @@ class InAppTaskAgent(
                         history.add("ধাপ $step: $note")
                         emitProgress(step, note)
                         JarvisAccessibilityBridge.performGesture(SafeGestureDirection.SCROLL_UP)
-                        delay(1_150L)
+                        delay(340L)
                     }
 
                     "SWIPE_LEFT" -> {
@@ -718,7 +924,7 @@ class InAppTaskAgent(
                         history.add("ধাপ $step: $note")
                         emitProgress(step, note)
                         JarvisAccessibilityBridge.performGesture(SafeGestureDirection.SWIPE_LEFT)
-                        delay(1_100L)
+                        delay(340L)
                     }
 
                     "SWIPE_RIGHT" -> {
@@ -726,7 +932,7 @@ class InAppTaskAgent(
                         history.add("ধাপ $step: $note")
                         emitProgress(step, note)
                         JarvisAccessibilityBridge.performGesture(SafeGestureDirection.SWIPE_RIGHT)
-                        delay(1_100L)
+                        delay(340L)
                     }
 
                     "BACK" -> {
@@ -734,7 +940,7 @@ class InAppTaskAgent(
                         history.add("ধাপ $step: $note")
                         emitProgress(step, note)
                         JarvisAccessibilityBridge.performGlobalAction(SafeGlobalAction.BACK)
-                        delay(1_150L)
+                        delay(380L)
                     }
 
                     "HOME" -> {
@@ -742,7 +948,7 @@ class InAppTaskAgent(
                         history.add("ধাপ $step: $note")
                         emitProgress(step, note)
                         JarvisAccessibilityBridge.performGlobalAction(SafeGlobalAction.HOME)
-                        delay(1_150L)
+                        delay(380L)
                     }
 
                     "RECENTS" -> {
@@ -750,7 +956,7 @@ class InAppTaskAgent(
                         history.add("ধাপ $step: $note")
                         emitProgress(step, note)
                         JarvisAccessibilityBridge.performGlobalAction(SafeGlobalAction.RECENTS)
-                        delay(1_150L)
+                        delay(380L)
                     }
 
                     "NOTIFICATIONS" -> {
@@ -758,7 +964,7 @@ class InAppTaskAgent(
                         history.add("ধাপ $step: $note")
                         emitProgress(step, note)
                         JarvisAccessibilityBridge.performGlobalAction(SafeGlobalAction.NOTIFICATIONS)
-                        delay(1_150L)
+                        delay(380L)
                     }
 
                     "OPEN_APP" -> {
@@ -989,7 +1195,7 @@ class InAppTaskAgent(
         val groqKeys = settings.groqApiKeys.trim()
         if (GroqChatClient.parseApiKeys(groqKeys).isNotEmpty()) {
             rawJson = runCatching {
-                withTimeout(8_000L) {
+                withTimeout(5_500L) {
                     groqClient.generateChatReply(
                         rawApiKeys = groqKeys,
                         systemPrompt = systemPrompt,

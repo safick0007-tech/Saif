@@ -106,12 +106,49 @@ class HoloCanvasEngine {
                 "ফটো ডিলিট", "ফটোটা ডিলিট", "ছবি ডিলিট", "ছবিটা ডিলিট",
                 "ফটো সরাও", "ফটোটা সরাও", "ছবি সরাও", "ছবিটা সরাও",
                 "অ্যানিমেশন মুছে", "অনিমেশন মুছে", "অ্যানিমেশন রিমুভ", "অ্যানিমেশন ডিলিট",
+                "ভিডিও মুছে", "ভিডিওটা মুছে", "ভিডিও সরাও", "ইউটিউব বন্ধ",
                 "মুছে ফেল", "মুছে দাও", "ক্লিয়ার কর", "ক্লিয়ার কর", "রিমুভ কর",
                 "delete photo", "delete image", "delete picture", "remove photo", "remove image",
                 "remove picture", "clear photo", "clear image", "clear canvas", "clear hologram",
-                "erase photo", "erase image"
+                "erase photo", "erase image", "stop youtube", "close youtube"
             )
             return clearCues.any { lower.contains(it) }
+        }
+
+        private fun extractYouTubeQueryForCanvas(evalText: String): String {
+            // If user pasted a direct YouTube link, keep it intact
+            val urlMatch = Regex("(https?://\\S*(?:youtube\\.com|youtu\\.be)\\S*)", RegexOption.IGNORE_CASE)
+                .find(evalText)?.groupValues?.getOrNull(1)
+            if (!urlMatch.isNullOrBlank()) return urlMatch.trim()
+
+            return evalText
+                // Strip Holo-Canvas wrappers (Bangla & English, including common ASR spellings)
+                .replace(
+                    Regex(
+                        "(?i)(?:inside\\s+|in\\s+|on\\s+)?(?:the\\s+)?(?:holo[-\\s]?canvas|hello\\s+canvas|canvas)|" +
+                            "(?:হলো|হোলো|ভালো|হ্যালো|হল)\\s*ক্যানভাস(?:ের|ে|টা|টার|টি)?(?:\\s*(?:ভিতরে|ভেতরে|মধ্যে|তে|এ))?|" +
+                            "ক্যানভাস(?:ের|ে|টা|টার)?(?:\\s*(?:ভিতরে|ভেতরে|মধ্যে|তে|এ))?|" +
+                            "(?:হলো|হোলো|ভালো|হ্যালো)\\s*ক্যানভা(?:র|য়|য়|তে|য়)?(?:\\s*(?:ভিতরে|ভেতরে|মধ্যে))?"
+                    ),
+                    " "
+                )
+                // Strip YouTube mentions
+                .replace(
+                    Regex("(?i)\\b(?:on\\s+|in\\s+|from\\s+)?(?:youtube|yt)\\b|ইউটিউব(?:ের|ে|এ|টা|থেকে)?"),
+                    " "
+                )
+                // Strip leading/trailing action verbs
+                .replace(
+                    Regex("(?i)^(?:please\\s+)?(?:open|launch|play|watch|search|show|start)\\s+"),
+                    " "
+                )
+                .replace(
+                    Regex("(?:^|\\s+)(?:প্লে\\s*করো|প্লে\\s*কর|পেলে\\s*করো|পেলে\\s*কর|চালাও|চালু\\s*করো|চালু\\s*কর|খোলো|খুলো|ওপেন\\s*করো|ওপেন\\s*কর|দেখাও|শোনাও|সার্চ\\s*করো|বাজাও)(?:\\s+|$)"),
+                    " "
+                )
+                .replace(Regex("(?:^|\\s+)(?:এর\\s+ভিতরে|ভিতরে|ভেতরে|মধ্যে|থেকে|দিয়ে|দিয়ে|করে)(?:\\s+|$)"), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim(' ', ',', '.', '?', '!', '।', ':', '-')
         }
 
         /**
@@ -144,9 +181,30 @@ class HoloCanvasEngine {
 
             val mentionsHoloCanvas = listOf(
                 "হলো ক্যানভা", "হলো ক্যানভাস", "ভালো ক্যানভা", "ভালো ক্যানভাস", "হ্যালো ক্যানভা",
-                "হোলো ক্যানভা", "হোলো ক্যানভাস", "ক্যানভা", "ক্যানভাস",
+                "হোলো ক্যানভা", "হোলো ক্যানভাস", "হল ক্যানভাস", "হল ক্যানভা", "ক্যানভা", "ক্যানভাস",
                 "holo canvas", "holo-canvas", "holocanvas", "hello canvas"
             ).any { lower.contains(it) }
+
+            val mentionsYouTube = listOf(
+                "ইউটিউব", "youtube", "youtu.be"
+            ).any { lower.contains(it) }
+
+            val mentionsVideoOrSongPlayback = listOf(
+                "গান", "ভিডিও", "মিউজিক", "প্লে", "পেলে", "চালাও", "বাজাও", "শোনাও",
+                "song", "video", "music", "play", "watch"
+            ).any { lower.contains(it) }
+
+            // 0) Embedded Holo-Canvas YouTube Player (YouTube ONLY — never intercepts direct external "ইউটিউব খোলো" when canvas is closed!)
+            // Triggers if:
+            //   - User explicitly mentions Holo-Canvas + YouTube (even when Holo-Canvas is closed), OR
+            //   - User explicitly mentions Holo-Canvas + song/video play (even when closed), OR
+            //   - Holo-Canvas is ALREADY open and user mentions YouTube or pastes a YouTube link.
+            val wantsYouTubeInCanvas = (mentionsHoloCanvas && (mentionsYouTube || mentionsVideoOrSongPlayback)) ||
+                (isCanvasOpen && mentionsYouTube)
+            if (wantsYouTubeInCanvas) {
+                val ytQuery = extractYouTubeQueryForCanvas(evalText)
+                return HoloIntent.PlayYouTubeInCanvas(query = ytQuery)
+            }
 
             val mentionsFrontCamera = listOf(
                 "ফ্রন্ট ক্যামেরা", "সামনের ক্যামেরা", "সেলফি ক্যামেরা", "সামনে ক্যামেরা",
@@ -2181,6 +2239,71 @@ class HoloCanvasEngine {
                 explanationSpoken = "স্যার, আপনার অনুরোধটি হলোগ্রাফিক স্টাডি বোর্ডে সাজানো হয়েছে। আরও বিস্তারিত জানতে আপনার Gemini বা Groq API Key সংযুক্ত রাখুন।"
             )
         }
+    }
+
+    /**
+     * Resolves a YouTube song/video query or direct URL into a playable no-login Mobile YouTube watch URL
+     * for instant playback inside Holo-Canvas (supports all official music videos without iframe Error 150/152).
+     */
+    suspend fun resolveYouTubeSession(rawQuery: String): HoloYouTubeSession = withContext(Dispatchers.IO) {
+        val clean = rawQuery.trim()
+        if (clean.isBlank()) {
+            val trendingItems = HoloYouTubeFeedFetcher.fetchVideos("bangla trending songs music video", maxItems = 20)
+            val first = trendingItems.firstOrNull()
+            return@withContext HoloYouTubeSession(
+                query = "ট্রেন্ডিং ভিডিও ও গান",
+                videoId = first?.videoId,
+                title = first?.title ?: "YouTube • ট্রেন্ডিং ও গান",
+                watchUrl = first?.let { "https://www.youtube-nocookie.com/embed/${it.videoId}" }
+                    ?: "https://m.youtube.com/results?search_query=bangla+trending+songs+videos",
+                feedItems = trendingItems
+            )
+        }
+
+        // 1. Direct YouTube URL support (watch?v=..., youtu.be/..., shorts/..., embed/...)
+        val directId = Regex(
+            "(?:youtube\\.com/watch\\?[^\\s]*v=|youtu\\.be/|youtube\\.com/shorts/|youtube\\.com/embed/)([a-zA-Z0-9_-]{11})",
+            RegexOption.IGNORE_CASE
+        ).find(clean)?.groupValues?.getOrNull(1)
+        if (!directId.isNullOrBlank()) {
+            val related = HoloYouTubeFeedFetcher.fetchVideos("bangla trending music video", maxItems = 14)
+            return@withContext HoloYouTubeSession(
+                query = clean,
+                videoId = directId,
+                title = "YouTube Video",
+                watchUrl = "https://www.youtube-nocookie.com/embed/$directId",
+                feedItems = listOf(
+                    HoloYouTubeVideoItem(
+                        videoId = directId,
+                        title = "YouTube Video",
+                        channelName = "Direct Video"
+                    )
+                ) + related.filterNot { it.videoId == directId }
+            )
+        }
+
+        // 2. Direct @handle or explicit channel browse
+        val lower = clean.lowercase()
+        val isChannelBrowse = clean.startsWith("@") || listOf(
+            "চ্যানেল", "channel", "টিভি", "tv", "news", "নিউজ"
+        ).any { lower.contains(it) }
+
+        val feedItems = if (isChannelBrowse) {
+            HoloYouTubeFeedFetcher.fetchChannelVideos(clean, maxItems = 20)
+        } else {
+            HoloYouTubeFeedFetcher.fetchVideos(clean, maxItems = 20)
+        }
+
+        val top = feedItems.firstOrNull()
+        val encoded = runCatching { URLEncoder.encode(clean, "UTF-8") }.getOrDefault(clean.replace(" ", "+"))
+        HoloYouTubeSession(
+            query = clean,
+            videoId = top?.videoId,
+            title = top?.title ?: clean,
+            watchUrl = top?.let { "https://www.youtube-nocookie.com/embed/${it.videoId}" }
+                ?: "https://m.youtube.com/results?search_query=$encoded",
+            feedItems = feedItems
+        )
     }
 
     private fun extractError(raw: String): String {

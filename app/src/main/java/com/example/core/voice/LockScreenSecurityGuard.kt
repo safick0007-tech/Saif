@@ -123,6 +123,7 @@ object LockScreenSecurityGuard {
             is ParsedCommand.RunRoutine,
             is ParsedCommand.RunPlugin,
             is ParsedCommand.YouTubeSearch,
+            is ParsedCommand.OpenYouTubeStudio,
             is ParsedCommand.WebSearch,
             is ParsedCommand.UndoLastAction,
             is ParsedCommand.ToggleFlashlight,

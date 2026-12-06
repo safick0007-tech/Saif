@@ -302,6 +302,7 @@ fun HoloCanvasOverlay(
                             Text(
                                 text = when {
                                     state.isLoading -> state.loadingStatus.ifBlank { "PROJECTING HOLOGRAM..." }
+                                    state.mode == HoloCanvasMode.YOUTUBE_PLAYER -> "YOUTUBE • HOLO PLAYER"
                                     state.mode == HoloCanvasMode.FORMULA_BOARD -> "ANIMATED FORMULA & STUDY BOARD"
                                     state.mode == HoloCanvasMode.MOTION_STORYBOARD -> "MOTION STORYBOARD • ${state.frames.size} FRAMES"
                                     state.frames.isNotEmpty() -> "${state.selectedStyle.label.uppercase()} • PINCH / TILT 3D"
@@ -409,7 +410,7 @@ fun HoloCanvasOverlay(
                 }
 
                 // 2. STYLE SWITCHER CHIPS (for visual hologram / statue / storyboard modes)
-                if (state.mode != HoloCanvasMode.FORMULA_BOARD) {
+                if (state.mode != HoloCanvasMode.FORMULA_BOARD && state.mode != HoloCanvasMode.YOUTUBE_PLAYER) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -443,7 +444,9 @@ fun HoloCanvasOverlay(
                     }
                 }
 
-                // 3. MAIN HOLOGRAPHIC PROJECTION STAGE (Supports AR Camera, Pinch-Zoom, Pan, 3D Tilt, Scanline, Particles)
+                val isYouTubeOverlayMode = state.mode == HoloCanvasMode.YOUTUBE_PLAYER && state.youtubeSession != null
+
+                // 3. MAIN HOLOGRAPHIC PROJECTION STAGE (Supports YouTube Player, AR Camera, Pinch-Zoom, Pan, 3D Tilt)
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -459,26 +462,33 @@ fun HoloCanvasOverlay(
                             )
                         )
                         .border(1.dp, HoloNeonCyan.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
-                        .pointerInput(state.generationToken) {
-                            detectTapGestures(
-                                onDoubleTap = {
-                                    zoomScale = 1f
-                                    panOffsetX = 0f
-                                    panOffsetY = 0f
-                                    tiltRotX = 0f
-                                    tiltRotY = 0f
-                                }
-                            )
-                        }
-                        .pointerInput(state.generationToken) {
-                            detectTransformGestures { _, pan, zoom, _ ->
-                                if (zoom.isFinite() && pan.x.isFinite() && pan.y.isFinite()) {
-                                    zoomScale = (zoomScale * zoom).coerceIn(0.8f, 3.2f)
-                                    panOffsetX = (panOffsetX + pan.x).coerceIn(-280f, 280f)
-                                    panOffsetY = (panOffsetY + pan.y).coerceIn(-280f, 280f)
-                                    tiltRotY = (tiltRotY + pan.x * 0.08f).coerceIn(-24f, 24f)
-                                    tiltRotX = (tiltRotX - pan.y * 0.08f).coerceIn(-20f, 20f)
-                                }
+                        .let { baseMod ->
+                            if (isYouTubeOverlayMode) {
+                                baseMod
+                            } else {
+                                baseMod
+                                    .pointerInput(state.generationToken) {
+                                        detectTapGestures(
+                                            onDoubleTap = {
+                                                zoomScale = 1f
+                                                panOffsetX = 0f
+                                                panOffsetY = 0f
+                                                tiltRotX = 0f
+                                                tiltRotY = 0f
+                                            }
+                                        )
+                                    }
+                                    .pointerInput(state.generationToken) {
+                                        detectTransformGestures { _, pan, zoom, _ ->
+                                            if (zoom.isFinite() && pan.x.isFinite() && pan.y.isFinite()) {
+                                                zoomScale = (zoomScale * zoom).coerceIn(0.8f, 3.2f)
+                                                panOffsetX = (panOffsetX + pan.x).coerceIn(-280f, 280f)
+                                                panOffsetY = (panOffsetY + pan.y).coerceIn(-280f, 280f)
+                                                tiltRotY = (tiltRotY + pan.x * 0.08f).coerceIn(-24f, 24f)
+                                                tiltRotX = (tiltRotX - pan.y * 0.08f).coerceIn(-20f, 20f)
+                                            }
+                                        }
+                                    }
                             }
                         }
                 ) {
@@ -500,19 +510,34 @@ fun HoloCanvasOverlay(
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .graphicsLayer {
-                                scaleX = zoomScale.coerceIn(0.8f, 3.2f)
-                                scaleY = zoomScale.coerceIn(0.8f, 3.2f)
-                                translationX = panOffsetX.coerceIn(-280f, 280f)
-                                translationY = panOffsetY.coerceIn(-280f, 280f)
-                                rotationX = tiltRotX.coerceIn(-20f, 20f)
-                                rotationY = tiltRotY.coerceIn(-24f, 24f)
-                                cameraDistance = (12f * density).coerceAtLeast(8f)
-                            }
-                            .alpha(if (state.isArCameraEnabled) 0.78f else 1f),
+                            .let { contentMod ->
+                                if (isYouTubeOverlayMode) {
+                                    contentMod
+                                } else {
+                                    contentMod
+                                        .graphicsLayer {
+                                            scaleX = zoomScale.coerceIn(0.8f, 3.2f)
+                                            scaleY = zoomScale.coerceIn(0.8f, 3.2f)
+                                            translationX = panOffsetX.coerceIn(-280f, 280f)
+                                            translationY = panOffsetY.coerceIn(-280f, 280f)
+                                            rotationX = tiltRotX.coerceIn(-20f, 20f)
+                                            rotationY = tiltRotY.coerceIn(-24f, 24f)
+                                            cameraDistance = (12f * density).coerceAtLeast(8f)
+                                        }
+                                        .alpha(if (state.isArCameraEnabled) 0.78f else 1f)
+                                }
+                            },
                         contentAlignment = Alignment.Center
                     ) {
                         when {
+                            state.mode == HoloCanvasMode.YOUTUBE_PLAYER && state.youtubeSession != null -> {
+                                HoloCanvasYouTubePlayer(
+                                    session = state.youtubeSession,
+                                    isArCameraOverlay = state.isArCameraEnabled,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+
                             state.mode == HoloCanvasMode.FORMULA_BOARD && state.formulaBoard != null -> {
                                 AnimatedFormulaWhiteboard(
                                     board = state.formulaBoard,
@@ -662,6 +687,7 @@ fun HoloCanvasOverlay(
                     }
 
                     // Futuristic Holographic Scanline Reveal + Floating Cyan Particles + Corner Brackets
+                    if (!isYouTubeOverlayMode) {
                     Canvas(modifier = Modifier.fillMaxSize()) {
                         val w = size.width
                         val h = size.height
@@ -734,6 +760,7 @@ fun HoloCanvasOverlay(
                         drawLine(c, Offset(pad, h - pad), Offset(pad, h - pad - bLen), stroke)
                         drawLine(c, Offset(w - pad, h - pad), Offset(w - pad - bLen, h - pad), stroke)
                         drawLine(c, Offset(w - pad, h - pad), Offset(w - pad, h - pad - bLen), stroke)
+                    }
                     }
 
                     // Storyboard Play/Pause + Frame Indicator overlay (top-right inside stage)
@@ -1018,6 +1045,7 @@ fun InlineHoloCanvasStage(
     onShareProjection: (activeFrameIndex: Int) -> Unit,
     onClearMedia: () -> Unit = {},
     onClose: () -> Unit,
+    onYouTubeTouchActiveChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     BackHandler(enabled = state.isOpen) {
@@ -1189,6 +1217,7 @@ fun InlineHoloCanvasStage(
                         text = when {
                             state.isScanningCamera -> "SCANNING OBJECT..."
                             state.isLoading -> state.loadingStatus.ifBlank { "PROJECTING..." }
+                            state.mode == HoloCanvasMode.YOUTUBE_PLAYER -> "YOUTUBE • HOLO"
                             state.mode == HoloCanvasMode.LIVE_CAMERA_SCAN || state.isArCameraEnabled -> {
                                 val lens = if (state.cameraFacing == HoloCameraFacing.FRONT) "FRONT" else "BACK"
                                 "LIVE AR • $lens"
@@ -1199,7 +1228,11 @@ fun InlineHoloCanvasStage(
                             else -> "HOLO-CANVAS ARMED"
                         },
                         style = MaterialTheme.typography.labelSmall.copy(
-                            color = if (state.isScanningCamera) HudEmerald else HoloNeonCyan,
+                            color = when {
+                                state.isScanningCamera -> HudEmerald
+                                state.mode == HoloCanvasMode.YOUTUBE_PLAYER -> Color(0xFFFF6B81)
+                                else -> HoloNeonCyan
+                            },
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Bold,
                             letterSpacing = 0.6.sp,
@@ -1362,8 +1395,51 @@ fun InlineHoloCanvasStage(
                         }
                     }
 
-                    // Compact Delete / Remove Photo icon (visible when a photo, animation, or board is displayed)
-                    if (hasExportableContent) {
+                    // Compact YouTube-in-Canvas quick toggle chip
+                    if (!state.isArCameraEnabled) {
+                        val ytActive = state.mode == HoloCanvasMode.YOUTUBE_PLAYER
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (ytActive) Color(0x44FF2B4A) else Color(0x28FF2B4A),
+                            border = BorderStroke(
+                                1.dp,
+                                if (ytActive) Color(0xFFFF4D67) else Color(0x99FF2B4A)
+                            ),
+                            modifier = Modifier
+                                .testTag("inline_holo_youtube_toggle")
+                                .clickable {
+                                    if (ytActive) {
+                                        onClearMedia()
+                                    } else {
+                                        onSubmitPromptOrEdit("হলো ক্যানভাসে ইউটিউব খোলো")
+                                    }
+                                }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.PlayArrow,
+                                    contentDescription = "YouTube inside Holo-Canvas",
+                                    tint = Color(0xFFFF526B),
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Spacer(Modifier.width(2.dp))
+                                Text(
+                                    text = "YT",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        color = Color(0xFFFFD6DC),
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 9.5.sp
+                                    )
+                                )
+                            }
+                        }
+                    }
+
+                    // Compact Delete / Remove Media icon (visible when photo, animation, board, or YouTube is displayed)
+                    if (hasExportableContent || state.mode == HoloCanvasMode.YOUTUBE_PLAYER) {
                         Surface(
                             shape = CircleShape,
                             color = HudCrimsonAlert.copy(alpha = 0.22f),
@@ -1376,7 +1452,7 @@ fun InlineHoloCanvasStage(
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
                                     imageVector = Icons.Default.DeleteOutline,
-                                    contentDescription = "Delete or remove photo from Holo-Canvas",
+                                    contentDescription = "Stop or remove active media from Holo-Canvas",
                                     tint = Color(0xFFFF8A8A),
                                     modifier = Modifier.size(15.dp)
                                 )
@@ -1406,8 +1482,11 @@ fun InlineHoloCanvasStage(
                 }
             }
 
-            // 2. COMPACT STYLE CHIPS ROW (when not on Formula Whiteboard or Pure Live Camera Scan)
-            if (state.mode != HoloCanvasMode.FORMULA_BOARD && state.mode != HoloCanvasMode.LIVE_CAMERA_SCAN) {
+            // 2. COMPACT STYLE CHIPS ROW (when not on Formula Whiteboard, Pure Live Camera Scan, or YouTube Player)
+            if (state.mode != HoloCanvasMode.FORMULA_BOARD &&
+                state.mode != HoloCanvasMode.LIVE_CAMERA_SCAN &&
+                state.mode != HoloCanvasMode.YOUTUBE_PLAYER
+            ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1441,6 +1520,8 @@ fun InlineHoloCanvasStage(
                 }
             }
 
+            val isInlineYouTubeActive = state.mode == HoloCanvasMode.YOUTUBE_PLAYER && state.youtubeSession != null
+
             // 3. INLINE HOLOGRAPHIC PROJECTION STAGE
             Box(
                 modifier = Modifier
@@ -1456,27 +1537,38 @@ fun InlineHoloCanvasStage(
                             )
                         )
                     )
-                    .border(1.dp, HoloNeonCyan.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
-                    .pointerInput(state.generationToken) {
-                        detectTapGestures(
-                            onDoubleTap = {
-                                zoomScale = 1f
-                                panOffsetX = 0f
-                                panOffsetY = 0f
-                                tiltRotX = 0f
-                                tiltRotY = 0f
-                            }
-                        )
-                    }
-                    .pointerInput(state.generationToken) {
-                        detectTransformGestures { _, pan, zoom, _ ->
-                            if (zoom.isFinite() && pan.x.isFinite() && pan.y.isFinite()) {
-                                zoomScale = (zoomScale * zoom).coerceIn(0.8f, 3.2f)
-                                panOffsetX = (panOffsetX + pan.x).coerceIn(-240f, 240f)
-                                panOffsetY = (panOffsetY + pan.y).coerceIn(-240f, 240f)
-                                tiltRotY = (tiltRotY + pan.x * 0.08f).coerceIn(-24f, 24f)
-                                tiltRotX = (tiltRotX - pan.y * 0.08f).coerceIn(-20f, 20f)
-                            }
+                    .border(
+                        1.dp,
+                        if (isInlineYouTubeActive) Color(0xCCFF3B5C) else HoloNeonCyan.copy(alpha = 0.45f),
+                        RoundedCornerShape(14.dp)
+                    )
+                    .let { baseMod ->
+                        if (isInlineYouTubeActive) {
+                            baseMod
+                        } else {
+                            baseMod
+                                .pointerInput(state.generationToken) {
+                                    detectTapGestures(
+                                        onDoubleTap = {
+                                            zoomScale = 1f
+                                            panOffsetX = 0f
+                                            panOffsetY = 0f
+                                            tiltRotX = 0f
+                                            tiltRotY = 0f
+                                        }
+                                    )
+                                }
+                                .pointerInput(state.generationToken) {
+                                    detectTransformGestures { _, pan, zoom, _ ->
+                                        if (zoom.isFinite() && pan.x.isFinite() && pan.y.isFinite()) {
+                                            zoomScale = (zoomScale * zoom).coerceIn(0.8f, 3.2f)
+                                            panOffsetX = (panOffsetX + pan.x).coerceIn(-240f, 240f)
+                                            panOffsetY = (panOffsetY + pan.y).coerceIn(-240f, 240f)
+                                            tiltRotY = (tiltRotY + pan.x * 0.08f).coerceIn(-24f, 24f)
+                                            tiltRotX = (tiltRotX - pan.y * 0.08f).coerceIn(-20f, 20f)
+                                        }
+                                    }
+                                }
                         }
                     }
             ) {
@@ -1496,19 +1588,35 @@ fun InlineHoloCanvasStage(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .graphicsLayer {
-                            scaleX = zoomScale.coerceIn(0.8f, 3.2f)
-                            scaleY = zoomScale.coerceIn(0.8f, 3.2f)
-                            translationX = panOffsetX.coerceIn(-240f, 240f)
-                            translationY = panOffsetY.coerceIn(-240f, 240f)
-                            rotationX = tiltRotX.coerceIn(-20f, 20f)
-                            rotationY = tiltRotY.coerceIn(-24f, 24f)
-                            cameraDistance = (12f * density).coerceAtLeast(8f)
-                        }
-                        .alpha(if (state.isArCameraEnabled) 0.8f else 1f),
+                        .let { contentMod ->
+                            if (isInlineYouTubeActive) {
+                                contentMod
+                            } else {
+                                contentMod
+                                    .graphicsLayer {
+                                        scaleX = zoomScale.coerceIn(0.8f, 3.2f)
+                                        scaleY = zoomScale.coerceIn(0.8f, 3.2f)
+                                        translationX = panOffsetX.coerceIn(-240f, 240f)
+                                        translationY = panOffsetY.coerceIn(-240f, 240f)
+                                        rotationX = tiltRotX.coerceIn(-20f, 20f)
+                                        rotationY = tiltRotY.coerceIn(-24f, 24f)
+                                        cameraDistance = (12f * density).coerceAtLeast(8f)
+                                    }
+                                    .alpha(if (state.isArCameraEnabled) 0.8f else 1f)
+                            }
+                        },
                     contentAlignment = Alignment.Center
                 ) {
                     when {
+                        state.mode == HoloCanvasMode.YOUTUBE_PLAYER && state.youtubeSession != null -> {
+                            HoloCanvasYouTubePlayer(
+                                session = state.youtubeSession,
+                                isArCameraOverlay = state.isArCameraEnabled,
+                                onTouchActiveChanged = onYouTubeTouchActiveChanged,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+
                         state.mode == HoloCanvasMode.FORMULA_BOARD && state.formulaBoard != null -> {
                             AnimatedFormulaWhiteboard(
                                 board = state.formulaBoard,
@@ -1744,6 +1852,26 @@ fun InlineHoloCanvasStage(
                                 ) {
                                     Surface(
                                         shape = RoundedCornerShape(12.dp),
+                                        color = Color(0x2EFF2B4A),
+                                        border = BorderStroke(1.dp, Color(0xCCFF4D67)),
+                                        modifier = Modifier
+                                            .testTag("inline_holo_youtube_quick_chip")
+                                            .clickable {
+                                                onSubmitPromptOrEdit("হলো ক্যানভাসে ইউটিউব খোলো")
+                                            }
+                                    ) {
+                                        Text(
+                                            text = "▶ ইউটিউব প্লেয়ার",
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                color = Color(0xFFFFB3BE),
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 10.5.sp
+                                            ),
+                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
+                                        )
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
                                         color = HudEmerald.copy(alpha = 0.16f),
                                         border = BorderStroke(1.dp, HudEmerald.copy(alpha = 0.7f)),
                                         modifier = Modifier.clickable {
@@ -1789,7 +1917,8 @@ fun InlineHoloCanvasStage(
                     }
                 }
 
-                // Scanline reveal, floating cyan particles & HUD corner brackets
+                // Scanline reveal, floating cyan particles & HUD corner brackets (skipped over active YouTube video)
+                if (!isInlineYouTubeActive) {
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     val w = size.width
                     val h = size.height
@@ -1872,6 +2001,7 @@ fun InlineHoloCanvasStage(
                     drawLine(c, Offset(pad, h - pad), Offset(pad, h - pad - bLen), stroke)
                     drawLine(c, Offset(w - pad, h - pad), Offset(w - pad - bLen, h - pad), stroke)
                     drawLine(c, Offset(w - pad, h - pad), Offset(w - pad, h - pad - bLen), stroke)
+                }
                 }
 
                 // Storyboard play/pause + counter overlay
@@ -2085,12 +2215,11 @@ fun InlineHoloCanvasStage(
                     onValueChange = { promptDraft = it },
                     placeholder = {
                         Text(
-                            text = if (micActive) {
-                                state.voicePartialText.ifBlank { "শুনছি... (নিঃশব্দ মাইক)" }
-                            } else if (state.frames.isNotEmpty()) {
-                                "নতুন ছবি বা এডিট লিখুন..."
-                            } else {
-                                "ছবির কথা লিখুন বা মাইকে বলুন..."
+                            text = when {
+                                micActive -> state.voicePartialText.ifBlank { "শুনছি... (নিঃশব্দ মাইক)" }
+                                state.mode == HoloCanvasMode.YOUTUBE_PLAYER -> "ইউটিউবে অন্য গান বা ভিডিও লিখুন/বলুন..."
+                                state.frames.isNotEmpty() -> "নতুন ছবি বা এডিট লিখুন..."
+                                else -> "ছবি, ভিডিও বা ইউটিউবের গান লিখুন/বলুন..."
                             },
                             style = MaterialTheme.typography.bodySmall.copy(
                                 color = if (micActive) HudEmerald else HudTextMuted,

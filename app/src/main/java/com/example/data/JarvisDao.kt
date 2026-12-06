@@ -144,3 +144,36 @@ interface ScheduledPhotoDao {
     @Query("DELETE FROM scheduled_photo_jobs WHERE id = :id")
     suspend fun deleteJobById(id: Long)
 }
+
+@Dao
+interface YouTubeStudioDao {
+    @Query("SELECT * FROM yt_viral_messages ORDER BY createdAt DESC LIMIT 60")
+    fun observeViralMessages(): Flow<List<YouTubeViralMessageEntity>>
+
+    @Query("SELECT COUNT(*) FROM yt_viral_messages WHERE isRead = 0")
+    fun observeUnreadViralCount(): Flow<Int>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertViralMessage(message: YouTubeViralMessageEntity): Long
+
+    @Query("UPDATE yt_viral_messages SET isRead = 1 WHERE id = :id")
+    suspend fun markMessageRead(id: Long)
+
+    @Query("UPDATE yt_viral_messages SET isRead = 1")
+    suspend fun markAllMessagesRead()
+
+    @Query("DELETE FROM yt_viral_messages WHERE id = :id")
+    suspend fun deleteViralMessageById(id: Long)
+
+    @Query("SELECT * FROM yt_scheduled_uploads ORDER BY CASE status WHEN 'READY' THEN 0 WHEN 'SCHEDULED' THEN 1 ELSE 2 END, scheduledAtMillis ASC")
+    fun observeScheduledUploads(): Flow<List<YouTubeScheduledUploadEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertScheduledUpload(upload: YouTubeScheduledUploadEntity): Long
+
+    @Query("UPDATE yt_scheduled_uploads SET status = :status WHERE id = :id")
+    suspend fun updateUploadStatus(id: Long, status: String)
+
+    @Query("DELETE FROM yt_scheduled_uploads WHERE id = :id")
+    suspend fun deleteScheduledUploadById(id: Long)
+}

@@ -252,6 +252,13 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     val ttsEngineStatus: StateFlow<String> = voiceEngine.ttsEngineStatus
     val notificationReaderState: StateFlow<NotificationReaderUiState> = NotificationReaderBridge.state
 
+    private val _studioVoiceDirective = MutableStateFlow<StudioVoiceDirective?>(null)
+    val studioVoiceDirective: StateFlow<StudioVoiceDirective?> = _studioVoiceDirective.asStateFlow()
+
+    fun consumeStudioVoiceDirective() {
+        _studioVoiceDirective.value = null
+    }
+
     private val holoCanvasEngine = com.example.core.holocanvas.HoloCanvasEngine()
     private val phoneAppGuideEngine = com.example.core.appagent.PhoneAppGuideEngine()
     private val inAppTaskAgent = com.example.core.appagent.InAppTaskAgent(deviceActions)
@@ -2180,11 +2187,18 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
 
-        // 2-second smart debounce against rapid/duplicate triggers (especially in HANDS-FREE mode)
+        // Smart debounce: ultra-short 320ms identical-echo guard in Stealth Pilot Mode so rapid voice
+        // commands ("নিচে টানো" -> "নিচে টানো" -> "ভিডিও প্লে করো") fire instantaneously without delay!
         val nowMs = System.currentTimeMillis()
         val normalized = trimmed.lowercase(java.util.Locale.ROOT)
         val elapsedSinceLast = nowMs - lastCommandProcessedAtMs
-        if (elapsedSinceLast < 2_000L && (fromVoice || normalized == lastCommandNormalized)) {
+        val isPilotTurbo = _deviceHubState.value.inAppAgent.isHandsFreePilotActive
+        if (isPilotTurbo) {
+            if (elapsedSinceLast < 320L && normalized == lastCommandNormalized) {
+                Log.d(TAG, "Debounced immediate echo within 320ms in Pilot mode: $trimmed")
+                return
+            }
+        } else if (elapsedSinceLast < 2_000L && (fromVoice || normalized == lastCommandNormalized)) {
             Log.d(TAG, "Debounced rapid/duplicate command within 2s cooldown: $trimmed")
             return
         }
@@ -2311,13 +2325,16 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     handleMediaPlaybackControl(cmd.action, cmd.isBangla)
                 }
                 is ParsedCommand.OpenApp -> {
-                    if (_deviceHubState.value.inAppAgent.isHandsFreePilotActive &&
-                        JarvisAccessibilityBridge.state.value.isOperational
-                    ) {
-                        openAndGuideAppScreen(cmd.appQuery, speakResult = true)
+                    val res = deviceActions.openAppByQuery(cmd.appQuery)
+                    repository.logAction("actions/open_app", res.message)
+                    if (_deviceHubState.value.inAppAgent.isHandsFreePilotActive) {
+                        // Stealth Turbo Pilot: launch immediately without blocking the mic with a long speech
+                        if (!res.success) {
+                            replyAndSpeak(res.message)
+                        } else {
+                            voiceEngine.triggerInstantPilotRearm(320L)
+                        }
                     } else {
-                        val res = deviceActions.openAppByQuery(cmd.appQuery)
-                        repository.logAction("actions/open_app", res.message)
                         replyAndSpeak(res.message)
                     }
                 }
@@ -2390,6 +2407,27 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 is ParsedCommand.RunSuitDiagnostics -> runSuitDiagnostics(cmd.isBangla, speakReply = true)
                 is ParsedCommand.DailyMorningBriefing -> runDailyMorningBriefing(cmd.isBangla)
                 is ParsedCommand.ToggleTranslatorMode -> toggleTranslatorMode(cmd.enable, cmd.pair, cmd.isBangla)
+                is ParsedCommand.OpenYouTubeStudio -> {
+                    selectTab(JarvisTab.STUDIO)
+                    _studioVoiceDirective.value = StudioVoiceDirective(
+                        subTab = cmd.subTab,
+                        topic = cmd.topic,
+                        autoTriggerAction = cmd.autoTriggerAction
+                    )
+                    val ack = when (cmd.subTab) {
+                        com.example.core.ytstudio.StudioSubTab.INBOX ->
+                            "ইউটিউব ভাইরাল স্টুডিও খুলেছি স্যার—লাইভ ট্রেন্ড ও ইনবক্স চেক করছি।"
+                        com.example.core.ytstudio.StudioSubTab.AI_PROMPT ->
+                            "ইউটিউব স্টুডিওতে এ-আই ভিডিও প্রম্পট ও এস-ই-ও তৈরি করছি স্যার।"
+                        com.example.core.ytstudio.StudioSubTab.VIDEO_CRITIC ->
+                            "ভিডিও রিভিউয়ার খুলেছি স্যার—গ্যালারি থেকে আপনার ভিডিও সিলেক্ট করলেই ভুল-ঠিক বলে দেব।"
+                        com.example.core.ytstudio.StudioSubTab.SCHEDULER ->
+                            "স্মার্ট ভাইরাল টাইম সিডিউলার খুলেছি স্যার—সেরা পিক-টাইম বেছে সিডিউল করুন।"
+                        com.example.core.ytstudio.StudioSubTab.CHANNEL_KIT ->
+                            "নতুন চ্যানেল ক্রিয়েটর কিট তৈরি করছি স্যার।"
+                    }
+                    replyAndSpeak(ack)
+                }
                 is ParsedCommand.UndoLastAction -> {
                     val undoable = actionLogs.value.firstOrNull { it.canUndo && !it.isUndone }
                     if (undoable != null) {
@@ -2399,16 +2437,24 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
                 is ParsedCommand.AccessibilityGlobal -> {
-                    performAccessibilityGlobal(cmd.action, speakReply = true)
+                    val pilotSilent = _deviceHubState.value.inAppAgent.isHandsFreePilotActive
+                    performAccessibilityGlobal(cmd.action, speakReply = !pilotSilent)
+                    if (pilotSilent) voiceEngine.triggerInstantPilotRearm(140L)
                 }
                 is ParsedCommand.AccessibilityGesture -> {
-                    performAccessibilityGesture(cmd.direction, speakReply = true)
+                    val pilotSilent = _deviceHubState.value.inAppAgent.isHandsFreePilotActive
+                    performAccessibilityGesture(cmd.direction, speakReply = !pilotSilent)
+                    if (pilotSilent) voiceEngine.triggerInstantPilotRearm(140L)
                 }
                 is ParsedCommand.AccessibilityClick -> {
-                    performAccessibilityClick(cmd.targetText, speakReply = true)
+                    val pilotSilent = _deviceHubState.value.inAppAgent.isHandsFreePilotActive
+                    performAccessibilityClick(cmd.targetText, speakReply = !pilotSilent)
+                    if (pilotSilent) voiceEngine.triggerInstantPilotRearm(160L)
                 }
                 is ParsedCommand.AccessibilityType -> {
-                    performAccessibilityTyping(cmd.text, speakReply = true)
+                    val pilotSilent = _deviceHubState.value.inAppAgent.isHandsFreePilotActive
+                    performAccessibilityTyping(cmd.text, speakReply = !pilotSilent)
+                    if (pilotSilent) voiceEngine.triggerInstantPilotRearm(160L)
                 }
                 is ParsedCommand.ReadDeviceApps -> {
                     readHomeOrInstalledApps(
@@ -2430,7 +2476,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     openAndGuideAppScreen(cmd.appQuery, speakResult = true)
                 }
                 is ParsedCommand.CurrentScreenTask -> {
-                    runTaskOnCurrentForegroundScreen(cmd.goal, speakResult = true)
+                    val pilotSilent = _deviceHubState.value.inAppAgent.isHandsFreePilotActive
+                    runTaskOnCurrentForegroundScreen(cmd.goal, speakResult = !pilotSilent)
                 }
                 is ParsedCommand.RunInAppTask -> {
                     startInAppTaskAgent(
@@ -2464,7 +2511,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     } else if (holoIntent != null) {
                         handleHoloCanvasIntent(holoIntent, speakResult = true)
                     } else if (pilotActive && externalAppOpen && looksLikeInAppActionCommand(cmd.prompt)) {
-                        runTaskOnCurrentForegroundScreen(cmd.prompt, speakResult = true)
+                        runTaskOnCurrentForegroundScreen(cmd.prompt, speakResult = false)
                     } else {
                         val hasGroq = com.example.core.ai.GroqChatClient.parseApiKeys(settings.value.groqApiKeys).isNotEmpty()
                         val label = if (hasGroq) "NEURAL CORE // GROQ INSTANT" else "NEURAL CORE // GEMINI 3.8"
@@ -4654,7 +4701,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     (soul.status == LiveSoulStatus.LISTENING ||
                         soul.status == LiveSoulStatus.SPEAKING ||
                         soul.status == LiveSoulStatus.CONNECTING)
-                if (!conversationActive && !canvas.isLoading && !canvas.isArCameraEnabled && !canvas.isVoiceListening) {
+                if (!conversationActive &&
+                    !canvas.isLoading &&
+                    !canvas.isArCameraEnabled &&
+                    !canvas.isVoiceListening &&
+                    canvas.mode != com.example.core.holocanvas.HoloCanvasMode.YOUTUBE_PLAYER
+                ) {
                     closeHoloCanvas()
                     break
                 }
@@ -4700,8 +4752,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             it.copy(
                 holoCanvas = it.holoCanvas.copy(
                     isOpen = false,
+                    mode = com.example.core.holocanvas.HoloCanvasMode.HOLO_IMAGE,
                     isLoading = false,
                     frames = emptyList(),
+                    youtubeSession = null,
                     isArCameraEnabled = false,
                     isScanningCamera = false,
                     isVoiceListening = false,
@@ -4713,11 +4767,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     /**
-     * Deletes/removes the currently displayed photo, animation storyboard, or formula board
+     * Deletes/removes the currently displayed photo, animation storyboard, formula board, or YouTube player
      * inside Holo-Canvas while keeping Holo-Canvas cleanly open and ready for the next creation.
      */
     fun clearHoloCanvasMedia() {
         holoCanvasJob?.cancel()
+        val wasYouTube = _hudState.value.holoCanvas.mode == com.example.core.holocanvas.HoloCanvasMode.YOUTUBE_PLAYER
         val oldFrames = _hudState.value.holoCanvas.frames
         _hudState.update {
             it.copy(
@@ -4734,6 +4789,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     formulaBoard = null,
                     frames = emptyList(),
                     entityDetails = null,
+                    youtubeSession = null,
                     errorMessage = null,
                     generationToken = System.currentTimeMillis()
                 )
@@ -4741,7 +4797,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
         releaseHoloFramesSafely(oldFrames)
         scheduleHoloCanvasIdleAutoReturn()
-        showToast("ছবি মুছে ফেলা হয়েছে")
+        showToast(if (wasYouTube) "ইউটিউব প্লেয়ার বন্ধ করা হয়েছে" else "ছবি মুছে ফেলা হয়েছে")
     }
 
     /**
@@ -4914,10 +4970,11 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         )
         // Inside Holo-Canvas, EVERY typed or spoken creature/bird/object/material prompt projects a fresh hologram
         // AND generates complete A-to-Z details unless it matched CloseCanvas, Camera/Detect, FormulaBoard, Storyboard, or Edit!
-        val intent = when (detected) {
-            null, is com.example.core.holocanvas.HoloIntent.WakeAndReady ->
-                com.example.core.holocanvas.HoloIntent.SingleProjection(clean)
-            else -> detected
+        val intent = when {
+            detected != null && detected !is com.example.core.holocanvas.HoloIntent.WakeAndReady -> detected
+            curCanvas.mode == com.example.core.holocanvas.HoloCanvasMode.YOUTUBE_PLAYER ->
+                com.example.core.holocanvas.HoloIntent.PlayYouTubeInCanvas(clean)
+            else -> com.example.core.holocanvas.HoloIntent.SingleProjection(clean)
         }
         handleHoloCanvasIntent(intent, speakResult = true)
     }
@@ -4929,7 +4986,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
         scheduleHoloCanvasIdleAutoReturn()
         val basePrompt = cur.baseVisualPrompt.ifBlank { cur.currentPrompt }
-        if (basePrompt.isNotBlank() && cur.mode != com.example.core.holocanvas.HoloCanvasMode.FORMULA_BOARD) {
+        if (basePrompt.isNotBlank() &&
+            cur.mode != com.example.core.holocanvas.HoloCanvasMode.FORMULA_BOARD &&
+            cur.mode != com.example.core.holocanvas.HoloCanvasMode.YOUTUBE_PLAYER
+        ) {
             if (cur.mode == com.example.core.holocanvas.HoloCanvasMode.MOTION_STORYBOARD) {
                 handleHoloCanvasIntent(
                     com.example.core.holocanvas.HoloIntent.MotionStoryboard(basePrompt, style),
@@ -5035,6 +5095,73 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 is com.example.core.holocanvas.HoloIntent.WakeAndReady,
                 is com.example.core.holocanvas.HoloIntent.CloseCanvas,
                 is com.example.core.holocanvas.HoloIntent.ClearMedia -> Unit
+
+                is com.example.core.holocanvas.HoloIntent.PlayYouTubeInCanvas -> {
+                    val previousFrames = _hudState.value.holoCanvas.frames
+                    _selectedTab.value = JarvisTab.HUD
+                    pauseLiveSoulSilently("Paused while YouTube plays inside Holo-Canvas")
+                    voiceEngine.stopSpeaking()
+                    _hudState.update {
+                        it.copy(
+                            holoCanvas = it.holoCanvas.copy(
+                                isOpen = true,
+                                mode = com.example.core.holocanvas.HoloCanvasMode.YOUTUBE_PLAYER,
+                                currentPrompt = intent.query,
+                                frames = emptyList(),
+                                formulaBoard = null,
+                                entityDetails = null,
+                                youtubeSession = null,
+                                isScanningCamera = false,
+                                isLoading = true,
+                                loadingStatus = if (intent.query.isBlank()) {
+                                    "OPENING YOUTUBE IN HOLO-CANVAS..."
+                                } else {
+                                    "YOUTUBE • ${intent.query.take(28)}..."
+                                },
+                                errorMessage = null
+                            )
+                        )
+                    }
+                    releaseHoloFramesSafely(previousFrames)
+                    try {
+                        val session = holoCanvasEngine.resolveYouTubeSession(intent.query)
+                        val captionMsg = if (session.query.isBlank()) {
+                            "হলো ক্যানভাসে ইউটিউব চালু করা হয়েছে স্যার।"
+                        } else {
+                            "হলো ক্যানভাসে ইউটিউবে '${session.title}' প্লে হচ্ছে স্যার।"
+                        }
+                        _hudState.update {
+                            it.copy(
+                                holoCanvas = it.holoCanvas.copy(
+                                    isOpen = true,
+                                    mode = com.example.core.holocanvas.HoloCanvasMode.YOUTUBE_PLAYER,
+                                    currentPrompt = session.title.ifBlank { intent.query },
+                                    youtubeSession = session,
+                                    isLoading = false,
+                                    loadingStatus = "",
+                                    errorMessage = null,
+                                    generationToken = System.currentTimeMillis()
+                                ),
+                                spokenCaptionText = captionMsg,
+                                captionUpdatedAtMs = System.currentTimeMillis()
+                            )
+                        }
+                        repository.addMessage(MessageRole.JARVIS, captionMsg, InteractionMode.HUD)
+                        repository.logAction("holo_canvas/youtube", "Playing in Holo-Canvas: ${session.title} (${session.watchUrl})")
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (t: Throwable) {
+                        Log.e(TAG, "Holo-Canvas YouTube launch failed safely", t)
+                        _hudState.update {
+                            it.copy(
+                                holoCanvas = it.holoCanvas.copy(
+                                    isLoading = false,
+                                    errorMessage = "হলো ক্যানভাসে ইউটিউব লোড করা যায়নি। ইন্টারনেট চেক করে আবার চেষ্টা করুন।"
+                                )
+                            )
+                        }
+                    }
+                }
 
                 is com.example.core.holocanvas.HoloIntent.FormulaBoard -> {
                     _hudState.update {
@@ -5839,52 +5966,29 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         if (questionOnlyPrefixes.any { lower.startsWith(it) || text.startsWith(it) }) return false
         val actionHints = listOf(
             "করো", "কর", "খোলো", "খুলো", "চালাও", "ক্লিক", "ট্যাপ", "সার্চ", "খোঁজো", "খোজো",
-            "লেখো", "লিখো", "স্ক্রল", "নামো", "ওপরে", "উপরে", "নিচে", "ব্যাকে", "পেছনে", "হোম",
-            "অন", "অফ", "বন্ধ", "চালু", "লাইক", "সাবস্ক্রাইব", "শেয়ার", "শেয়ার", "পাঠাও", "ডাউনলোড",
-            "প্রথম", "দ্বিতীয়", "দ্বিতীয়", "তৃতীয়", "তৃতীয়", "ওটা", "এটা", "ডানে", "বামে", "সরাও",
-            "tap", "click", "open", "play", "search", "type", "scroll", "swipe", "back", "home",
-            "turn on", "turn off", "select", "next", "previous", "like", "share", "send", "close"
+            "লেখো", "লিখো", "লিখে", "টাইপ", "স্ক্রল", "এসকরোল", "টান", "টানো", "টানা",
+            "নামো", "ওপরে", "উপরে", "ওঠো", "উঠো", "নিচে", "ব্যাকে", "ব্যাক", "পেছনে", "পিছনে", "হোম",
+            "অন", "অফ", "বন্ধ", "চালু", "লাইক", "সাবস্ক্রাইব", "শেয়ার", "শেয়ার", "পাঠাও", "পাঠিয়ে", "পাঠিয়ে",
+            "সেন্ড", "মেসেজ", "ভিডিও", "রিল", "প্লে", "পেলে", "পজ", "ডাউনলোড", "চাপো", "পোস্ট", "কমেন্ট", "রিপ্লাই",
+            "প্রথম", "দ্বিতীয়", "দ্বিতীয়", "তৃতীয়", "তৃতীয়", "পরের", "আগের", "নেক্সট", "ওটা", "এটা", "ডানে", "বামে", "সরাও",
+            "tap", "click", "open", "play", "pause", "video", "reel", "search", "type", "write",
+            "scroll", "swipe", "back", "home", "turn on", "turn off", "select", "next", "previous",
+            "like", "share", "send", "message", "reply", "comment", "close"
         )
         return actionHints.any { lower.contains(it) || text.contains(it) }
     }
 
     private fun scheduleHandsFreeFollowUpListen() {
         if (!_deviceHubState.value.inAppAgent.isHandsFreePilotActive) return
-        viewModelScope.launch {
-            try {
-                delay(700L)
-                var waited = 0L
-                while (voiceEngine.voiceState.value == VoiceState.SPEAKING && waited < 18_000L) {
-                    delay(250L)
-                    waited += 250L
-                }
-                delay(350L)
-                val agentState = _deviceHubState.value.inAppAgent
-                if (agentState.isHandsFreePilotActive && !agentState.isRunning) {
-                    JarvisAccessibilityBridge.showAgentStopBanner(
-                        statusText = "JARVIS PILOT • শুনছি... পরের নির্দেশ বলুন",
-                        onStop = { stopInAppTaskAgent(disablePilot = true) },
-                        onVoiceTap = { triggerHandsFreePilotVoiceListen() }
-                    )
-                    voiceEngine.startOneShotListening()
-                }
-            } catch (_: CancellationException) {
-                // Cancelled cleanly
-            } catch (t: Throwable) {
-                Log.w(TAG, "Hands-free follow-up listen guard: ${t.message}")
-            }
-        }
+        // Stealth Turbo Pilot: zero floating bar, instant continuous mic re-arm via VoiceEngine
+        voiceEngine.triggerInstantPilotRearm(delayMs = 140L)
     }
 
     private fun triggerHandsFreePilotVoiceListen() {
         voiceEngine.stopSpeaking()
         pauseLiveSoulSilently("Paused for Hands-Free Pilot command")
-        JarvisAccessibilityBridge.showAgentStopBanner(
-            statusText = "JARVIS PILOT • শুনছি... কী করব বলুন",
-            onStop = { stopInAppTaskAgent(disablePilot = true) },
-            onVoiceTap = { triggerHandsFreePilotVoiceListen() }
-        )
-        voiceEngine.startOneShotListening()
+        JarvisAccessibilityBridge.dismissAgentStopBanner()
+        voiceEngine.triggerInstantPilotRearm(delayMs = 60L)
     }
 
     fun toggleHandsFreePilot(enabled: Boolean) {
@@ -5907,29 +6011,26 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         if (enabled) {
-            pauseLiveSoulSilently("Hands-Free Full-Phone Pilot active")
+            pauseLiveSoulSilently("Stealth Hands-Free Pilot active")
+            // Keep screen 100% clean — NEVER attach any floating top Pilot bar
+            JarvisAccessibilityBridge.dismissAgentStopBanner()
             _deviceHubState.update {
                 it.copy(
                     inAppAgent = it.inAppAgent.copy(
                         isHandsFreePilotActive = true,
                         needsAccessibilityPermission = false,
                         errorMessage = null,
-                        statusMessage = "হ্যান্ডস-ফ্রি পাইলট চালু — এখন যেকোনো অ্যাপ বা কাজ বলুন।",
-                        completedSummary = "স্যার, হ্যান্ডস-ফ্রি ফুল-ফোন পাইলট চালু হয়েছে। এখন শুধু মুখে বলুন কোন অ্যাপ খুলবো বা কী কাজ করবো — ফোনে হাত দিতে হবে না।"
+                        statusMessage = "স্টিলথ হ্যান্ডস-ফ্রি পাইলট চালু — পর্দায় কোনো বার ছাড়াই দ্রুত শুনছে।",
+                        completedSummary = "স্যার, স্টিলথ হ্যান্ডস-ফ্রি পাইলট চালু হয়েছে। স্ক্রিনে কোনো বার দেখাবে না — আপনি যেকোনো নির্দেশ বলার সাথে সাথেই কাজ শুরু হয়ে যাবে।"
                     )
                 )
             }
-            JarvisAccessibilityBridge.showAgentStopBanner(
-                statusText = "JARVIS PILOT • সক্রিয় — যেকোনো অ্যাপ বা কাজ বলুন",
-                onStop = { stopInAppTaskAgent(disablePilot = true) },
-                onVoiceTap = { triggerHandsFreePilotVoiceListen() }
-            )
-            val msg = "স্যার, হ্যান্ডস-ফ্রি ফুল-ফোন পাইলট চালু করেছি। এখন যেকোনো অ্যাপ খুলে তার গাইডলাইন শুনুন এবং ভিতরের সব কাজ আমাকে দিয়ে করান। বলুন কী করব?"
+            voiceEngine.setPilotContinuousMode(true)
+            val msg = "হ্যান্ডস-ফ্রি পাইলট চালু হয়েছে স্যার। এখন বলুন কী করব।"
             viewModelScope.launch {
                 repository.addMessage(MessageRole.JARVIS, msg, InteractionMode.HUD)
-                repository.logAction("core/in_app_agent", "Enabled Hands-Free Full-Phone Pilot")
+                repository.logAction("core/in_app_agent", "Enabled Stealth Turbo Hands-Free Pilot")
                 runCatching { voiceEngine.speak(msg) }
-                scheduleHandsFreeFollowUpListen()
             }
         } else {
             stopInAppTaskAgent(disablePilot = true)
@@ -5946,7 +6047,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         speakResult: Boolean = true
     ) {
         inAppAgentJob?.cancel()
-        inAppTaskAgent.requestStop(dismissBanner = false)
+        inAppTaskAgent.requestStop(dismissBanner = true)
         pauseLiveSoulSilently("Paused for Live App Guideline")
         voiceEngine.stopSpeaking()
 
@@ -5959,7 +6060,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         val guideHandler = CoroutineExceptionHandler { _, throwable ->
             if (throwable is CancellationException) return@CoroutineExceptionHandler
             Log.e(TAG, "openAndGuideAppScreen guarded", throwable)
-            if (!pilotKeepBanner) JarvisAccessibilityBridge.dismissAgentStopBanner()
+            voiceEngine.setPilotTaskBusy(false)
+            JarvisAccessibilityBridge.dismissAgentStopBanner()
             _deviceHubState.update {
                 it.copy(
                     inAppAgent = it.inAppAgent.copy(
@@ -5971,28 +6073,30 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         inAppAgentJob = viewModelScope.launch(guideHandler) {
-            val finalState = inAppTaskAgent.openAndGuideApp(
-                appQuery = appQuery,
-                phoneAppGuideEngine = phoneAppGuideEngine,
-                settings = curSettings,
-                explicitGeminiKey = geminiKey,
-                keepHandsFreeBanner = pilotKeepBanner,
-                onVoiceTap = if (pilotKeepBanner) ({ triggerHandsFreePilotVoiceListen() }) else null,
-                onStopAll = { stopInAppTaskAgent(disablePilot = true) },
-                onProgress = { progressState ->
-                    _deviceHubState.update { it.copy(inAppAgent = progressState) }
-                }
-            )
-            val summary = finalState.completedSummary ?: finalState.errorMessage
-            if (!summary.isNullOrBlank()) {
-                repository.addMessage(MessageRole.JARVIS, summary, InteractionMode.HUD)
-                repository.logAction("core/in_app_agent", "Guideline (${finalState.targetAppLabel}): $summary")
-                if (speakResult) {
-                    runCatching { voiceEngine.speak(summary) }
-                    if (pilotKeepBanner && finalState.errorMessage == null) {
-                        scheduleHandsFreeFollowUpListen()
+            voiceEngine.setPilotTaskBusy(true)
+            try {
+                val finalState = inAppTaskAgent.openAndGuideApp(
+                    appQuery = appQuery,
+                    phoneAppGuideEngine = phoneAppGuideEngine,
+                    settings = curSettings,
+                    explicitGeminiKey = geminiKey,
+                    keepHandsFreeBanner = pilotKeepBanner,
+                    onVoiceTap = if (pilotKeepBanner) ({ triggerHandsFreePilotVoiceListen() }) else null,
+                    onStopAll = { stopInAppTaskAgent(disablePilot = true) },
+                    onProgress = { progressState ->
+                        _deviceHubState.update { it.copy(inAppAgent = progressState) }
+                    }
+                )
+                val summary = finalState.completedSummary ?: finalState.errorMessage
+                if (!summary.isNullOrBlank()) {
+                    repository.addMessage(MessageRole.JARVIS, summary, InteractionMode.HUD)
+                    repository.logAction("core/in_app_agent", "Guideline (${finalState.targetAppLabel}): $summary")
+                    if (speakResult) {
+                        runCatching { voiceEngine.speak(summary) }
                     }
                 }
+            } finally {
+                voiceEngine.setPilotTaskBusy(false)
             }
         }
     }
@@ -6005,7 +6109,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         if (cleanGoal.isBlank()) return
 
         inAppAgentJob?.cancel()
-        inAppTaskAgent.requestStop(dismissBanner = false)
+        inAppTaskAgent.requestStop(dismissBanner = true)
         pauseLiveSoulSilently("Paused for Current-Screen Task Agent")
         voiceEngine.stopSpeaking()
 
@@ -6018,7 +6122,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         val agentHandler = CoroutineExceptionHandler { _, throwable ->
             if (throwable is CancellationException) return@CoroutineExceptionHandler
             Log.e(TAG, "runTaskOnCurrentForegroundScreen guarded", throwable)
-            if (!pilotKeepBanner) JarvisAccessibilityBridge.dismissAgentStopBanner()
+            voiceEngine.setPilotTaskBusy(false)
+            JarvisAccessibilityBridge.dismissAgentStopBanner()
             _deviceHubState.update {
                 it.copy(
                     inAppAgent = it.inAppAgent.copy(
@@ -6030,27 +6135,31 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         inAppAgentJob = viewModelScope.launch(agentHandler) {
-            val finalState = inAppTaskAgent.runTaskOnCurrentScreen(
-                goal = cleanGoal,
-                settings = curSettings,
-                explicitGeminiKey = geminiKey,
-                keepHandsFreeBanner = pilotKeepBanner,
-                onVoiceTap = if (pilotKeepBanner) ({ triggerHandsFreePilotVoiceListen() }) else null,
-                onStopAll = { stopInAppTaskAgent(disablePilot = true) },
-                onProgress = { progressState ->
-                    _deviceHubState.update { it.copy(inAppAgent = progressState) }
-                }
-            )
-            val summary = finalState.completedSummary ?: finalState.errorMessage
-            if (!summary.isNullOrBlank()) {
-                repository.addMessage(MessageRole.JARVIS, summary, InteractionMode.HUD)
-                repository.logAction("core/in_app_agent", "${finalState.targetAppLabel}: $summary")
-                if (speakResult) {
-                    runCatching { voiceEngine.speak(summary) }
-                    if (pilotKeepBanner && finalState.errorMessage == null) {
-                        scheduleHandsFreeFollowUpListen()
+            voiceEngine.setPilotTaskBusy(true)
+            try {
+                val finalState = inAppTaskAgent.runTaskOnCurrentScreen(
+                    goal = cleanGoal,
+                    settings = curSettings,
+                    explicitGeminiKey = geminiKey,
+                    keepHandsFreeBanner = pilotKeepBanner,
+                    onVoiceTap = if (pilotKeepBanner) ({ triggerHandsFreePilotVoiceListen() }) else null,
+                    onStopAll = { stopInAppTaskAgent(disablePilot = true) },
+                    onProgress = { progressState ->
+                        _deviceHubState.update { it.copy(inAppAgent = progressState) }
+                    }
+                )
+                val summary = finalState.completedSummary ?: finalState.errorMessage
+                if (!summary.isNullOrBlank()) {
+                    repository.addMessage(MessageRole.JARVIS, summary, InteractionMode.HUD)
+                    repository.logAction("core/in_app_agent", "${finalState.targetAppLabel}: $summary")
+                    // In Stealth Turbo mode, stay silent on fast successes so mic re-arms in 120ms;
+                    // only speak aloud when requested or if Safety Shield / error intervened.
+                    if (speakResult || finalState.errorMessage != null) {
+                        runCatching { voiceEngine.speak(summary) }
                     }
                 }
+            } finally {
+                voiceEngine.setPilotTaskBusy(false)
             }
         }
     }
@@ -6068,7 +6177,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         inAppAgentJob?.cancel()
-        inAppTaskAgent.requestStop(dismissBanner = false)
+        inAppTaskAgent.requestStop(dismissBanner = true)
         pauseLiveSoulSilently("Paused for safe In-App Task Agent")
         voiceEngine.stopSpeaking()
 
@@ -6081,7 +6190,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         val agentHandler = CoroutineExceptionHandler { _, throwable ->
             if (throwable is CancellationException) return@CoroutineExceptionHandler
             Log.e(TAG, "InAppTaskAgent coroutine guarded", throwable)
-            if (!pilotKeepBanner) JarvisAccessibilityBridge.dismissAgentStopBanner()
+            voiceEngine.setPilotTaskBusy(false)
+            JarvisAccessibilityBridge.dismissAgentStopBanner()
             _deviceHubState.update {
                 it.copy(
                     inAppAgent = it.inAppAgent.copy(
@@ -6093,28 +6203,30 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         inAppAgentJob = viewModelScope.launch(agentHandler) {
-            val finalState = inAppTaskAgent.runTask(
-                appQuery = cleanApp,
-                goal = cleanGoal,
-                settings = curSettings,
-                explicitGeminiKey = geminiKey,
-                keepHandsFreeBanner = pilotKeepBanner,
-                onVoiceTap = if (pilotKeepBanner) ({ triggerHandsFreePilotVoiceListen() }) else null,
-                onStopAll = { stopInAppTaskAgent(disablePilot = true) },
-                onProgress = { progressState ->
-                    _deviceHubState.update { it.copy(inAppAgent = progressState) }
-                }
-            )
-            val summary = finalState.completedSummary ?: finalState.errorMessage
-            if (!summary.isNullOrBlank()) {
-                repository.addMessage(MessageRole.JARVIS, summary, InteractionMode.HUD)
-                repository.logAction("core/in_app_agent", "${finalState.targetAppLabel}: $summary")
-                if (speakResult) {
-                    runCatching { voiceEngine.speak(summary) }
-                    if (pilotKeepBanner && finalState.errorMessage == null) {
-                        scheduleHandsFreeFollowUpListen()
+            voiceEngine.setPilotTaskBusy(true)
+            try {
+                val finalState = inAppTaskAgent.runTask(
+                    appQuery = cleanApp,
+                    goal = cleanGoal,
+                    settings = curSettings,
+                    explicitGeminiKey = geminiKey,
+                    keepHandsFreeBanner = pilotKeepBanner,
+                    onVoiceTap = if (pilotKeepBanner) ({ triggerHandsFreePilotVoiceListen() }) else null,
+                    onStopAll = { stopInAppTaskAgent(disablePilot = true) },
+                    onProgress = { progressState ->
+                        _deviceHubState.update { it.copy(inAppAgent = progressState) }
+                    }
+                )
+                val summary = finalState.completedSummary ?: finalState.errorMessage
+                if (!summary.isNullOrBlank()) {
+                    repository.addMessage(MessageRole.JARVIS, summary, InteractionMode.HUD)
+                    repository.logAction("core/in_app_agent", "${finalState.targetAppLabel}: $summary")
+                    if (speakResult || finalState.errorMessage != null) {
+                        runCatching { voiceEngine.speak(summary) }
                     }
                 }
+            } finally {
+                voiceEngine.setPilotTaskBusy(false)
             }
         }
     }
@@ -6123,6 +6235,11 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         inAppTaskAgent.requestStop(dismissBanner = true)
         inAppAgentJob?.cancel()
         inAppAgentJob = null
+        if (disablePilot) {
+            voiceEngine.setPilotContinuousMode(false)
+        } else {
+            voiceEngine.setPilotTaskBusy(false)
+        }
         JarvisAccessibilityBridge.dismissAgentStopBanner()
         _deviceHubState.update {
             it.copy(

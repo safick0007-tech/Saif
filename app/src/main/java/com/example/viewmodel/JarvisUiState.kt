@@ -19,11 +19,19 @@ import com.example.data.GroundingCitation
 
 enum class JarvisTab(val title: String) {
     HUD("HUD"),
+    STUDIO("Studio"),
     AGENTS("Agents"),
     ACTIONS("Actions"),
     VAULT("Vault"),
     CONTROL("Control")
 }
+
+data class StudioVoiceDirective(
+    val subTab: com.example.core.ytstudio.StudioSubTab,
+    val topic: String = "",
+    val autoTriggerAction: Boolean = false,
+    val token: Long = System.currentTimeMillis()
+)
 
 enum class AgentSubTab(val title: String) {
     RESEARCH("Deep Research"),

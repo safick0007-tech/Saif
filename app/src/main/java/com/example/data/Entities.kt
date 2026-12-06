@@ -195,6 +195,36 @@ data class ScheduledPhotoJobEntity(
     val createdAt: Long = System.currentTimeMillis()
 )
 
+@Entity(tableName = "yt_viral_messages")
+data class YouTubeViralMessageEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val messageType: String, // ViralMessageType.name
+    val headline: String,
+    val summaryBn: String,
+    val bodyDetailBn: String,
+    val topicQuery: String = "",
+    val payloadJson: String = "",
+    val isRead: Boolean = false,
+    val isFromAutoRadar: Boolean = false,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "yt_scheduled_uploads")
+data class YouTubeScheduledUploadEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val videoUriString: String = "",
+    val videoDisplayName: String = "",
+    val title: String,
+    val description: String = "",
+    val tagsCsv: String = "",
+    val videoFormat: String = "SHORTS", // SHORTS or LONG
+    val visibilityMode: String = "SCHEDULED", // SCHEDULED or UNLISTED
+    val scheduledAtMillis: Long,
+    val peakTimeReasonBn: String = "",
+    val status: String = "SCHEDULED", // SCHEDULED, READY, PUBLISHED
+    val createdAt: Long = System.currentTimeMillis()
+)
+
 data class AssistantSettings(
     val wakeWord: String = "Hey Jarvis",
     val handsFreeEnabled: Boolean = false,

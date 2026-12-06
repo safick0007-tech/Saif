@@ -13,9 +13,11 @@ import androidx.room.RoomDatabase
         RoutineEntity::class,
         PluginCommandEntity::class,
         ActionLogEntity::class,
-        ScheduledPhotoJobEntity::class
+        ScheduledPhotoJobEntity::class,
+        YouTubeViralMessageEntity::class,
+        YouTubeScheduledUploadEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class JarvisDatabase : RoomDatabase() {
@@ -26,6 +28,7 @@ abstract class JarvisDatabase : RoomDatabase() {
     abstract fun pluginDao(): PluginDao
     abstract fun actionLogDao(): ActionLogDao
     abstract fun scheduledPhotoDao(): ScheduledPhotoDao
+    abstract fun youTubeStudioDao(): YouTubeStudioDao
 
     companion object {
         @Volatile

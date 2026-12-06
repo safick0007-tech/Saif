@@ -1552,4 +1552,29 @@ class JarvisAiEngine {
                 .trim()
         }
     }
+
+    /**
+     * Unified JSON/Vision execution helper for YouTube Viral Studio (Viral Radar, A-to-Z Prompts,
+     * Multimodal Video Frame Critic, and Channel Creator Kit).
+     * Automatically uses Direct Gemini REST or Firebase AI Logic without extra configuration.
+     */
+    suspend fun runCreatorStudioJsonPrompt(
+        prompt: String,
+        bitmaps: List<Bitmap> = emptyList(),
+        settings: AssistantSettings? = null,
+        temperature: Float = 0.55f,
+        timeoutMs: Long = 45_000L
+    ): String {
+        val result = executeGeminiUnified(
+            prompt = prompt,
+            bitmaps = bitmaps,
+            enableGoogleSearch = false,
+            responseMimeType = "application/json",
+            temperature = temperature,
+            timeoutMs = timeoutMs,
+            settings = settings,
+            languageMode = settings?.languageMode ?: "BN"
+        )
+        return result.text
+    }
 }

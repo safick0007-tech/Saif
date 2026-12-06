@@ -59,6 +59,12 @@ sealed interface ParsedCommand {
     data class CurrentScreenTask(val goal: String, val rawInput: String) : ParsedCommand
     data class ToggleGirlfriendMode(val enable: Boolean, val rawInput: String) : ParsedCommand
     data class ScanUserMood(val rawInput: String) : ParsedCommand
+    data class OpenYouTubeStudio(
+        val subTab: com.example.core.ytstudio.StudioSubTab,
+        val topic: String = "",
+        val autoTriggerAction: Boolean = false,
+        val isBangla: Boolean = true
+    ) : ParsedCommand
     data class AskAi(val prompt: String) : ParsedCommand
 }
 
@@ -175,6 +181,68 @@ object CommandRouter {
             text.contains("স্যুট রিপোর্ট")
         if (isSuitDiagnostics) {
             return ParsedCommand.RunSuitDiagnostics(isBangla = isBangla)
+        }
+
+        // 0d2. YouTube Viral Studio & Creator Growth commands
+        val isYtStudioOpen = lower.contains("youtube studio") ||
+            lower.contains("yt studio") ||
+            lower.contains("viral studio") ||
+            lower.contains("creator studio") ||
+            text.contains("ইউটিউব স্টুডিও") ||
+            text.contains("ভাইরাল স্টুডিও") ||
+            text.contains("ক্রিয়েটর স্টুডিও") ||
+            text.contains("ক্রিয়েটর স্টুডিও")
+        val isYtViralScan = lower.contains("viral video") ||
+            lower.contains("viral trend") ||
+            lower.contains("check viral") ||
+            text.contains("ভাইরাল ভিডিও") ||
+            text.contains("ভাইরাল ট্রেন্ড") ||
+            text.contains("কি ভিডিও ভাইরাল") ||
+            text.contains("কী ভিডিও ভাইরাল") ||
+            (text.contains("ভিউ") && (text.contains("বাড়") || text.contains("বাড়") || text.contains("চ্যানেল")))
+        val isYtVideoReview = lower.contains("review my video") ||
+            lower.contains("video critic") ||
+            lower.contains("check my video") ||
+            (text.contains("ভিডিও") && (text.contains("রিভিউ") || text.contains("ভুল") || text.contains("চেক করে দাও")))
+        val isYtChannelCreate = lower.contains("create youtube channel") ||
+            lower.contains("channel branding") ||
+            lower.contains("channel kit") ||
+            (text.contains("চ্যানেল") && (text.contains("ক্রিয়েট") || text.contains("ক্রিয়েট") || text.contains("তৈরি") || text.contains("খুল")))
+        val isYtPromptCmd = (lower.contains("ai video prompt") || lower.contains("viral prompt") ||
+            text.contains("ভিডিও প্রম্পট") || text.contains("ভাইরাল প্রম্পট") ||
+            text.contains("টাইটেল ডিসক্রিপশন") || text.contains("টাইটেল ও ট্যাগ"))
+        val isYtScheduleCmd = (lower.contains("schedule video") || lower.contains("best time to upload") ||
+            (text.contains("ভিডিও") && (text.contains("সিডিউল") || text.contains("কোন টাইমে") || text.contains("কোন সময়ে") || text.contains("কোন সময়ে"))))
+
+        when {
+            isYtVideoReview -> return ParsedCommand.OpenYouTubeStudio(
+                subTab = com.example.core.ytstudio.StudioSubTab.VIDEO_CRITIC,
+                isBangla = isBangla
+            )
+            isYtChannelCreate -> return ParsedCommand.OpenYouTubeStudio(
+                subTab = com.example.core.ytstudio.StudioSubTab.CHANNEL_KIT,
+                autoTriggerAction = true,
+                isBangla = isBangla
+            )
+            isYtScheduleCmd -> return ParsedCommand.OpenYouTubeStudio(
+                subTab = com.example.core.ytstudio.StudioSubTab.SCHEDULER,
+                isBangla = isBangla
+            )
+            isYtPromptCmd -> return ParsedCommand.OpenYouTubeStudio(
+                subTab = com.example.core.ytstudio.StudioSubTab.AI_PROMPT,
+                topic = text,
+                autoTriggerAction = true,
+                isBangla = isBangla
+            )
+            isYtViralScan -> return ParsedCommand.OpenYouTubeStudio(
+                subTab = com.example.core.ytstudio.StudioSubTab.INBOX,
+                autoTriggerAction = true,
+                isBangla = isBangla
+            )
+            isYtStudioOpen -> return ParsedCommand.OpenYouTubeStudio(
+                subTab = com.example.core.ytstudio.StudioSubTab.INBOX,
+                isBangla = isBangla
+            )
         }
 
         // 0e. Girlfriend Mode toggle ("গার্লফ্রেন্ড মোড চালু করো" / "girlfriend mode on/off")
@@ -347,6 +415,170 @@ object CommandRouter {
             (lower.contains("open") || lower.contains("setting") || lower.contains("adjust"))
         ) {
             return ParsedCommand.OpenSetting("brightness")
+        }
+
+        // 6b. Ultra-Fast Hands-Free Screen Gestures, Navigation, Direct Typing, Send & On-Screen Video Play
+        // Placed ahead of Media/YouTube parsers so rapid Pilot commands execute instantaneously (<50ms)
+        if (lower == "go back" || lower == "back" || lower == "press back" ||
+            text == "পিছনে যাও" || text == "পেছনে যাও" || text == "ব্যাকে যাও" ||
+            text == "ব্যাক করো" || text == "ব্যাক কর" || text == "ব্যাক" || text == "আগের পেজে যাও"
+        ) {
+            return ParsedCommand.AccessibilityGlobal(SafeGlobalAction.BACK)
+        }
+        if (lower == "go home" || lower == "home screen" || lower == "go to home" ||
+            text == "হোমে যাও" || text == "হোম স্ক্রিনে যাও" || text == "হোম স্ক্রিন" || text == "হোম"
+        ) {
+            return ParsedCommand.AccessibilityGlobal(SafeGlobalAction.HOME)
+        }
+        if (lower == "open recents" || lower == "recent apps" || lower == "recents" ||
+            text == "রিসেন্ট অ্যাপ" || text == "রিসেন্ট অ্যাপস" || text == "রিসেন্টস"
+        ) {
+            return ParsedCommand.AccessibilityGlobal(SafeGlobalAction.RECENTS)
+        }
+        if (lower == "open notifications" || lower == "show notifications" ||
+            text.contains("নোটিফিকেশন খোলো") || text.contains("নোটিফিকেশন নামাও") || text.contains("নোটিফিকেশন দেখাও")
+        ) {
+            return ParsedCommand.AccessibilityGlobal(SafeGlobalAction.NOTIFICATIONS)
+        }
+        if (lower.contains("take screenshot") || lower == "screenshot" || text.contains("স্ক্রিনশট")) {
+            return ParsedCommand.AccessibilityGlobal(SafeGlobalAction.SCREENSHOT)
+        }
+
+        // Scroll Down (finger drags bottom-to-top to reveal content below)
+        val isScrollDown = lower.contains("scroll down") ||
+            lower.contains("swipe up") ||
+            lower.contains("next reel") ||
+            lower.contains("next video") ||
+            lower.contains("next short") ||
+            text.contains("নিচের থেকে উপরে") ||
+            text.contains("নিচে থেকে উপরে") ||
+            text.contains("নিচ থেকে উপরে") ||
+            text.contains("উপরের দিকে টান") ||
+            text.contains("ওপরের দিকে টান") ||
+            text.contains("উপরে টান") ||
+            text.contains("নিচে স্ক্রল") ||
+            text.contains("নিচে নামো") ||
+            text.contains("নিচে যাও") ||
+            text.contains("স্ক্রল ডাউন") ||
+            text.contains("পরের ভিডিও") ||
+            text.contains("পরের রিল") ||
+            text.contains("নেক্সট রিল") ||
+            text.contains("নেক্সট ভিডিও") ||
+            text == "স্ক্রল করো" || text == "এসকরোল করো" || text == "স্ক্রল কর"
+        if (isScrollDown) {
+            return ParsedCommand.AccessibilityGesture(SafeGestureDirection.SCROLL_DOWN)
+        }
+
+        // Scroll Up (finger drags top-to-bottom to reveal content above)
+        val isScrollUp = lower.contains("scroll up") ||
+            lower.contains("swipe down") ||
+            lower.contains("previous reel") ||
+            lower.contains("previous video") ||
+            text.contains("উপরের থেকে নিচে") ||
+            text.contains("উপরে থেকে নিচে") ||
+            text.contains("ওপরের থেকে নিচে") ||
+            text.contains("ওপরে থেকে নিচে") ||
+            text.contains("নিচের দিকে টান") ||
+            text.contains("নিচে টান") ||
+            text.contains("উপরে স্ক্রল") ||
+            text.contains("ওপরে স্ক্রল") ||
+            text.contains("উপরে ওঠো") ||
+            text.contains("উপরে উঠো") ||
+            text.contains("উপরে যাও") ||
+            text.contains("ওপরে যাও") ||
+            text.contains("স্ক্রল আপ") ||
+            text.contains("আগের ভিডিও") ||
+            text.contains("আগের রিল")
+        if (isScrollUp) {
+            return ParsedCommand.AccessibilityGesture(SafeGestureDirection.SCROLL_UP)
+        }
+
+        // Horizontal Swipes (Left / Right)
+        val isSwipeLeft = lower.contains("swipe left") ||
+            text.contains("বামে সোয়াইপ") ||
+            text.contains("বামে সোয়াইপ") ||
+            text.contains("ডান থেকে বামে") ||
+            text.contains("বামে টান") ||
+            text.contains("বাম দিকে টান") ||
+            text.contains("বামে সরা")
+        if (isSwipeLeft) {
+            return ParsedCommand.AccessibilityGesture(SafeGestureDirection.SWIPE_LEFT)
+        }
+        val isSwipeRight = lower.contains("swipe right") ||
+            text.contains("ডানে সোয়াইপ") ||
+            text.contains("ডানে সোয়াইপ") ||
+            text.contains("বাম থেকে ডানে") ||
+            text.contains("ডানে টান") ||
+            text.contains("ডান দিকে টান") ||
+            text.contains("ডানে সরা")
+        if (isSwipeRight) {
+            return ParsedCommand.AccessibilityGesture(SafeGestureDirection.SWIPE_RIGHT)
+        }
+
+        // Instant On-Screen Send Button ("সেন্ড করো", "মেসেজ সেন্ড করো", "পাঠিয়ে দাও", "পাঠাও", "send")
+        val isBareSendCmd = lower == "send" ||
+            lower == "send it" ||
+            lower == "send message" ||
+            lower == "press send" ||
+            lower == "tap send" ||
+            text == "সেন্ড" ||
+            text == "সেন্ড করো" ||
+            text == "সেন্ড কর" ||
+            text == "মেসেজ সেন্ড করো" ||
+            text == "মেসেজ সেন্ড কর" ||
+            text == "মেসেজ পাঠাও" ||
+            text == "মেসেজ পাঠিয়ে দাও" ||
+            text == "মেসেজ পাঠিয়ে দাও" ||
+            text == "পাঠিয়ে দাও" ||
+            text == "পাঠিয়ে দাও" ||
+            text == "পাঠাও"
+        if (isBareSendCmd) {
+            return ParsedCommand.CurrentScreenTask(goal = text, rawInput = text)
+        }
+
+        // Instant On-Screen Video Play / Tap First Video ("ভিডিও প্লে করো", "ভিডিও পেলে করো", "প্রথম ভিডিও চালাও")
+        val isOnScreenVideoPlay = lower == "play video" ||
+            lower == "play this video" ||
+            lower == "play first video" ||
+            lower == "play the first video" ||
+            lower == "play second video" ||
+            text == "ভিডিও প্লে করো" ||
+            text == "ভিডিও প্লে কর" ||
+            text == "ভিডিও পেলে করো" ||
+            text == "ভিডিও পেলে কর" ||
+            text == "ভিডিও চালাও" ||
+            text == "ভিডিওটা চালাও" ||
+            text == "প্রথম ভিডিও চালাও" ||
+            text == "প্রথম ভিডিও প্লে করো" ||
+            text == "প্রথম ভিডিও পেলে করো" ||
+            text == "দ্বিতীয় ভিডিও চালাও" ||
+            text == "দ্বিতীয় ভিডিও চালাও" ||
+            text == "প্লে করো" ||
+            text == "পেলে করো"
+        if (isOnScreenVideoPlay) {
+            return ParsedCommand.CurrentScreenTask(goal = text, rawInput = text)
+        }
+
+        // Direct Fast Typing (optionally combined with instant Send)
+        val fastTypeRegex = Regex(
+            "^(?:type|write|enter\\s+text|টাইপ\\s*করো|টাইপ\\s*কর|লেখো|লিখো|লিখে\\s*দাও|মেসেজ\\s*লেখো|মেসেজ\\s*লিখো)\\s+(.+)$",
+            RegexOption.IGNORE_CASE
+        )
+        fastTypeRegex.find(text)?.let { match ->
+            val rawPayload = match.groupValues[1].trim()
+            if (rawPayload.isNotBlank()) {
+                val alsoSend = rawPayload.contains("সেন্ড") ||
+                    rawPayload.contains("পাঠিয়ে দাও") ||
+                    rawPayload.contains("পাঠিয়ে দাও") ||
+                    rawPayload.endsWith("পাঠাও") ||
+                    rawPayload.lowercase().endsWith(" and send") ||
+                    rawPayload.lowercase().endsWith(" then send")
+                return if (alsoSend) {
+                    ParsedCommand.CurrentScreenTask(goal = text, rawInput = text)
+                } else {
+                    ParsedCommand.AccessibilityType(rawPayload)
+                }
+            }
         }
 
         // 7. Voice-Activated Music, Streaming, Local Audio & Universal Media/Volume Controls
@@ -603,43 +835,16 @@ object CommandRouter {
             return ParsedCommand.FlightLookup(text)
         }
 
-        // 15. Hands-Free Android Accessibility Actions (Global, Gestures, Click by text, Assist Typing)
-        if (lower == "go back" || lower == "back" || text == "পিছনে যাও") {
-            return ParsedCommand.AccessibilityGlobal(SafeGlobalAction.BACK)
-        }
-        if (lower == "go home" || lower == "home screen" || text == "হোমে যাও") {
-            return ParsedCommand.AccessibilityGlobal(SafeGlobalAction.HOME)
-        }
-        if (lower == "open recents" || lower == "recent apps" || lower == "recents") {
-            return ParsedCommand.AccessibilityGlobal(SafeGlobalAction.RECENTS)
-        }
-        if (lower == "open notifications" || lower == "show notifications" || text.contains("নোটিফিকেশন খোলো")) {
-            return ParsedCommand.AccessibilityGlobal(SafeGlobalAction.NOTIFICATIONS)
-        }
-        if (lower.contains("take screenshot") || lower == "screenshot" || text.contains("স্ক্রিনশট")) {
-            return ParsedCommand.AccessibilityGlobal(SafeGlobalAction.SCREENSHOT)
-        }
-        if (lower.contains("scroll down") || text.contains("নিচে স্ক্রল")) {
-            return ParsedCommand.AccessibilityGesture(SafeGestureDirection.SCROLL_DOWN)
-        }
-        if (lower.contains("scroll up") || text.contains("উপরে স্ক্রল")) {
-            return ParsedCommand.AccessibilityGesture(SafeGestureDirection.SCROLL_UP)
-        }
-        if (lower.contains("swipe left") || text.contains("বামে সোয়াইপ")) {
-            return ParsedCommand.AccessibilityGesture(SafeGestureDirection.SWIPE_LEFT)
-        }
-        if (lower.contains("swipe right") || text.contains("ডানে সোয়াইপ")) {
-            return ParsedCommand.AccessibilityGesture(SafeGestureDirection.SWIPE_RIGHT)
-        }
+        // 15. Hands-Free Android Accessibility Tap/Click & Fallback Typing
         val tapRegex = Regex("^(?:tap|click|press|ট্যাপ|ক্লিক)\\s+(?:on\\s+)?(.+)$", RegexOption.IGNORE_CASE)
         tapRegex.find(text)?.let { match ->
             val target = match.groupValues[1].trim()
             if (target.isNotBlank()) return ParsedCommand.AccessibilityClick(target)
         }
-        val typeRegex = Regex("^(?:type|enter\\s+text|টাইপ\\s+করো)\\s+(.+)$", RegexOption.IGNORE_CASE)
-        typeRegex.find(text)?.let { match ->
-            val toType = match.groupValues[1].trim()
-            if (toType.isNotBlank()) return ParsedCommand.AccessibilityType(toType)
+        val bnTrailingTapRegex = Regex("^(.{2,40}?)\\s+(?:বাটনে\\s+|অপশনে\\s+)?(?:ট্যাপ|ক্লিক|চাপো)\\s*(?:করো|কর)?$")
+        bnTrailingTapRegex.find(text)?.let { match ->
+            val target = match.groupValues[1].trim()
+            if (target.isNotBlank()) return ParsedCommand.AccessibilityClick(target)
         }
 
         // 16. Default: Route to Gemini AI Logic with Google Search Grounding & Memory Vault

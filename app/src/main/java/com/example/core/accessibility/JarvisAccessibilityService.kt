@@ -642,27 +642,27 @@ class JarvisAccessibilityService : AccessibilityService() {
         val path = Path().apply {
             when (direction) {
                 SafeGestureDirection.SCROLL_DOWN -> {
-                    moveTo(w * 0.5f, h * 0.72f)
-                    lineTo(w * 0.5f, h * 0.28f)
+                    moveTo(w * 0.5f, h * 0.78f)
+                    lineTo(w * 0.5f, h * 0.22f)
                 }
                 SafeGestureDirection.SCROLL_UP -> {
-                    moveTo(w * 0.5f, h * 0.28f)
-                    lineTo(w * 0.5f, h * 0.72f)
+                    moveTo(w * 0.5f, h * 0.22f)
+                    lineTo(w * 0.5f, h * 0.78f)
                 }
                 SafeGestureDirection.SWIPE_LEFT -> {
-                    moveTo(w * 0.82f, h * 0.5f)
-                    lineTo(w * 0.18f, h * 0.5f)
+                    moveTo(w * 0.85f, h * 0.5f)
+                    lineTo(w * 0.15f, h * 0.5f)
                 }
                 SafeGestureDirection.SWIPE_RIGHT -> {
-                    moveTo(w * 0.18f, h * 0.5f)
-                    lineTo(w * 0.82f, h * 0.5f)
+                    moveTo(w * 0.15f, h * 0.5f)
+                    lineTo(w * 0.85f, h * 0.5f)
                 }
             }
         }
 
         return try {
             val gesture = GestureDescription.Builder()
-                .addStroke(GestureDescription.StrokeDescription(path, 0L, 280L))
+                .addStroke(GestureDescription.StrokeDescription(path, 0L, 175L))
                 .build()
             val dispatched = dispatchGesture(gesture, null, null)
             val msg = if (dispatched) "Performed ${direction.label}." else "Gesture dispatch failed."
@@ -1367,7 +1367,7 @@ class JarvisAccessibilityService : AccessibilityService() {
             val safeX = x.coerceIn(4, (metrics.widthPixels - 4).coerceAtLeast(4)).toFloat()
             val safeY = y.coerceIn(4, (metrics.heightPixels - 4).coerceAtLeast(4)).toFloat()
             val path = Path().apply { moveTo(safeX, safeY) }
-            val stroke = GestureDescription.StrokeDescription(path, 0L, 85L)
+            val stroke = GestureDescription.StrokeDescription(path, 0L, 45L)
             val gesture = GestureDescription.Builder().addStroke(stroke).build()
             val ok = dispatchGesture(gesture, null, null)
             AccessibilityActionResult(ok, if (ok) "Tapped ($x, $y)" else "Tap failed")
@@ -1443,115 +1443,17 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Compact floating top banner with instant red STOP button (and optional Voice Mic trigger
-     * for Hands-Free Pilot Mode) while In-App Task Agent is active.
-     * Uses TYPE_ACCESSIBILITY_OVERLAY (zero SYSTEM_ALERT_WINDOW permission needed).
+     * Stealth Pilot Mode: intentionally keeps the screen 100% clean with zero floating top overlay bar.
+     * Any previously attached banner view is immediately dismissed so nothing blocks app icons or UI.
      */
     fun showAgentStopBannerOverlay(
         statusText: String,
         onStop: () -> Unit,
         onVoiceTap: (() -> Unit)? = null
     ) {
-        mainHandler.post {
-            try {
-                agentStopCallback = onStop
-                agentVoiceCallback = onVoiceTap
-
-                if (agentStopBannerView != null && agentStopStatusText != null) {
-                    agentStopStatusText?.text = statusText
-                    agentVoiceBtn?.visibility = if (onVoiceTap != null) View.VISIBLE else View.GONE
-                    return@post
-                }
-                val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return@post
-                val density = resources.displayMetrics.density
-                fun dp(v: Int): Int = (v * density).toInt()
-
-                val container = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding(dp(12), dp(8), dp(10), dp(8))
-                    background = GradientDrawable().apply {
-                        setColor(Color.parseColor("#E604111E"))
-                        cornerRadius = dp(20).toFloat()
-                        setStroke(dp(1), Color.parseColor("#00E5FF"))
-                    }
-                }
-
-                val tv = TextView(this).apply {
-                    text = statusText
-                    setTextColor(Color.parseColor("#E6FCFF"))
-                    textSize = 12f
-                    maxLines = 1
-                }
-                val tvParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    marginEnd = dp(6)
-                }
-
-                val micBtn = Button(this).apply {
-                    text = "বলুন"
-                    setTextColor(Color.parseColor("#04111E"))
-                    textSize = 11f
-                    setPadding(dp(10), dp(4), dp(10), dp(4))
-                    minHeight = dp(32)
-                    minimumHeight = dp(32)
-                    visibility = if (onVoiceTap != null) View.VISIBLE else View.GONE
-                    background = GradientDrawable().apply {
-                        setColor(Color.parseColor("#00E5FF"))
-                        cornerRadius = dp(12).toFloat()
-                    }
-                    setOnClickListener {
-                        agentVoiceCallback?.invoke()
-                    }
-                }
-                val micParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    marginEnd = dp(6)
-                }
-
-                val stopBtn = Button(this).apply {
-                    text = "STOP"
-                    setTextColor(Color.WHITE)
-                    textSize = 11f
-                    setPadding(dp(10), dp(4), dp(10), dp(4))
-                    minHeight = dp(32)
-                    minimumHeight = dp(32)
-                    background = GradientDrawable().apply {
-                        setColor(Color.parseColor("#D32F2F"))
-                        cornerRadius = dp(12).toFloat()
-                    }
-                    setOnClickListener {
-                        val cb = agentStopCallback
-                        dismissAgentStopBannerSafely()
-                        cb?.invoke()
-                    }
-                }
-
-                container.addView(tv, tvParams)
-                container.addView(micBtn, micParams)
-                container.addView(stopBtn)
-
-                val params = WindowManager.LayoutParams(
-                    WindowManager.LayoutParams.MATCH_PARENT,
-                    WindowManager.LayoutParams.WRAP_CONTENT,
-                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
-                    PixelFormat.TRANSLUCENT
-                ).apply {
-                    gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                    y = dp(36)
-                    horizontalMargin = 0.04f
-                }
-
-                wm.addView(container, params)
-                agentStopBannerView = container
-                agentStopStatusText = tv
-                agentVoiceBtn = micBtn
-            } catch (t: Throwable) {
-                Log.w(TAG, "Agent stop banner could not be displayed: ${t.message}")
-            }
-        }
+        agentStopCallback = onStop
+        agentVoiceCallback = onVoiceTap
+        dismissAgentStopBannerSafely()
     }
 
     fun dismissAgentStopBannerSafely() {

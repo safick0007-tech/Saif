@@ -79,6 +79,7 @@ import com.example.core.livesoul.LiveSoulUiState
 import com.example.core.mood.MoodSensorUiState
 import com.example.core.notifications.NotificationReaderUiState
 import com.example.data.AssistantSettings
+import com.example.ui.components.GirlfriendModeSettingsCard
 import com.example.ui.components.HandsFreeCommsSettingsCard
 import com.example.ui.components.HolographicCaptionsSettingsCard
 import com.example.ui.components.HudGlassCard
@@ -129,6 +130,8 @@ fun ControlDashboardScreen(
     onSaveAndVerifyGeminiKey: (String, String) -> Unit,
     onClearGeminiKey: () -> Unit,
     onToggleMoodSensor: (Boolean) -> Unit,
+    onScanMoodNow: () -> Unit = {},
+    onToggleGirlfriendMode: (Boolean) -> Unit = {},
     onToggleNotificationReader: (Boolean) -> Unit,
     onOpenNotificationAccessSettings: () -> Unit,
     onOpenDndPolicySettings: () -> Unit,
@@ -187,6 +190,14 @@ fun ControlDashboardScreen(
             )
         }
 
+        // 00-GF. Dedicated Girlfriend Mode (গার্লফ্রেন্ড মোড ❤️) Quick Control Card
+        item {
+            GirlfriendModeSettingsCard(
+                settings = settings,
+                onToggleGirlfriendMode = onToggleGirlfriendMode
+            )
+        }
+
         // 00. 7-Model Animated Theme Studio + Auto-Matched Gemini Studio Voice Mapping + Test Voice
         item {
             JarvisThemeStudioCard(
@@ -203,7 +214,8 @@ fun ControlDashboardScreen(
                 settings = settings,
                 ttsEngineStatus = ttsEngineStatus,
                 onUpdateSettings = onUpdateSettings,
-                onTestVoice = onPreviewArchCaptions
+                onTestVoice = onPreviewArchCaptions,
+                onToggleGirlfriendMode = onToggleGirlfriendMode
             )
         }
 
@@ -261,7 +273,8 @@ fun ControlDashboardScreen(
                 moodState = moodSensorState,
                 onToggleMoodSensor = onToggleMoodSensor,
                 onUpdateSettings = onUpdateSettings,
-                onRefreshPermission = onRefreshMoodCameraPermission
+                onRefreshPermission = onRefreshMoodCameraPermission,
+                onScanMoodNow = onScanMoodNow
             )
         }
 

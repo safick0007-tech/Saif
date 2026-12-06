@@ -49,6 +49,7 @@ import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Face
+import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FlashlightOn
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.PhotoLibrary
@@ -117,6 +118,7 @@ import com.example.ui.components.EmpatheticCheckInBanner
 import com.example.ui.components.EnergyOrbMiniGauge
 import com.example.ui.components.HolographicArchCaptionsOverlay
 import com.example.ui.components.HolographicAvatarCanvas
+import com.example.ui.components.HolographicGirlfriendAvatar
 import com.example.ui.components.HolographicMiniPlayerBar
 import com.example.ui.components.HolographicPhotoScannerPanel
 import com.example.ui.components.HudGlassCard
@@ -172,6 +174,8 @@ fun HudHomeScreen(
     onPauseLiveSoulForTyping: () -> Unit,
     onStartOneShotDictation: () -> Unit,
     onToggleMoodSensor: (Boolean) -> Unit,
+    onScanMoodNow: () -> Unit = {},
+    onToggleGirlfriendMode: (Boolean) -> Unit = {},
     onStartLiveSoul: () -> Unit,
     onStopLiveSoul: () -> Unit,
     onToggleLiveSoulPiano: (Boolean) -> Unit,
@@ -428,10 +432,48 @@ fun HudHomeScreen(
                 }
             }
 
-            // 1b-mood. Subtle Stealth Mood & Empathy Telemetry Pill (MOOD: CALM / LOW / HAPPY / SOCIAL: STANDBY)
+            // 1b-mood. Subtle Stealth Mood & Empathy Telemetry Pill (Tap to scan immediately)
+            val isGirlfriendActive = settings.assistantPersonality == "GIRLFRIEND"
             if (settings.moodSensorEnabled) {
                 item(key = "mood_telemetry_badge") {
-                    MoodTelemetryBadge(state = hudState.moodSensor)
+                    MoodTelemetryBadge(
+                        state = hudState.moodSensor,
+                        isGirlfriendMode = isGirlfriendActive,
+                        onTapScanNow = onScanMoodNow
+                    )
+                }
+            } else if (isGirlfriendActive) {
+                item(key = "girlfriend_active_pill") {
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = JarvisGold.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, JarvisGoldBright.copy(alpha = 0.72f)),
+                        modifier = Modifier
+                            .padding(horizontal = 16.dp)
+                            .testTag("hud_girlfriend_mode_pill")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Favorite,
+                                contentDescription = "Girlfriend Mode Active",
+                                tint = JarvisGoldBright,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "GIRLFRIEND MODE ACTIVE ❤️",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFamily = OrbitronFamily,
+                                    color = JarvisGoldBright,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 10.sp
+                                )
+                            )
+                        }
+                    }
                 }
             }
 
@@ -440,6 +482,7 @@ fun HudHomeScreen(
                 item(key = "empathetic_checkin_${checkIn.timestamp}") {
                     EmpatheticCheckInBanner(
                         card = checkIn,
+                        isGirlfriendMode = isGirlfriendActive,
                         onStartLiveSoulWithMood = { launchLiveSoulSafely(fromEmpathyBanner = true) },
                         onPlaySoothingMusic = onEmpathyPlayMusic,
                         onImFine = onEmpathyImFine
@@ -547,8 +590,9 @@ fun HudHomeScreen(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        // Clean top tactical strip: [HUD+FACE] on left, [Mood Sensor] icon on right
+                        // Clean top tactical strip: [HUD+FACE] on left, [Girlfriend ❤️], [Holo-Canvas], [Mood Sensor] on right
                         val moodOn = settings.moodSensorEnabled
+                        val gfActive = settings.assistantPersonality == "GIRLFRIEND"
                         val moodPaused = moodOn && hudState.moodSensor.isPausedBySafety
                         val moodAccent = when {
                             moodPaused -> palette.accentBright
@@ -598,6 +642,14 @@ fun HudHomeScreen(
                                 horizontalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
                                 HudMiniToggleIconButton(
+                                    icon = Icons.Default.Favorite,
+                                    isActive = gfActive,
+                                    accentColor = JarvisGoldBright,
+                                    contentDescription = if (gfActive) "Disable Girlfriend Mode" else "Enable Girlfriend Mode",
+                                    testTagName = "girlfriend_mode_home_toggle",
+                                    onClick = { onToggleGirlfriendMode(!gfActive) }
+                                )
+                                HudMiniToggleIconButton(
                                     icon = androidx.compose.material.icons.Icons.Default.ViewInAr,
                                     isActive = hudState.holoCanvas.isOpen,
                                     accentColor = palette.primaryBright,
@@ -618,13 +670,13 @@ fun HudHomeScreen(
 
                         Spacer(Modifier.height(2.dp))
 
-                        // Main Holographic Stage — Smooth Holographic Morph: Arc Reactor / 3D Face <-> Inline Holo-Canvas
-                        val stageHeight = if (hudState.holoCanvas.isOpen) {
-                            485.dp
-                        } else if (settings.avatarMode && !settings.avatarFullFocus) {
-                            380.dp
-                        } else {
-                            326.dp
+                        // Main Holographic Stage — Smooth Holographic Morph: Arc Reactor / 3D Face / Girlfriend Hologram <-> Inline Holo-Canvas
+                        val stageHeight = when {
+                            hudState.holoCanvas.isOpen -> 485.dp
+                            gfActive && settings.avatarFullFocus -> 392.dp
+                            gfActive && settings.avatarMode -> 454.dp
+                            settings.avatarMode && !settings.avatarFullFocus -> 380.dp
+                            else -> 326.dp
                         }
                         AnimatedContent(
                             targetState = hudState.holoCanvas.isOpen,
@@ -663,37 +715,64 @@ fun HudHomeScreen(
                                     contentAlignment = Alignment.TopCenter
                                 ) {
                                     if (settings.avatarFullFocus) {
-                                        HolographicAvatarCanvas(
-                                            reactorState = hudState.reactorState,
-                                            visemeLevel = hudState.visemeLevel,
-                                            visemeShape = hudState.visemeShape,
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .height(274.dp)
-                                                .align(Alignment.Center)
-                                        )
-                                    } else {
-                                        ArcReactorCanvas(
-                                            reactorState = hudState.reactorState,
-                                            audioLevel = hudState.audioLevel,
-                                            detectedMood = hudState.moodSensor.detectedMood,
-                                            modifier = Modifier
-                                                .padding(top = 22.dp)
-                                                .size(268.dp)
-                                                .align(Alignment.TopCenter)
-                                        )
-                                        // Complete 3D Wireframe Face centered in exact 182dp proportions;
-                                        // full width lets female flowing hair & Aero Glow lip waveform sweep unclipped!
-                                        if (settings.avatarMode) {
+                                        if (gfActive) {
+                                            HolographicGirlfriendAvatar(
+                                                reactorState = hudState.reactorState,
+                                                visemeLevel = hudState.visemeLevel,
+                                                visemeShape = hudState.visemeShape,
+                                                detectedMood = hudState.moodSensor.detectedMood,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(366.dp)
+                                                    .align(Alignment.Center)
+                                            )
+                                        } else {
                                             HolographicAvatarCanvas(
                                                 reactorState = hudState.reactorState,
                                                 visemeLevel = hudState.visemeLevel,
                                                 visemeShape = hudState.visemeShape,
                                                 modifier = Modifier
                                                     .fillMaxWidth()
-                                                    .height(184.dp)
-                                                    .align(Alignment.BottomCenter)
+                                                    .height(274.dp)
+                                                    .align(Alignment.Center)
                                             )
+                                        }
+                                    } else {
+                                        ArcReactorCanvas(
+                                            reactorState = hudState.reactorState,
+                                            audioLevel = hudState.audioLevel,
+                                            detectedMood = hudState.moodSensor.detectedMood,
+                                            modifier = Modifier
+                                                .padding(top = if (gfActive && settings.avatarMode) 6.dp else 22.dp)
+                                                .size(if (gfActive && settings.avatarMode) 196.dp else 268.dp)
+                                                .align(Alignment.TopCenter)
+                                        )
+                                        if (settings.avatarMode) {
+                                            if (gfActive) {
+                                                // Full-bust animated Holographic Iron Man Girl right beneath the Arc Reactor
+                                                HolographicGirlfriendAvatar(
+                                                    reactorState = hudState.reactorState,
+                                                    visemeLevel = hudState.visemeLevel,
+                                                    visemeShape = hudState.visemeShape,
+                                                    detectedMood = hudState.moodSensor.detectedMood,
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .height(294.dp)
+                                                        .align(Alignment.BottomCenter)
+                                                )
+                                            } else {
+                                                // Complete 3D Wireframe Face centered in exact 182dp proportions;
+                                                // full width lets female flowing hair & Aero Glow lip waveform sweep unclipped!
+                                                HolographicAvatarCanvas(
+                                                    reactorState = hudState.reactorState,
+                                                    visemeLevel = hudState.visemeLevel,
+                                                    visemeShape = hudState.visemeShape,
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .height(184.dp)
+                                                        .align(Alignment.BottomCenter)
+                                                )
+                                            }
                                         }
                                     }
 

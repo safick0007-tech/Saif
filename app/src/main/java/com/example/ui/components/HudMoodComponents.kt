@@ -5,6 +5,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -20,6 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CameraFront
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.FaceRetouchingNatural
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.MusicNote
@@ -74,6 +77,8 @@ import com.example.ui.theme.OrbitronFamily
 @Composable
 fun MoodTelemetryBadge(
     state: MoodSensorUiState,
+    isGirlfriendMode: Boolean = false,
+    onTapScanNow: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val accent = when {
@@ -96,7 +101,7 @@ fun MoodTelemetryBadge(
             "MOOD PAUSED • ${state.pauseReason.uppercase()}"
         state.isSamplingFrame -> "MOOD: SCANNING..."
         state.isAnalyzingVision -> "MOOD: ANALYZING..."
-        else -> state.detectedMood.hudBadge
+        else -> "${state.detectedMood.hudBadge}${if (isGirlfriendMode) " • GF ❤️" else ""}"
     }
 
     Surface(
@@ -105,10 +110,17 @@ fun MoodTelemetryBadge(
         border = BorderStroke(1.dp, accent.copy(alpha = 0.65f)),
         modifier = modifier
             .padding(horizontal = 16.dp)
+            .then(
+                if (onTapScanNow != null) {
+                    Modifier.clickable(onClickLabel = "Scan mood now", onClick = onTapScanNow)
+                } else {
+                    Modifier
+                }
+            )
             .testTag("hud_mood_telemetry_badge")
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box(
@@ -134,6 +146,17 @@ fun MoodTelemetryBadge(
                     fontSize = 10.sp
                 )
             )
+            if (onTapScanNow != null && !state.isSamplingFrame && !state.isAnalyzingVision) {
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "TAP TO SCAN",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        color = HudTextSecondary,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                )
+            }
         }
     }
 }
@@ -261,6 +284,7 @@ fun MoodSensorHomeToggleCard(
 @Composable
 fun EmpatheticCheckInBanner(
     card: EmpatheticCheckInCard,
+    isGirlfriendMode: Boolean = false,
     onStartLiveSoulWithMood: () -> Unit,
     onPlaySoothingMusic: () -> Unit,
     onImFine: () -> Unit,
@@ -291,13 +315,18 @@ fun EmpatheticCheckInBanner(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(
                     imageVector = Icons.Default.Favorite,
-                    contentDescription = "JARVIS Empathy Check-in",
+                    contentDescription = "Empathy Check-in",
                     tint = JarvisGoldBright,
                     modifier = Modifier.size(18.dp)
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = if (card.isBangla) "JARVIS EMPATHY // সহানুভূতি বার্তা" else "JARVIS EMPATHY CHECK-IN",
+                    text = when {
+                        isGirlfriendMode && card.isBangla -> "GIRLFRIEND CARE // ভালোবাসার বার্তা ❤️"
+                        isGirlfriendMode -> "GIRLFRIEND CARE CHECK-IN ❤️"
+                        card.isBangla -> "JARVIS EMPATHY // সহানুভূতি বার্তা"
+                        else -> "JARVIS EMPATHY CHECK-IN"
+                    },
                     style = MaterialTheme.typography.labelMedium.copy(
                         fontFamily = OrbitronFamily,
                         color = JarvisGoldBright,
@@ -323,15 +352,17 @@ fun EmpatheticCheckInBanner(
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(min = 48.dp)
                     .testTag("empathy_start_live_soul_button")
             ) {
                 Icon(Icons.Default.GraphicEq, contentDescription = null, modifier = Modifier.size(17.dp))
                 Spacer(Modifier.width(6.dp))
                 Text(
-                    text = if (card.isBangla) {
-                        "জার্ভিসের সাথে কথা বলো / গান শোনো (Start Live Soul)"
-                    } else {
-                        "Talk with JARVIS / Hear a Song (Start Live Soul)"
+                    text = when {
+                        isGirlfriendMode && card.isBangla -> "আমার সাথে কথা বলো / গান শোনো (Live Soul)"
+                        isGirlfriendMode -> "Talk With Me / Hear a Song (Live Soul)"
+                        card.isBangla -> "জার্ভিসের সাথে কথা বলো / গান শোনো (Start Live Soul)"
+                        else -> "Talk with JARVIS / Hear a Song (Start Live Soul)"
                     },
                     fontWeight = FontWeight.Bold,
                     fontSize = 12.sp
@@ -391,7 +422,8 @@ fun MoodSensorSettingsCard(
     moodState: MoodSensorUiState,
     onToggleMoodSensor: (Boolean) -> Unit,
     onUpdateSettings: ((AssistantSettings) -> AssistantSettings) -> Unit,
-    onRefreshPermission: () -> Unit
+    onRefreshPermission: () -> Unit,
+    onScanMoodNow: () -> Unit = {}
 ) {
     val cameraPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -440,7 +472,7 @@ fun MoodSensorSettingsCard(
 
         Spacer(Modifier.height(6.dp))
         Text(
-            text = "Preview-less CameraX front-camera sensor paired with local ML Kit face detection + Gemini Vision. Automatically releases hardware on background, lock screen, phone calls, or Live Vision Camera.",
+            text = "Hybrid on-device ML Kit + RAM-only Gemini Vision + live conversation sentiment fusion. Detects smiles, fatigue, sadness & social context reliably even on slow networks.",
             style = MaterialTheme.typography.bodySmall.copy(color = HudTextSecondary)
         )
 
@@ -461,8 +493,9 @@ fun MoodSensorSettingsCard(
                     )
                 )
                 Text(
-                    text = "Foreground-only • Skips AI completely if no face is visible",
-                    style = MaterialTheme.typography.labelSmall.copy(color = HudTextSecondary)
+                    text = moodState.statusDetail.ifBlank { "Foreground-only • RAM-only analysis" },
+                    style = MaterialTheme.typography.labelSmall.copy(color = ArcCyanBright),
+                    maxLines = 2
                 )
             }
             Switch(
@@ -479,6 +512,44 @@ fun MoodSensorSettingsCard(
                     checkedTrackColor = HudEmerald
                 ),
                 modifier = Modifier.testTag("mood_sensor_settings_switch")
+            )
+        }
+
+        Spacer(Modifier.height(8.dp))
+
+        // Instant "Scan Mood Now" CTA Button (48dp accessible touch target)
+        Button(
+            onClick = {
+                if (!moodState.hasCameraPermission) {
+                    cameraPermLauncher.launch(Manifest.permission.CAMERA)
+                } else {
+                    onScanMoodNow()
+                }
+            },
+            enabled = !moodState.isSamplingFrame && !moodState.isAnalyzingVision,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = ArcCyan,
+                contentColor = HudDeepSpace
+            ),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .testTag("mood_scan_now_button")
+        ) {
+            Icon(
+                imageVector = Icons.Default.FaceRetouchingNatural,
+                contentDescription = "Scan mood now",
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = when {
+                    moodState.isSamplingFrame -> "মুখ স্ক্যান করা হচ্ছে..."
+                    moodState.isAnalyzingVision -> "মুড বিশ্লেষণ করা হচ্ছে..."
+                    else -> "এখনই মুড স্ক্যান করুন (Scan Mood Now)"
+                },
+                fontWeight = FontWeight.Bold
             )
         }
 
@@ -637,6 +708,100 @@ fun MoodSensorSettingsCard(
                 Text(
                     text = "PRIVACY NOTICE: Frames are processed strictly in volatile RAM and discarded immediately after analysis — zero photos are ever saved to storage. Android's system green privacy dot will briefly appear in the status bar whenever the front camera sensor samples a frame.",
                     style = MaterialTheme.typography.labelSmall.copy(color = HudTextPrimary)
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Dedicated, prominent Girlfriend Mode (গার্লফ্রেন্ড মোড ❤️) control card:
+ * - One-tap ON/OFF toggle that activates the deep loving Bengali/English Girlfriend mindset
+ *   across Chat, Live Soul voice calls, and Mood Sensor empathy reactions.
+ * - Automatically pairs a warm female Gemini voice ("Aoede") when switched ON.
+ */
+@Composable
+fun GirlfriendModeSettingsCard(
+    settings: AssistantSettings,
+    onToggleGirlfriendMode: (Boolean) -> Unit
+) {
+    val isActive = settings.assistantPersonality == "GIRLFRIEND"
+    val accent = if (isActive) JarvisGoldBright else ArcCyanBright
+
+    HudGlassCard(accentGold = isActive) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Favorite,
+                    contentDescription = "Girlfriend Mode",
+                    tint = accent,
+                    modifier = Modifier.size(21.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+                Column {
+                    Text(
+                        text = "GIRLFRIEND MODE (গার্লফ্রেন্ড মোড ❤️)",
+                        style = MaterialTheme.typography.labelLarge.copy(
+                            fontFamily = OrbitronFamily,
+                            color = accent,
+                            fontWeight = FontWeight.Bold
+                        )
+                    )
+                    Text(
+                        text = if (isActive) "সক্রিয় • হলোগ্রাফিক আইরন ম্যান গার্ল + মায়াবী নরম মিষ্টি কণ্ঠ (Vindemiatrix)"
+                        else "বন্ধ আছে • চালু করলেই হলোগ্রাফিক আইরন ম্যান গার্ল সামনে এসে কথা বলবে",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            color = if (isActive) HudTextPrimary else HudTextSecondary
+                        )
+                    )
+                }
+            }
+            Spacer(Modifier.width(8.dp))
+            Switch(
+                checked = isActive,
+                onCheckedChange = onToggleGirlfriendMode,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = HudDeepSpace,
+                    checkedTrackColor = JarvisGoldBright,
+                    uncheckedThumbColor = HudTextSecondary,
+                    uncheckedTrackColor = HudDeepSpace
+                ),
+                modifier = Modifier.testTag("girlfriend_mode_settings_switch")
+            )
+        }
+
+        Spacer(Modifier.height(8.dp))
+
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = HudDeepSpace,
+            border = BorderStroke(
+                1.dp,
+                if (isActive) JarvisGoldBright.copy(alpha = 0.6f) else HudBorderCyan
+            ),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = "• চালু করলেই হলোগ্রাফিক আইরন ম্যান গার্ল সামনে আসবে — কথা বলার সাথে ঠোঁট নড়বে, চোখ পলক ফেলবে ও চুল উড়বে।\n• মায়াবী নরম সুইট মেয়েলি কণ্ঠে 'তুমি/জান/সোনা' বলে ভালোবাসা, খুনসুটি ও যত্নে কথা বলবে।\n• মুড সেন্সরে মন খারাপ বা ক্লান্তি দেখলেই নরম গলায় পাশে দাঁড়াবে।",
+                    style = MaterialTheme.typography.bodySmall.copy(color = HudTextPrimary)
+                )
+                Text(
+                    text = "ভয়েস কমান্ড: \"গার্লফ্রেন্ড মোড চালু করো\" / \"গার্লফ্রেন্ড মোড বন্ধ করো\" / \"আমার মুড চেক করো\"",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        color = ArcCyanBright,
+                        fontWeight = FontWeight.SemiBold
+                    )
                 )
             }
         }

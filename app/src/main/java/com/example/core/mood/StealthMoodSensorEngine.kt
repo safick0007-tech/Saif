@@ -76,7 +76,7 @@ class StealthMoodSensorEngine(private val context: Context) {
         val options = FaceDetectorOptions.Builder()
             .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
             .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_ALL)
-            .setMinFaceSize(0.12f)
+            .setMinFaceSize(0.08f)
             .build()
         FaceDetection.getClient(options)
     }
@@ -155,7 +155,7 @@ class StealthMoodSensorEngine(private val context: Context) {
         }
 
         return try {
-            val outcome = withTimeoutOrNull(4_500L) {
+            val outcome = withTimeoutOrNull(8_500L) {
                 captureSingleFrameInternal(provider, lifecycleOwner)
             } ?: StealthSampleOutcome.SkippedOrError("Frame capture timed out")
             outcome
@@ -176,7 +176,9 @@ class StealthMoodSensorEngine(private val context: Context) {
     ): StealthSampleOutcome = suspendCancellableCoroutine { cont ->
         inFlightContinuation = cont
         val finished = AtomicBoolean(false)
+        val isProcessingFrame = AtomicBoolean(false)
         val frameCounter = AtomicInteger(0)
+        val noFaceStreak = AtomicInteger(0)
 
         fun completeOnce(result: StealthSampleOutcome) {
             if (finished.compareAndSet(false, true)) {
@@ -190,7 +192,7 @@ class StealthMoodSensorEngine(private val context: Context) {
         val resolutionSelector = ResolutionSelector.Builder()
             .setResolutionStrategy(
                 ResolutionStrategy(
-                    Size(480, 360),
+                    Size(640, 480),
                     ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
                 )
             )
@@ -202,19 +204,21 @@ class StealthMoodSensorEngine(private val context: Context) {
             .build()
 
         imageAnalysis.setAnalyzer(analysisExecutor) { imageProxy ->
-            if (finished.get()) {
+            if (finished.get() || !isProcessingFrame.compareAndSet(false, true)) {
                 imageProxy.close()
                 return@setAnalyzer
             }
 
-            // Skip first 2 frames so auto-exposure & white-balance settle cleanly
-            if (frameCounter.incrementAndGet() <= 2) {
+            // Skip first 3 warmup frames so front camera auto-exposure & white-balance brighten cleanly
+            if (frameCounter.incrementAndGet() <= 3) {
+                isProcessingFrame.set(false)
                 imageProxy.close()
                 return@setAnalyzer
             }
 
             val mediaImage = imageProxy.image
             if (mediaImage == null) {
+                isProcessingFrame.set(false)
                 imageProxy.close()
                 return@setAnalyzer
             }
@@ -223,8 +227,11 @@ class StealthMoodSensorEngine(private val context: Context) {
             val inputImage = try {
                 InputImage.fromMediaImage(mediaImage, rotationDegrees)
             } catch (e: Exception) {
+                isProcessingFrame.set(false)
                 imageProxy.close()
-                completeOnce(StealthSampleOutcome.SkippedOrError("Frame decode error"))
+                if (noFaceStreak.incrementAndGet() >= 6) {
+                    completeOnce(StealthSampleOutcome.SkippedOrError("Frame decode error"))
+                }
                 return@setAnalyzer
             }
 
@@ -233,25 +240,27 @@ class StealthMoodSensorEngine(private val context: Context) {
                     try {
                         if (finished.get()) return@addOnSuccessListener
                         if (faces.isEmpty()) {
-                            // Fast local exit: no face visible -> skip JPEG encoding & Gemini Vision call
-                            completeOnce(StealthSampleOutcome.NoFaceDetected)
+                            // Try up to 10 live frames so auto-exposure / slight head movement settles
+                            if (noFaceStreak.incrementAndGet() >= 10) {
+                                completeOnce(StealthSampleOutcome.NoFaceDetected)
+                            }
                         } else {
                             val telemetry = extractFaceTelemetry(faces)
-                            val jpegBytes = imageProxyToUprightRamJpeg(imageProxy, rotationDegrees)
-                            if (jpegBytes != null && jpegBytes.isNotEmpty()) {
-                                completeOnce(StealthSampleOutcome.FaceCaptured(jpegBytes, telemetry))
-                            } else {
-                                completeOnce(StealthSampleOutcome.SkippedOrError("Frame encoding failed"))
-                            }
+                            val jpegBytes = imageProxyToUprightRamJpeg(imageProxy, rotationDegrees) ?: ByteArray(0)
+                            completeOnce(StealthSampleOutcome.FaceCaptured(jpegBytes, telemetry))
                         }
                     } finally {
+                        isProcessingFrame.set(false)
                         imageProxy.close()
                     }
                 }
                 .addOnFailureListener(analysisExecutor) { err ->
+                    isProcessingFrame.set(false)
                     imageProxy.close()
                     Log.w(TAG, "ML Kit local face check failed: ${err.message}")
-                    completeOnce(StealthSampleOutcome.SkippedOrError("Local face detector error"))
+                    if (noFaceStreak.incrementAndGet() >= 4) {
+                        completeOnce(StealthSampleOutcome.SkippedOrError("Local face detector error"))
+                    }
                 }
         }
 
@@ -374,45 +383,54 @@ class StealthMoodSensorEngine(private val context: Context) {
         val width = image.width
         val height = image.height
         val ySize = width * height
-        val uvSize = width * height / 4
+        val uvSize = (width / 2) * (height / 2)
         val nv21 = ByteArray(ySize + uvSize * 2)
 
         val yPlane = image.planes[0]
         val uPlane = image.planes[1]
         val vPlane = image.planes[2]
 
-        val yBuffer = yPlane.buffer
-        val uBuffer = uPlane.buffer
-        val vBuffer = vPlane.buffer
+        val yBuffer = yPlane.buffer.duplicate().apply { rewind() }
+        val uBuffer = uPlane.buffer.duplicate().apply { rewind() }
+        val vBuffer = vPlane.buffer.duplicate().apply { rewind() }
 
         val yRowStride = yPlane.rowStride
         val yPixelStride = yPlane.pixelStride
+        val yLimit = yBuffer.limit()
 
         var pos = 0
         for (row in 0 until height) {
             val rowStart = row * yRowStride
-            if (yPixelStride == 1) {
+            if (yPixelStride == 1 && rowStart + width <= yLimit) {
                 yBuffer.position(rowStart)
                 yBuffer.get(nv21, pos, width)
                 pos += width
             } else {
                 for (col in 0 until width) {
-                    nv21[pos++] = yBuffer.get(rowStart + col * yPixelStride)
+                    val idx = rowStart + col * yPixelStride
+                    nv21[pos++] = if (idx in 0 until yLimit) yBuffer.get(idx) else 0
                 }
             }
         }
 
-        val uvRowStride = vPlane.rowStride
-        val uvPixelStride = vPlane.pixelStride
+        val uRowStride = uPlane.rowStride
+        val uPixelStride = uPlane.pixelStride
+        val uLimit = uBuffer.limit()
+        val vRowStride = vPlane.rowStride
+        val vPixelStride = vPlane.pixelStride
+        val vLimit = vBuffer.limit()
+
         val uvHeight = height / 2
         val uvWidth = width / 2
 
         for (row in 0 until uvHeight) {
-            val rowStart = row * uvRowStride
+            val uRowStart = row * uRowStride
+            val vRowStart = row * vRowStride
             for (col in 0 until uvWidth) {
-                val offset = rowStart + col * uvPixelStride
-                nv21[pos++] = vBuffer.get(offset)
-                nv21[pos++] = uBuffer.get(offset)
+                val vIdx = vRowStart + col * vPixelStride
+                val uIdx = uRowStart + col * uPixelStride
+                nv21[pos++] = if (vIdx in 0 until vLimit) vBuffer.get(vIdx) else 128.toByte()
+                nv21[pos++] = if (uIdx in 0 until uLimit) uBuffer.get(uIdx) else 128.toByte()
             }
         }
         return nv21

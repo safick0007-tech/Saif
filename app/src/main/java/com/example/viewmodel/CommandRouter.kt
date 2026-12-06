@@ -57,6 +57,8 @@ sealed interface ParsedCommand {
     data class ToggleHandsFreePilot(val enable: Boolean, val rawInput: String) : ParsedCommand
     data class GuideAppScreen(val appQuery: String?, val rawInput: String) : ParsedCommand
     data class CurrentScreenTask(val goal: String, val rawInput: String) : ParsedCommand
+    data class ToggleGirlfriendMode(val enable: Boolean, val rawInput: String) : ParsedCommand
+    data class ScanUserMood(val rawInput: String) : ParsedCommand
     data class AskAi(val prompt: String) : ParsedCommand
 }
 
@@ -173,6 +175,49 @@ object CommandRouter {
             text.contains("স্যুট রিপোর্ট")
         if (isSuitDiagnostics) {
             return ParsedCommand.RunSuitDiagnostics(isBangla = isBangla)
+        }
+
+        // 0e. Girlfriend Mode toggle ("গার্লফ্রেন্ড মোড চালু করো" / "girlfriend mode on/off")
+        val mentionsGirlfriendMode = lower.contains("girlfriend mode") ||
+            lower.contains("gf mode") ||
+            lower.contains("girlfriend mood") ||
+            text.contains("গার্লফ্রেন্ড মোড") ||
+            text.contains("গার্লফ্রেন্ড মুড") ||
+            text.contains("গার্লফ্রেন্ডের মতো কথা") ||
+            text.contains("গার্লফ্রেন্ডের মত কথা") ||
+            text.contains("জার্ভিস মোডে ফিরে")
+        if (mentionsGirlfriendMode) {
+            val turnOff = lower.contains("off") ||
+                lower.contains("stop") ||
+                lower.contains("disable") ||
+                lower.contains("exit") ||
+                lower.contains("close") ||
+                text.contains("বন্ধ") ||
+                text.contains("অফ") ||
+                text.contains("ফিরে যাও") ||
+                text.contains("ফিরে এসো") ||
+                text.contains("জার্ভিস মোডে")
+            return ParsedCommand.ToggleGirlfriendMode(enable = !turnOff, rawInput = text)
+        }
+
+        // 0f. Instant Mood Sensor Scan ("আমার মুড চেক করো" / "check my mood" / "scan my mood")
+        val isMoodScanCmd = lower.contains("check my mood") ||
+            lower.contains("scan my mood") ||
+            lower.contains("detect my mood") ||
+            lower.contains("read my mood") ||
+            lower.contains("how do i look") ||
+            lower.contains("what is my mood") ||
+            lower.contains("what's my mood") ||
+            text.contains("আমার মুড চেক") ||
+            text.contains("মুড চেক কর") ||
+            text.contains("আমার মুড কেমন") ||
+            text.contains("আমার মন কেমন") ||
+            text.contains("মুখ দেখে মুড") ||
+            text.contains("মুখ দেখে বলো") ||
+            text.contains("মুড স্ক্যান") ||
+            text.contains("মুড সেন্সর চেক")
+        if (isMoodScanCmd) {
+            return ParsedCommand.ScanUserMood(rawInput = text)
         }
 
         // 1. Check exact or contained Routine trigger phrases

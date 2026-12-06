@@ -438,103 +438,186 @@ class HoloCanvasEngine {
         settings: AssistantSettings,
         explicitGeminiKey: String = ""
     ): HoloEntityDetails = withContext(Dispatchers.IO) {
+        val cleanedSubject = subjectPrompt.trim()
+            .replace(
+                Regex("(?i)\\b(animation|animetion|animated|video|motion|photo|picture|image|hologram|3d|4k|realistic|sketch|blueprint|statue)\\b"),
+                ""
+            )
+            .replace(Regex("অ্যানিমেশন|অনিমেশন|ভিডিও|ফটো|ছবি|হলোগ্রাম|তৈরি\\s*কর[োে]?|বানাও|দেখাও"), "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .ifBlank { subjectPrompt.trim() }
+
         val useEnglish = settings.languageMode == "EN" && subjectPrompt.none { it in '\u0980'..'\u09FF' }
         val langRule = if (useEnglish) {
             "Write ALL fields in crisp, clear English."
         } else {
-            "Write ALL fields in natural, clear Bengali (বাংলা), addressing the user respectfully as 'স্যার' in spoken_summary."
+            "Write ALL fields in concise, natural Bengali (বাংলা), addressing the user respectfully as 'স্যার' in spoken_summary."
         }
 
         val systemPrompt = """
-            You are Mark-LVII (JARVIS) Universal A-to-Z Holographic Encyclopedia Engine.
-            The user named an animal, bird, creature, plant, object, machine, place, or non-living thing: "$subjectPrompt".
+            You are Mark-LVII (JARVIS) Holographic Encyclopedia Engine.
+            Subject: "$cleanedSubject" (original query: "$subjectPrompt").
             $langRule
+            Keep every field concise and factual so the complete JSON fits cleanly.
             Return ONLY a valid JSON object (no markdown fences, no commentary) with this exact schema:
             {
-              "title": "Exact name of the creature, bird, object, or thing (e.g. রয়্যাল বেঙ্গল টাইগার / স্মার্টফোন)",
-              "category": "Category tag (e.g. স্তন্যপায়ী প্রাণী • পাখি • ইলেকট্রনিক যন্ত্র • জড় পদার্থ • উদ্ভিদ)",
+              "title": "Exact name of the subject (e.g. রয়্যাল বেঙ্গল টাইগার / স্মার্টফোন)",
+              "category": "Short category tag (e.g. স্তন্যপায়ী প্রাণী • ইলেকট্রনিক যন্ত্র)",
               "short_description": "Crisp 1-2 sentence overview explaining what it is.",
               "features": [
-                "Key feature or characteristic 1",
-                "Key feature or characteristic 2",
-                "Key feature or characteristic 3",
-                "Key feature or characteristic 4"
+                "Key feature 1",
+                "Key feature 2",
+                "Key feature 3"
               ],
-              "uses_or_habitat": "Detailed explanation of what it is used for (কী কাজে ব্যবহৃত হয়) OR its natural habitat, diet & role in nature.",
+              "uses_or_habitat": "Concise 1-2 sentences on its uses (কী কাজে ব্যবহৃত হয়) OR habitat, diet & role in nature.",
               "a_to_z_facts": [
-                "Important A-to-Z fact or science/history detail 1",
-                "Important A-to-Z fact or care/working principle 2",
-                "Interesting unique fact 3"
+                "Important fact 1",
+                "Interesting unique fact 2"
               ],
-              "spoken_summary": "Warm, complete 3-4 sentence spoken explanation covering its exact name, key features, uses or habitat, and a cool fact so JARVIS can read it aloud cleanly without markdown symbols."
+              "spoken_summary": "Warm 2-3 sentence spoken explanation covering its name, main features, and uses/habitat with no markdown."
             }
         """.trimIndent()
 
         val groqKeys = settings.groqApiKeys.trim()
+        val hasGroqKeys = GroqChatClient.parseApiKeys(groqKeys).isNotEmpty()
         val directGeminiKey = FirebaseSafeGuard.resolveDirectGeminiApiKey(
             explicitGeminiKey.ifBlank { settings.geminiApiKey.trim() }
         )
+        val hasAnyKey = hasGroqKeys || directGeminiKey.isNotBlank()
 
         var rawJson: String? = null
-        if (GroqChatClient.parseApiKeys(groqKeys).isNotEmpty()) {
+        if (hasGroqKeys) {
             rawJson = runCatching {
-                withTimeout(4_200L) {
+                withTimeout(18_000L) {
                     groqClient.generateChatReply(
                         rawApiKeys = groqKeys,
                         systemPrompt = systemPrompt,
                         history = emptyList(),
-                        userPrompt = subjectPrompt,
-                        temperature = 0.3f
+                        userPrompt = "Subject: $cleanedSubject",
+                        temperature = 0.25f,
+                        maxTokens = 1400
                     )
                 }
-            }.getOrNull()
-        }
-
-        if (rawJson.isNullOrBlank() && directGeminiKey.isNotBlank()) {
-            rawJson = runCatching {
-                withTimeout(12_000L) {
-                    geminiRestClient.generateContent(
-                        apiKey = directGeminiKey,
-                        model = "gemini-2.5-flash-lite",
-                        prompt = "$systemPrompt\n\nSubject: $subjectPrompt",
-                        responseMimeType = "application/json",
-                        temperature = 0.3f,
-                        skipDebounce = true,
-                        fastChatMode = true
-                    ).text
-                }
+            }.onFailure {
+                Log.w(HOLO_TAG, "Groq encyclopedia attempt failed: ${it.message}")
             }.getOrNull()
         }
 
         if (!rawJson.isNullOrBlank()) {
-            parseEntityDetailsJson(rawJson, subjectPrompt, fromLiveCamera = false)?.let {
+            parseEntityDetailsJson(rawJson, cleanedSubject, fromLiveCamera = false)?.let {
                 return@withContext it
             }
         }
 
+        if (directGeminiKey.isNotBlank()) {
+            for (model in listOf("gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.5-flash-lite")) {
+                val geminiRaw = runCatching {
+                    withTimeout(22_000L) {
+                        geminiRestClient.generateContent(
+                            apiKey = directGeminiKey,
+                            model = model,
+                            prompt = "$systemPrompt\n\nSubject: $cleanedSubject",
+                            responseMimeType = "application/json",
+                            temperature = 0.25f,
+                            skipDebounce = true,
+                            fastChatMode = false
+                        ).text
+                    }
+                }.onFailure {
+                    Log.w(HOLO_TAG, "Gemini encyclopedia ($model) failed: ${it.message}")
+                }.getOrNull()
+
+                if (!geminiRaw.isNullOrBlank()) {
+                    parseEntityDetailsJson(geminiRaw, cleanedSubject, fromLiveCamera = false)?.let {
+                        return@withContext it
+                    }
+                }
+            }
+        }
+
+        // Lightweight plain-text retry when keys ARE active (zero JSON parsing failure risk)
+        if (hasAnyKey) {
+            val simplePrompt = if (useEnglish) {
+                "Give a clear 3-sentence factual overview of \"$cleanedSubject\": what it is, its main features, and its uses or habitat."
+            } else {
+                "\"$cleanedSubject\" সম্পর্কে সহজ বাংলায় ৩টি বাক্যে তথ্য দিন: এটি কী, এর প্রধান বৈশিষ্ট্য এবং এর ব্যবহার বা বাসস্থান।"
+            }
+            val plainReply = if (hasGroqKeys) {
+                runCatching {
+                    withTimeout(14_000L) {
+                        groqClient.generateChatReply(
+                            rawApiKeys = groqKeys,
+                            systemPrompt = "You are JARVIS. Reply directly in 3 concise factual sentences with no markdown.",
+                            history = emptyList(),
+                            userPrompt = simplePrompt,
+                            temperature = 0.3f,
+                            maxTokens = 700
+                        )
+                    }
+                }.getOrNull()
+            } else {
+                null
+            } ?: if (directGeminiKey.isNotBlank()) {
+                runCatching {
+                    withTimeout(16_000L) {
+                        geminiRestClient.generateContent(
+                            apiKey = directGeminiKey,
+                            model = "gemini-2.5-flash",
+                            prompt = simplePrompt,
+                            temperature = 0.3f,
+                            skipDebounce = true,
+                            fastChatMode = false
+                        ).text
+                    }
+                }.getOrNull()
+            } else {
+                null
+            }
+
+            val cleanPlain = plainReply?.trim().orEmpty()
+            if (cleanPlain.length >= 20) {
+                return@withContext HoloEntityDetails(
+                    title = cleanedSubject.take(48),
+                    category = if (useEnglish) "HOLO-ENCYCLOPEDIA" else "হলো এনসাইক্লোপিডিয়া",
+                    shortDescription = cleanPlain,
+                    features = if (useEnglish) {
+                        listOf("Interactive 3D holographic projection", "Pinch to zoom and rotate in 3D")
+                    } else {
+                        listOf("ইন্টারঅ্যাক্টিভ ৩ডি হলোগ্রাফিক প্রজেকশন", "জুম ও ৩ডি রোটেট করে বিস্তারিত দেখা যাবে")
+                    },
+                    usesOrHabitat = "",
+                    aToZFacts = emptyList(),
+                    spokenSummary = cleanPlain,
+                    fromLiveCamera = false
+                )
+            }
+        }
+
         HoloEntityDetails(
-            title = subjectPrompt.trim().take(48),
+            title = cleanedSubject.take(48),
             category = if (useEnglish) "HOLO-ENCYCLOPEDIA" else "হলো এনসাইক্লোপিডিয়া",
             shortDescription = if (useEnglish) {
-                "Holographic projection and reference profile for $subjectPrompt."
+                "Holographic projection and reference profile for $cleanedSubject."
             } else {
-                "স্যার, '$subjectPrompt' এর হলোগ্রাফিক প্রজেকশন তৈরি করা হয়েছে।"
+                "স্যার, '$cleanedSubject' এর হলোগ্রাফিক প্রজেকশন তৈরি করা হয়েছে।"
             },
             features = if (useEnglish) {
                 listOf("Interactive 3D holographic projection", "Pinch to zoom and rotate in 3D")
             } else {
                 listOf("ইন্টারঅ্যাক্টিভ ৩ডি হলোগ্রাফিক প্রজেকশন", "জুম ও ৩ডি রোটেট করে বিস্তারিত দেখা যাবে")
             },
-            usesOrHabitat = if (useEnglish) {
-                "Connect a Gemini or Groq API key in Control tab for full A-to-Z facts."
-            } else {
-                "সম্পূর্ণ এ টু জেড তথ্য পেতে Control ট্যাবে Gemini বা Groq API Key সক্রিয় রাখুন।"
+            usesOrHabitat = when {
+                !hasAnyKey && useEnglish -> "Connect a Gemini or Groq API key in Control tab for full A-to-Z facts."
+                !hasAnyKey -> "সম্পূর্ণ এ টু জেড তথ্য পেতে Control ট্যাবে Gemini বা Groq API Key সক্রিয় রাখুন।"
+                useEnglish -> "Network was temporarily slow while loading A-to-Z details. Try again in a moment."
+                else -> "নেটওয়ার্ক সাময়িকভাবে ধীর থাকায় বিস্তারিত এ টু জেড তথ্য লোড হয়নি — আবার চেষ্টা করলে সম্পূর্ণ তথ্য দেখাবে।"
             },
             aToZFacts = emptyList(),
             spokenSummary = if (useEnglish) {
-                "Sir, I have projected $subjectPrompt onto the Holo-Canvas."
+                "Sir, I have projected $cleanedSubject onto the Holo-Canvas."
             } else {
-                "স্যার, $subjectPrompt এর হলোগ্রাম আপনার সামনে প্রজেক্ট করা হয়েছে।"
+                "স্যার, $cleanedSubject এর হলোগ্রাম আপনার সামনে প্রজেক্ট করা হয়েছে।"
             },
             fromLiveCamera = false
         )
@@ -638,60 +721,130 @@ class HoloCanvasEngine {
         fallbackTitle: String,
         fromLiveCamera: Boolean
     ): HoloEntityDetails? {
-        return try {
-            val cleaned = raw.trim()
-                .removePrefix("```json")
-                .removePrefix("```")
-                .removeSuffix("```")
-                .trim()
+        val cleaned = raw.trim()
+            .removePrefix("```json")
+            .removePrefix("```")
+            .removeSuffix("```")
+            .trim()
+        if (cleaned.isBlank()) return null
+
+        // 1. Primary: Strict JSON extraction
+        val parsedStrict = try {
             val start = cleaned.indexOf('{')
             val end = cleaned.lastIndexOf('}')
-            if (start < 0 || end <= start) return null
-            val obj = JSONObject(cleaned.substring(start, end + 1))
+            if (start >= 0 && end > start) {
+                val obj = JSONObject(cleaned.substring(start, end + 1))
 
-            val title = obj.optString("title", "").trim().ifBlank { fallbackTitle.take(44) }
-            val category = obj.optString("category", "").trim()
-                .ifBlank { if (fromLiveCamera) "LIVE AR SCAN" else "HOLO-ENCYCLOPEDIA" }
-            val shortDesc = obj.optString("short_description", "").trim()
-                .ifBlank { obj.optString("description", "").trim() }
+                val title = obj.optString("title", "").trim().ifBlank { fallbackTitle.take(44) }
+                val category = obj.optString("category", "").trim()
+                    .ifBlank { if (fromLiveCamera) "LIVE AR SCAN" else "হলো এনসাইক্লোপিডিয়া" }
+                val shortDesc = obj.optString("short_description", "").trim()
+                    .ifBlank { obj.optString("description", "").trim() }
 
-            fun extractStringList(key: String): List<String> {
-                val arr = obj.optJSONArray(key) ?: return emptyList()
-                return buildList {
-                    for (i in 0 until arr.length()) {
-                        val item = arr.optString(i, "").trim()
-                        if (item.isNotBlank()) add(item)
+                fun extractStringList(key: String): List<String> {
+                    val arr = obj.optJSONArray(key) ?: return emptyList()
+                    return buildList {
+                        for (i in 0 until arr.length()) {
+                            val item = arr.optString(i, "").trim()
+                            if (item.isNotBlank()) add(item)
+                        }
                     }
                 }
-            }
 
-            val features = extractStringList("features")
-            val usesOrHabitat = obj.optString("uses_or_habitat", "").trim()
-                .ifBlank { obj.optString("uses", "").trim() }
-            val aToZFacts = extractStringList("a_to_z_facts")
-            val spoken = obj.optString("spoken_summary", "").trim()
-                .ifBlank {
-                    buildString {
-                        append("স্যার, এটি হলো $title। ")
-                        if (shortDesc.isNotBlank()) append("$shortDesc ")
-                        if (usesOrHabitat.isNotBlank()) append(usesOrHabitat)
-                    }.trim()
-                }
+                val features = extractStringList("features")
+                val usesOrHabitat = obj.optString("uses_or_habitat", "").trim()
+                    .ifBlank { obj.optString("uses", "").trim() }
+                val aToZFacts = extractStringList("a_to_z_facts")
+                val spoken = obj.optString("spoken_summary", "").trim()
+                    .ifBlank {
+                        buildString {
+                            append("স্যার, এটি হলো $title। ")
+                            if (shortDesc.isNotBlank()) append("$shortDesc ")
+                            if (usesOrHabitat.isNotBlank()) append(usesOrHabitat)
+                        }.trim()
+                    }
 
-            HoloEntityDetails(
-                title = title,
-                category = category,
-                shortDescription = shortDesc,
-                features = features,
-                usesOrHabitat = usesOrHabitat,
-                aToZFacts = aToZFacts,
-                spokenSummary = spoken,
-                fromLiveCamera = fromLiveCamera
-            )
+                if (shortDesc.isNotBlank() || usesOrHabitat.isNotBlank() || features.isNotEmpty()) {
+                    HoloEntityDetails(
+                        title = title,
+                        category = category,
+                        shortDescription = shortDesc,
+                        features = features,
+                        usesOrHabitat = usesOrHabitat,
+                        aToZFacts = aToZFacts,
+                        spokenSummary = spoken,
+                        fromLiveCamera = fromLiveCamera
+                    )
+                } else null
+            } else null
         } catch (e: Exception) {
-            Log.w(HOLO_TAG, "Failed to parse entity details JSON: ${e.message}")
+            Log.w(HOLO_TAG, "Strict JSON parse failed, trying resilient field extractor: ${e.message}")
             null
         }
+        if (parsedStrict != null) return parsedStrict
+
+        // 2. Resilient fallback: Recover fields from partially truncated JSON so valid AI content is NEVER wasted!
+        fun extractJsonStringField(key: String): String {
+            val regex = Regex("\"$key\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"")
+            return regex.find(cleaned)?.groupValues?.getOrNull(1)
+                ?.replace("\\n", " ")
+                ?.replace("\\\"", "\"")
+                ?.trim()
+                .orEmpty()
+        }
+
+        fun extractJsonArrayField(key: String): List<String> {
+            val block = Regex("\"$key\"\\s*:\\s*\\[(.*?)(?:\\]|$)").find(cleaned)?.groupValues?.getOrNull(1)
+                ?: return emptyList()
+            return Regex("\"((?:\\\\.|[^\"\\\\])*)\"").findAll(block)
+                .map { it.groupValues[1].replace("\\\"", "\"").trim() }
+                .filter { it.length >= 2 }
+                .toList()
+        }
+
+        val recoveredShort = extractJsonStringField("short_description").ifBlank { extractJsonStringField("description") }
+        val recoveredUses = extractJsonStringField("uses_or_habitat").ifBlank { extractJsonStringField("uses") }
+        val recoveredFeatures = extractJsonArrayField("features")
+        val recoveredFacts = extractJsonArrayField("a_to_z_facts")
+
+        if (recoveredShort.isNotBlank() || recoveredUses.isNotBlank() || recoveredFeatures.isNotEmpty()) {
+            val recoveredTitle = extractJsonStringField("title").ifBlank { fallbackTitle.take(44) }
+            val recoveredCategory = extractJsonStringField("category")
+                .ifBlank { if (fromLiveCamera) "LIVE AR SCAN" else "হলো এনসাইক্লোপিডিয়া" }
+            val recoveredSpoken = extractJsonStringField("spoken_summary").ifBlank {
+                buildString {
+                    append("স্যার, এটি হলো $recoveredTitle। ")
+                    if (recoveredShort.isNotBlank()) append("$recoveredShort ")
+                    if (recoveredUses.isNotBlank()) append(recoveredUses)
+                }.trim()
+            }
+            return HoloEntityDetails(
+                title = recoveredTitle,
+                category = recoveredCategory,
+                shortDescription = recoveredShort,
+                features = recoveredFeatures,
+                usesOrHabitat = recoveredUses,
+                aToZFacts = recoveredFacts,
+                spokenSummary = recoveredSpoken,
+                fromLiveCamera = fromLiveCamera
+            )
+        }
+
+        // 3. Plain-text fallback if model ignored JSON format and replied in natural prose
+        if (!cleaned.startsWith("{") && cleaned.length >= 30) {
+            return HoloEntityDetails(
+                title = fallbackTitle.take(44),
+                category = if (fromLiveCamera) "LIVE AR SCAN" else "হলো এনসাইক্লোপিডিয়া",
+                shortDescription = cleaned.take(400),
+                features = emptyList(),
+                usesOrHabitat = "",
+                aToZFacts = emptyList(),
+                spokenSummary = cleaned.take(360),
+                fromLiveCamera = fromLiveCamera
+            )
+        }
+
+        return null
     }
 
     /**
@@ -728,31 +881,36 @@ class HoloCanvasEngine {
         var rawJson: String? = null
         if (GroqChatClient.parseApiKeys(groqKeys).isNotEmpty()) {
             rawJson = runCatching {
-                withTimeout(5_500L) {
+                withTimeout(16_000L) {
                     groqClient.generateChatReply(
                         rawApiKeys = groqKeys,
                         systemPrompt = systemPrompt,
                         history = emptyList(),
                         userPrompt = userPrompt,
-                        temperature = 0.25f
+                        temperature = 0.25f,
+                        maxTokens = 1200
                     )
                 }
             }.getOrNull()
         }
 
         if (rawJson.isNullOrBlank() && directGeminiKey.isNotBlank()) {
-            rawJson = runCatching {
-                withTimeout(15_000L) {
-                    geminiRestClient.generateContent(
-                        apiKey = directGeminiKey,
-                        model = "gemini-2.5-flash-lite",
-                        prompt = "$systemPrompt\n\nUser request: $userPrompt",
-                        responseMimeType = "application/json",
-                        temperature = 0.25f,
-                        skipDebounce = true
-                    ).text
-                }
-            }.getOrNull()
+            for (model in listOf("gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.5-flash-lite")) {
+                rawJson = runCatching {
+                    withTimeout(20_000L) {
+                        geminiRestClient.generateContent(
+                            apiKey = directGeminiKey,
+                            model = model,
+                            prompt = "$systemPrompt\n\nUser request: $userPrompt",
+                            responseMimeType = "application/json",
+                            temperature = 0.25f,
+                            skipDebounce = true,
+                            fastChatMode = false
+                        ).text
+                    }
+                }.getOrNull()
+                if (!rawJson.isNullOrBlank()) break
+            }
         }
 
         if (!rawJson.isNullOrBlank()) {

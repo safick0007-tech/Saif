@@ -72,6 +72,7 @@ class GroqChatClient(
         history: List<ChatMessageEntity>,
         userPrompt: String,
         temperature: Float = 0.65f,
+        maxTokens: Int = 512,
         onStatusUpdate: ((String) -> Unit)? = null
     ): String = withContext(Dispatchers.IO) {
         val allKeys = parseApiKeys(rawApiKeys)
@@ -151,7 +152,7 @@ class GroqChatClient(
                         put("model", modelId)
                         put("messages", messagesArray)
                         put("temperature", temperature.toDouble())
-                        put("max_tokens", 512)
+                        put("max_tokens", maxTokens.coerceIn(128, 2048))
                     }.toString()
 
                     val request = Request.Builder()

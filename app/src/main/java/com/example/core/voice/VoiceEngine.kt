@@ -767,15 +767,18 @@ class VoiceEngine(
                         return@setOnPreparedListener
                     }
                     try {
+                        val isGirlfriendVoice = settings.assistantPersonality.equals("GIRLFRIEND", ignoreCase = true)
+                        val useHelmetFx = settings.cinematicFilterEnabled && !isGirlfriendVoice
                         val fxApplied = runCatching {
                             audioFxController.applyHelmetHudEffects(
                                 mediaPlayer = mp,
-                                enabled = settings.cinematicFilterEnabled
+                                enabled = useHelmetFx
                             )
                         }.getOrDefault(false)
                         val fxSuffix = when {
-                            settings.cinematicFilterEnabled && fxApplied -> " • HUD Filter ON"
-                            settings.cinematicFilterEnabled -> " • HUD Filter Ready"
+                            isGirlfriendVoice -> " • Soft Sweet Voice ❤️"
+                            useHelmetFx && fxApplied -> " • HUD Filter ON"
+                            useHelmetFx -> " • HUD Filter Ready"
                             else -> " • Direct Audio"
                         }
 

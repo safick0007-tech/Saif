@@ -84,7 +84,8 @@ fun JarvisVoiceStudioCard(
     settings: AssistantSettings,
     ttsEngineStatus: String,
     onUpdateSettings: ((AssistantSettings) -> AssistantSettings) -> Unit,
-    onTestVoice: (String) -> Unit
+    onTestVoice: (String) -> Unit,
+    onToggleGirlfriendMode: (Boolean) -> Unit = {}
 ) {
     val palette = LocalJarvisPalette.current
     val activeModel = JarvisThemeModel.fromId(settings.selectedThemeModelId)
@@ -349,7 +350,11 @@ fun JarvisVoiceStudioCard(
                 FilterChip(
                     selected = selected,
                     onClick = {
-                        onUpdateSettings { it.copy(assistantPersonality = personality.id) }
+                        if (personality == AssistantPersonality.GIRLFRIEND) {
+                            onToggleGirlfriendMode(true)
+                        } else {
+                            onUpdateSettings { it.copy(assistantPersonality = personality.id) }
+                        }
                     },
                     label = { Text(personality.displayName) },
                     colors = FilterChipDefaults.filterChipColors(
@@ -472,7 +477,11 @@ fun JarvisVoiceStudioCard(
         ) {
             Button(
                 onClick = {
-                    val sampleBn = "নমস্কার স্যার, আমি ${activeModel.displayName}। আমার জেমিনি ভয়েস $effectiveVoiceName এবং থ্রিডি লিপ-সিঙ্ক এখন সম্পূর্ণ প্রস্তুত।"
+                    val sampleBn = if (activePersonality == AssistantPersonality.GIRLFRIEND) {
+                        "এই জান, শোনো না! আমি তোমার পাশে আছি — বলো তো আজ তোমার দিনটা কেমন কাটলো? ঠিকমতো খেয়েছো তো?"
+                    } else {
+                        "নমস্কার স্যার, আমি ${activeModel.displayName}। আমার জেমিনি ভয়েস $effectiveVoiceName এবং থ্রিডি লিপ-সিঙ্ক এখন সম্পূর্ণ প্রস্তুত।"
+                    }
                     onTestVoice(sampleBn)
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = ArcCyan, contentColor = HudDeepSpace),
@@ -486,7 +495,12 @@ fun JarvisVoiceStudioCard(
             }
             OutlinedButton(
                 onClick = {
-                    onTestVoice("System online, Sir. ${activeModel.displayName} with Gemini Studio voice $effectiveVoiceName is ready.")
+                    val sampleEn = if (activePersonality == AssistantPersonality.GIRLFRIEND) {
+                        "Hey love, I'm right here with you! Tell me how your day is going and don't forget to smile for me."
+                    } else {
+                        "System online, Sir. ${activeModel.displayName} with Gemini Studio voice $effectiveVoiceName is ready."
+                    }
+                    onTestVoice(sampleEn)
                 },
                 border = BorderStroke(1.dp, JarvisGold),
                 modifier = Modifier

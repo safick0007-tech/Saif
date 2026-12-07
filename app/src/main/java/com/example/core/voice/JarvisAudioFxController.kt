@@ -69,11 +69,11 @@ class JarvisAudioFxController {
                 val band = i.toShort()
                 val centerHz = eq.getCenterFreq(band) / 1000
                 val targetLevel = when {
-                    centerHz < 120 -> (negSpan * 0.16f).toInt()
-                    centerHz < 420 -> (posSpan * 0.24f).toInt()
-                    centerHz < 1300 -> (negSpan * 0.08f).toInt()
-                    centerHz < 4600 -> (posSpan * 0.42f).toInt()
-                    else -> (posSpan * 0.30f).toInt()
+                    centerHz < 110 -> (posSpan * 0.14f).toInt()
+                    centerHz < 420 -> (posSpan * 0.34f).toInt()
+                    centerHz < 1300 -> (negSpan * 0.06f).toInt()
+                    centerHz < 4600 -> (posSpan * 0.24f).toInt()
+                    else -> (posSpan * 0.12f).toInt()
                 }.coerceIn(minLevel, maxLevel).toShort()
 
                 eq.setBandLevel(band, targetLevel)

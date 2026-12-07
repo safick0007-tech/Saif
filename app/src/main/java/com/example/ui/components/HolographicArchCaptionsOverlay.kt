@@ -3,11 +3,8 @@ package com.example.ui.components
 import android.graphics.Color as AndroidColor
 import android.graphics.LinearGradient
 import android.graphics.Paint
-import android.graphics.Path as AndroidPath
-import android.graphics.PathMeasure
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
-import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -66,11 +63,13 @@ import com.example.data.AssistantSettings
 import com.example.ui.theme.LocalJarvisPalette
 import kotlinx.coroutines.delay
 import java.util.Locale
-import kotlin.math.min
 
 /**
- * Glossy Curved Holographic Live Captions overlay wrapping clockwise along an inverted-U /
- * horseshoe arch around the central Arc Reactor, dynamically synced to all 7 animated HUD models.
+ * Pure, Shadow-Free Floating Holographic Live Captions positioned straight above the Iron Man logo.
+ *
+ * - Zero box, zero background plate, zero border rails, zero blur/drop-shadow, zero standby line.
+ * - Only crisp, luminous holographic text floating smoothly straight across while Iron Man speaks,
+ *   then softly dissolving into pure empty space when silent.
  */
 @Composable
 fun HolographicArchCaptionsOverlay(
@@ -84,67 +83,65 @@ fun HolographicArchCaptionsOverlay(
     modifier: Modifier = Modifier
 ) {
     val palette = LocalJarvisPalette.current
-    val sanitizedIncoming = remember(captionText) { sanitizeArchCaptionText(captionText) }
+    val sanitizedIncoming = remember(captionText) { sanitizeHudCaptionText(captionText) }
 
     var activeDisplayText by remember { mutableStateOf("") }
-    var archVisible by remember { mutableStateOf(false) }
+    var barVisible by remember { mutableStateOf(false) }
     var hadAudioThisTurn by remember { mutableStateOf(false) }
 
-    // Display Gemini response text on the curved arch IMMEDIATELY upon arrival (without waiting for audio),
-    // stay visible throughout speech, and fade out smoothly 3 seconds after speaking finishes.
+    // Float smoothly while Iron Man is speaking (or during brief manual preview), then fade cleanly out
     LaunchedEffect(enabled, isSpeaking, sanitizedIncoming, captionUpdatedAtMs) {
         if (!enabled) {
-            archVisible = false
+            barVisible = false
             hadAudioThisTurn = false
             return@LaunchedEffect
         }
         if (isSpeaking && sanitizedIncoming.isNotBlank()) {
             activeDisplayText = sanitizedIncoming
-            archVisible = true
+            barVisible = true
             hadAudioThisTurn = true
         } else if (sanitizedIncoming.isNotBlank() && captionUpdatedAtMs > 0L) {
             val isNewArrival = sanitizedIncoming != activeDisplayText || !hadAudioThisTurn
             activeDisplayText = sanitizedIncoming
-            archVisible = true
+            barVisible = true
             if (hadAudioThisTurn) {
-                delay(3_000L)
-                archVisible = false
+                delay(1_400L)
+                barVisible = false
                 hadAudioThisTurn = false
             } else if (isNewArrival) {
-                val readHoldMs = (3_800L + sanitizedIncoming.length * 36L).coerceIn(4_500L, 10_000L)
+                val readHoldMs = (3_200L + sanitizedIncoming.length * 36L).coerceIn(3_600L, 9_000L)
                 delay(readHoldMs)
-                archVisible = false
+                barVisible = false
             }
-        } else if (!isSpeaking && archVisible) {
-            delay(3_000L)
-            archVisible = false
+        } else if (!isSpeaking && barVisible) {
+            delay(1_200L)
+            barVisible = false
             hadAudioThisTurn = false
         }
     }
 
     val masterAlpha by animateFloatAsState(
-        targetValue = if (enabled && archVisible && activeDisplayText.isNotBlank()) 1f else 0f,
+        targetValue = if (enabled && barVisible && activeDisplayText.isNotBlank()) 1f else 0f,
         animationSpec = tween(
-            durationMillis = if (archVisible) 380 else 850,
+            durationMillis = if (barVisible) 280 else 600,
             easing = FastOutSlowInEasing
         ),
-        label = "arch_caption_alpha"
+        label = "holo_float_caption_alpha"
     )
 
-    // When fully idle & faded out, skip all GPU work and keep the Arc Reactor HUD completely clean
-    if (masterAlpha <= 0.005f || activeDisplayText.isBlank()) {
-        return
-    }
+    @Suppress("UNUSED_VARIABLE")
+    val _unusedHints = Pair(hasBottomAvatar, audioLevel)
+
+    // Keep height clean and draw NOTHING at all when silent or disabled
+    if (!enabled) return
 
     val phrases = remember(activeDisplayText) {
-        splitIntoArchPhrases(activeDisplayText)
+        splitIntoHudPhrases(activeDisplayText)
     }
 
-    // Track current phrase index and continuous clockwise scroll progress (in normalized arch units)
     var phraseIndex by remember { mutableIntStateOf(0) }
     var normalizedProgress by remember { mutableFloatStateOf(0f) }
 
-    // Reset glide smoothly only when a brand-new utterance begins (not on Live Soul incremental appends)
     var lastUtterancePrefix by remember { mutableStateOf("") }
     LaunchedEffect(activeDisplayText) {
         val prefix = activeDisplayText.take(18)
@@ -152,36 +149,34 @@ fun HolographicArchCaptionsOverlay(
             activeDisplayText.startsWith(lastUtterancePrefix)
         if (!isIncrementalAppend) {
             phraseIndex = 0
-            normalizedProgress = 0.06f
+            normalizedProgress = 0f
         } else if (phraseIndex >= phrases.size) {
             phraseIndex = (phrases.size - 1).coerceAtLeast(0)
         }
         lastUtterancePrefix = prefix
     }
 
-    // Smooth 60fps clockwise flow along the arch (lower-left -> over top -> lower-right)
-    LaunchedEffect(archVisible, isSpeaking, phrases) {
+    // Smooth 60fps floating horizontal glide from right -> left straight across above the logo
+    LaunchedEffect(barVisible, isSpeaking, phrases) {
         var lastFrameNs = 0L
-        while (archVisible) {
+        while (barVisible) {
             withFrameNanos { frameNs ->
                 if (lastFrameNs != 0L) {
                     val dtSec = ((frameNs - lastFrameNs) / 1_000_000_000f).coerceIn(0f, 0.06f)
                     val safeIdx = phraseIndex.coerceIn(0, (phrases.size - 1).coerceAtLeast(0))
                     val curPhrase = phrases.getOrElse(safeIdx) { activeDisplayText }
-                    val baseDurationSec = (4.6f + curPhrase.length * 0.045f).coerceIn(4.8f, 8.8f)
-                    val speedMultiplier = if (isSpeaking) 1.0f else 0.38f
+                    val baseDurationSec = (4.6f + curPhrase.length * 0.055f).coerceIn(4.8f, 10.5f)
+                    val speedMultiplier = if (isSpeaking) 1.0f else 0.72f
                     normalizedProgress += (dtSec / baseDurationSec) * speedMultiplier
 
                     if (normalizedProgress >= 1f) {
-                        if (isSpeaking) {
+                        if (phrases.size > 1) {
                             normalizedProgress = 0f
-                            phraseIndex = if (phrases.size > 1) {
-                                (safeIdx + 1) % phrases.size
-                            } else {
-                                0
-                            }
+                            phraseIndex = (safeIdx + 1) % phrases.size
+                        } else if (isSpeaking) {
+                            normalizedProgress = 0f
                         } else {
-                            normalizedProgress = 0.99f
+                            normalizedProgress = 1f
                         }
                     }
                 }
@@ -190,272 +185,125 @@ fun HolographicArchCaptionsOverlay(
         }
     }
 
-    // Subtle animated holographic shimmer sweep
-    val shimmerTransition = rememberInfiniteTransition(label = "arch_holo_shimmer")
+    val shimmerTransition = rememberInfiniteTransition(label = "holo_float_shimmer")
     val shimmerPhase by shimmerTransition.animateFloat(
         initialValue = 0f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2800, easing = LinearEasing),
+            animation = tween(durationMillis = 2600, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
-        label = "arch_shimmer_phase"
-    )
-
-    val voicePulse by animateFloatAsState(
-        targetValue = if (isSpeaking) (0.55f + audioLevel * 0.45f).coerceIn(0.5f, 1f) else 0.35f,
-        animationSpec = tween(durationMillis = 160),
-        label = "arch_voice_pulse"
+        label = "holo_float_shimmer_phase"
     )
 
     val safePhrase = phrases.getOrElse(phraseIndex.coerceIn(0, (phrases.size - 1).coerceAtLeast(0))) {
         activeDisplayText
     }
 
-    // Reusable native Paint & Path objects to avoid per-frame GC churn
-    val archPath = remember { AndroidPath() }
-    val pathMeasure = remember { PathMeasure() }
-    val arcBounds = remember { RectF() }
-
-    val trackGlowPaint = remember {
-        Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
-        }
-    }
-    val trackCorePaint = remember {
-        Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
-        }
-    }
-    val trackSpecularPaint = remember {
-        Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
-        }
-    }
-    val textBloomPaint = remember {
-        Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL_AND_STROKE
-            strokeJoin = Paint.Join.ROUND
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-            isSubpixelText = true
-            isLinearText = true
-        }
-    }
-    val textCorePaint = remember {
+    // Pure razor-sharp holographic text paint — ZERO shadow layer, ZERO heavy outline blur
+    val pureHoloTextPaint = remember {
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
             isSubpixelText = true
             isLinearText = true
+            clearShadowLayer()
         }
     }
-    val textGleamPaint = remember {
-        Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-            isSubpixelText = true
-            isLinearText = true
-        }
-    }
-    val fadeMaskPaint = remember {
+    val edgeFadePaint = remember {
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
             xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
         }
     }
 
-    // Theme-synced native ARGB colors for active model
     val cStartArgb = palette.captionStart.toArgb()
     val cMidArgb = palette.captionMid.toArgb()
     val cGlintArgb = palette.captionGlint.toArgb()
-    val cHaloArgb = palette.captionHalo.toArgb()
 
     Canvas(
         modifier = modifier
+            .fillMaxWidth()
+            .height(30.dp)
             .testTag("holographic_arch_captions_overlay")
-            .semantics { contentDescription = "Holographic live captions: $safePhrase" }
+            .semantics {
+                contentDescription = if (masterAlpha > 0.05f && safePhrase.isNotBlank()) {
+                    "Holographic floating captions: $safePhrase"
+                } else {
+                    ""
+                }
+            }
     ) {
+        // Completely invisible when silent — zero box, zero shadow, zero standby line
+        if (masterAlpha <= 0.008f || safePhrase.isBlank()) return@Canvas
+
         val w = size.width
         val h = size.height
-        if (w <= 40f || h <= 40f) return@Canvas
+        if (w <= 40f || h <= 12f) return@Canvas
 
-        // ---- 1. Build Exact Inverted-U / Horseshoe Arch Path Around the Arc Reactor ----
-        val cx = w / 2f
-        val topMarginPx = 15.dp.toPx()
-        val reactorTopPadPx = 22.dp.toPx()
-        val reactorHalfPx = 134.dp.toPx()
-        val reactorCenterY = (reactorTopPadPx + reactorHalfPx).coerceAtMost(h * 0.48f)
+        val sidePad = 10.dp.toPx()
+        val viewportLeft = sidePad
+        val viewportRight = w - sidePad
+        val viewportWidth = (viewportRight - viewportLeft).coerceAtLeast(40f)
+        val centerY = h * 0.5f
 
-        val horizontalMarginPx = 14.dp.toPx()
-        val rx = min((w / 2f) - horizontalMarginPx, 156.dp.toPx()).coerceAtLeast(110.dp.toPx())
-        val ry = (reactorCenterY - topMarginPx).coerceIn(112.dp.toPx(), 148.dp.toPx())
-
-        val bottomClearancePx = if (hasBottomAvatar) 96.dp.toPx() else 90.dp.toPx()
-        val yBottom = (h - bottomClearancePx).coerceAtLeast(reactorCenterY + 58.dp.toPx())
-        val legHeight = (yBottom - reactorCenterY).coerceAtLeast(40.dp.toPx())
-
-        val lowerTaper = 0.91f
-        val flankBulge = 1.025f
-
-        archPath.reset()
-        archPath.moveTo(cx - rx * lowerTaper, yBottom)
-        archPath.cubicTo(
-            cx - rx * flankBulge, yBottom - legHeight * 0.34f,
-            cx - rx, reactorCenterY + legHeight * 0.34f,
-            cx - rx, reactorCenterY
-        )
-        arcBounds.set(cx - rx, reactorCenterY - ry, cx + rx, reactorCenterY + ry)
-        archPath.arcTo(arcBounds, 180f, 180f, false)
-        archPath.cubicTo(
-            cx + rx, reactorCenterY + legHeight * 0.34f,
-            cx + rx * flankBulge, yBottom - legHeight * 0.34f,
-            cx + rx * lowerTaper, yBottom
-        )
-
-        pathMeasure.setPath(archPath, false)
-        val totalPathLen = pathMeasure.length
-        if (totalPathLen <= 10f) return@Canvas
-
-        // ---- 2. Configure Native Paints for Glossy Neon Hologram + Bangla/English Shaping ----
-        val clampedSizeSp = fontSizeSp.coerceIn(11f, 16f)
-        val textSizePx = clampedSizeSp.sp.toPx()
+        val crispSizeSp = (fontSizeSp.coerceIn(11f, 16f) + 1.2f)
+        val textSizePx = crispSizeSp.sp.toPx()
         val containsBengali = safePhrase.any { it in '\u0980'..'\u09FF' }
-        val safeLetterSpacing = if (containsBengali) 0f else 0.035f
 
-        textBloomPaint.textSize = textSizePx
-        textBloomPaint.letterSpacing = safeLetterSpacing
-        textBloomPaint.strokeWidth = 2.6.dp.toPx()
+        pureHoloTextPaint.textSize = textSizePx
+        pureHoloTextPaint.letterSpacing = if (containsBengali) 0f else 0.025f
+        pureHoloTextPaint.clearShadowLayer()
 
-        textCorePaint.textSize = textSizePx
-        textCorePaint.letterSpacing = safeLetterSpacing
+        val measuredTextWidth = pureHoloTextPaint.measureText(safePhrase)
+        val fm = pureHoloTextPaint.fontMetrics
+        val baselineY = centerY - (fm.ascent + fm.descent) * 0.5f
 
-        textGleamPaint.textSize = textSizePx
-        textGleamPaint.letterSpacing = safeLetterSpacing
+        // Smooth continuous floating glide from right edge across to left edge ("ভেসে ভেসে যাবে")
+        val startX = viewportRight + 12.dp.toPx()
+        val endX = viewportLeft - measuredTextWidth - 12.dp.toPx()
+        val textX = startX + (endX - startX) * normalizedProgress
 
-        val measuredTextWidth = textCorePaint.measureText(safePhrase)
-        val startOffset = (-measuredTextWidth * 0.55f).coerceAtLeast(-totalPathLen * 0.52f)
-        val endOffset = totalPathLen + 26.dp.toPx()
-        val currentHOffset = startOffset + (endOffset - startOffset) * normalizedProgress
-        val vOffsetCenter = (textCorePaint.textSize * 0.34f)
-
-        // Animated glossy theme-matched gradient shimmer across the arch
-        val shimmerShiftX = (shimmerPhase - 0.5f) * w * 1.35f
-        val glossyTextShader = LinearGradient(
+        // Subtle luminous holographic color gradient across the pure text (zero shadow/blur)
+        val shimmerShiftX = (shimmerPhase - 0.35f) * w * 1.35f
+        pureHoloTextPaint.shader = LinearGradient(
             shimmerShiftX,
-            topMarginPx,
-            shimmerShiftX + w * 1.05f,
-            yBottom,
-            intArrayOf(cStartArgb, cMidArgb, cGlintArgb, cStartArgb, cMidArgb),
-            floatArrayOf(0f, 0.28f, 0.50f, 0.72f, 1f),
+            0f,
+            shimmerShiftX + w * 0.95f,
+            h,
+            intArrayOf(cStartArgb, cGlintArgb, AndroidColor.WHITE, cMidArgb, cStartArgb),
+            floatArrayOf(0f, 0.30f, 0.50f, 0.72f, 1f),
             Shader.TileMode.MIRROR
         )
-
-        val trackShader = LinearGradient(
-            cx - rx,
-            topMarginPx,
-            cx + rx,
-            yBottom,
-            intArrayOf(
-                withAlpha(cMidArgb, 185),
-                withAlpha(cStartArgb, 220),
-                withAlpha(cGlintArgb, 210),
-                withAlpha(cStartArgb, 220),
-                withAlpha(cMidArgb, 185)
-            ),
-            floatArrayOf(0f, 0.25f, 0.5f, 0.75f, 1f),
-            Shader.TileMode.CLAMP
-        )
+        pureHoloTextPaint.alpha = (255f * masterAlpha).toInt().coerceIn(0, 255)
 
         drawIntoCanvas { composeCanvas ->
-            val nativeCanvas = composeCanvas.nativeCanvas
-            val layerId = nativeCanvas.saveLayer(0f, 0f, w, h, null)
+            val nc = composeCanvas.nativeCanvas
+            val layerId = nc.saveLayer(viewportLeft, 0f, viewportRight, h, null)
 
-            // 2A. Faint Translucent Glossy Glass-Like Holographic Track along the Arch
-            val trackVisibility = masterAlpha * voicePulse
-            trackGlowPaint.shader = trackShader
-            trackGlowPaint.strokeWidth = 18.dp.toPx()
-            trackGlowPaint.alpha = (22f * trackVisibility).toInt().coerceIn(0, 255)
-            nativeCanvas.drawPath(archPath, trackGlowPaint)
+            // Draw ONLY crisp, pure holographic text — zero shadow, zero background box, zero border
+            nc.drawText(safePhrase, textX, baselineY, pureHoloTextPaint)
 
-            trackCorePaint.shader = trackShader
-            trackCorePaint.strokeWidth = 1.4.dp.toPx()
-            trackCorePaint.alpha = (72f * trackVisibility).toInt().coerceIn(0, 255)
-            nativeCanvas.drawPath(archPath, trackCorePaint)
-
-            trackSpecularPaint.color = withAlpha(cStartArgb, (46f * trackVisibility).toInt().coerceIn(0, 255))
-            trackSpecularPaint.strokeWidth = 0.75.dp.toPx()
-            nativeCanvas.drawPath(archPath, trackSpecularPaint)
-
-            // 2B. Soft Glowing Outer Neon Halo (Theme-Matched Hologram Bloom)
-            val haloAlpha = (145f * masterAlpha * (0.78f + 0.22f * voicePulse)).toInt().coerceIn(0, 255)
-            textBloomPaint.color = withAlpha(cHaloArgb, (84f * masterAlpha).toInt().coerceIn(0, 255))
-            textBloomPaint.setShadowLayer(
-                13.dp.toPx(),
-                0f,
-                0f,
-                withAlpha(cHaloArgb, haloAlpha)
-            )
-            nativeCanvas.drawTextOnPath(safePhrase, archPath, currentHOffset, vOffsetCenter, textBloomPaint)
-
-            // 2C. Crisp Glossy Shimmer Core Text
-            textCorePaint.shader = glossyTextShader
-            textCorePaint.alpha = (255f * masterAlpha).toInt().coerceIn(0, 255)
-            textCorePaint.setShadowLayer(
-                5.dp.toPx(),
-                0f,
-                0f,
-                withAlpha(cHaloArgb, (175f * masterAlpha).toInt().coerceIn(0, 255))
-            )
-            nativeCanvas.drawTextOnPath(safePhrase, archPath, currentHOffset, vOffsetCenter, textCorePaint)
-
-            // 2D. Subtle Specular Glass Top Sheen
-            textGleamPaint.color = AndroidColor.argb(
-                (68f * masterAlpha).toInt().coerceIn(0, 255),
-                0xFF, 0xFF, 0xFF
-            )
-            textGleamPaint.clearShadowLayer()
-            nativeCanvas.drawTextOnPath(
-                safePhrase,
-                archPath,
-                currentHOffset,
-                vOffsetCenter - 0.7.dp.toPx(),
-                textGleamPaint
-            )
-
-            // 2E. Soft Fade-In at Lower-Left Entry & Soft Fade-Out at Lower-Right Exit via DST_IN Alpha Mask
-            val fadeZonePx = 68.dp.toPx().coerceAtMost(legHeight * 0.92f)
-            val fadeStartY = (yBottom - fadeZonePx).coerceAtLeast(reactorCenterY)
-            fadeMaskPaint.shader = LinearGradient(
-                0f,
-                fadeStartY,
-                0f,
-                yBottom + 4.dp.toPx(),
+            // Soft feathered dissolve at left & right edges so floating words appear/vanish seamlessly
+            val fadeFraction = (24.dp.toPx() / viewportWidth).coerceIn(0.05f, 0.18f)
+            edgeFadePaint.shader = LinearGradient(
+                viewportLeft, centerY, viewportRight, centerY,
                 intArrayOf(
+                    AndroidColor.argb(0, 255, 255, 255),
                     AndroidColor.argb(255, 255, 255, 255),
-                    AndroidColor.argb(215, 255, 255, 255),
-                    AndroidColor.argb(90, 255, 255, 255),
+                    AndroidColor.argb(255, 255, 255, 255),
                     AndroidColor.argb(0, 255, 255, 255)
                 ),
-                floatArrayOf(0f, 0.35f, 0.72f, 1f),
+                floatArrayOf(0f, fadeFraction, 1f - fadeFraction, 1f),
                 Shader.TileMode.CLAMP
             )
-            nativeCanvas.drawRect(0f, fadeStartY, w, h, fadeMaskPaint)
+            nc.drawRect(viewportLeft, 0f, viewportRight, h, edgeFadePaint)
 
-            nativeCanvas.restoreToCount(layerId)
+            nc.restoreToCount(layerId)
         }
     }
 }
 
-private fun withAlpha(argb: Int, alpha: Int): Int {
-    return (alpha.coerceIn(0, 255) shl 24) or (argb and 0x00FFFFFF)
-}
-
-private fun sanitizeArchCaptionText(raw: String): String {
+private fun sanitizeHudCaptionText(raw: String): String {
     return raw
         .replace(Regex("```[\\s\\S]*?```"), " ")
         .replace(Regex("[#*_`>]"), " ")
@@ -464,8 +312,8 @@ private fun sanitizeArchCaptionText(raw: String): String {
         .trim()
 }
 
-private fun splitIntoArchPhrases(text: String): List<String> {
-    if (text.length <= 66) return listOf(text)
+private fun splitIntoHudPhrases(text: String): List<String> {
+    if (text.length <= 90) return listOf(text)
 
     val sentences = text
         .split(Regex("(?<=[।.!?])\\s+"))
@@ -473,7 +321,7 @@ private fun splitIntoArchPhrases(text: String): List<String> {
         .filter { it.isNotBlank() }
 
     val result = mutableListOf<String>()
-    val maxChars = 64
+    val maxChars = 88
 
     for (sentence in sentences) {
         if (sentence.length <= maxChars) {
@@ -512,7 +360,7 @@ fun HolographicCaptionsSettingsCard(
     val sizeSp = settings.holographicCaptionSizeSp.coerceIn(11f, 16f)
     val sizeTierLabel = when {
         sizeSp <= 12.2f -> "Small"
-        sizeSp >= 14.6f -> "Medium"
+        sizeSp >= 14.6f -> "Large"
         else -> "Balanced"
     }
 
@@ -534,7 +382,7 @@ fun HolographicCaptionsSettingsCard(
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = "HOLOGRAPHIC ARCH CAPTIONS",
+                    text = "HOLOGRAPHIC FLOATING CAPTIONS",
                     style = MaterialTheme.typography.labelLarge.copy(color = palette.primaryBright)
                 )
             }
@@ -557,7 +405,7 @@ fun HolographicCaptionsSettingsCard(
 
         Spacer(Modifier.height(6.dp))
         Text(
-            text = "Projects glossy neon Bangla & English live captions clockwise along the curved arch wrapping around the Arc Reactor during Standard Voice and Live Soul Mode. Auto-fades 3s after speech ends.",
+            text = "Floats clean, shadow-free holographic Bangla & English text straight across above the Iron Man logo whenever JARVIS speaks.",
             style = MaterialTheme.typography.bodySmall.copy(color = palette.textSecondary)
         )
 
@@ -568,7 +416,7 @@ fun HolographicCaptionsSettingsCard(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "Holographic Arch Captions (${if (enabled) "ON" else "OFF"})",
+                text = "Floating Holographic Text (${if (enabled) "ON" else "OFF"})",
                 style = MaterialTheme.typography.bodyMedium.copy(color = palette.textPrimary),
                 modifier = Modifier.weight(1f)
             )
@@ -596,7 +444,7 @@ fun HolographicCaptionsSettingsCard(
                 style = MaterialTheme.typography.labelMedium.copy(color = palette.accentBright)
             )
             Text(
-                text = "Small  ↔  Medium",
+                text = "Small  ↔  Large",
                 style = MaterialTheme.typography.labelSmall.copy(color = palette.textSecondary)
             )
         }
@@ -623,7 +471,7 @@ fun HolographicCaptionsSettingsCard(
         OutlinedButton(
             onClick = {
                 val sample = if (settings.languageMode == "EN") {
-                    "Mark-LVII Holographic Arch Captions online. All systems nominal, Sir."
+                    "Mark-LVII Holographic HUD online. All systems nominal, Sir."
                 } else {
                     "মার্ক-৫৭ হলোগ্রাফিক লাইভ ক্যাপশন চালু আছে, স্যার। সব সিস্টেম প্রস্তুত।"
                 }
@@ -643,7 +491,7 @@ fun HolographicCaptionsSettingsCard(
             )
             Spacer(Modifier.width(6.dp))
             Text(
-                text = "Test Holographic Arch Voice",
+                text = "Test Floating Holographic Text",
                 color = if (enabled) palette.primaryBright else palette.textSecondary,
                 fontWeight = FontWeight.SemiBold
             )

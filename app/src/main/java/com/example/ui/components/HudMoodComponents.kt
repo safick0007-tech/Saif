@@ -755,7 +755,7 @@ fun GirlfriendModeSettingsCard(
                         )
                     )
                     Text(
-                        text = if (isActive) "সক্রিয় • হলোগ্রাফিক আইরন ম্যান গার্ল + মায়াবী নরম মিষ্টি কণ্ঠ (Vindemiatrix)"
+                        text = if (isActive) "সক্রিয় • হলোগ্রাফিক আইরন ম্যান গার্ল + ১৮-২০ বছরের সুইট নরম মায়াবী কণ্ঠ (Leda)"
                         else "বন্ধ আছে • চালু করলেই হলোগ্রাফিক আইরন ম্যান গার্ল সামনে এসে কথা বলবে",
                         style = MaterialTheme.typography.labelSmall.copy(
                             color = if (isActive) HudTextPrimary else HudTextSecondary

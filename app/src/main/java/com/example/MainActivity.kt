@@ -65,7 +65,11 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.yield
 import com.example.core.ai.configureAppCheck
 import com.example.core.media.LocalAudioLibrary
 import com.example.core.voice.JarvisWakeWordService
@@ -118,16 +122,21 @@ class MainActivity : ComponentActivity() {
             )
         }
 
-        // STEP 1: Safely check & initialize optional FirebaseApp + App Check (silently skipped if google-services.json is missing)
-        try {
-            if (com.google.firebase.FirebaseApp.getApps(this).isEmpty()) {
-                com.example.core.ai.FirebaseSafeGuard.safeInitialize(this)
+        // STEP 1: Safely check & initialize optional FirebaseApp + App Check off the main thread
+        // so MainActivity's first SurfaceSyncGroup frame transaction is never delayed by IPC/disk I/O.
+        val appCtx = applicationContext
+        val launchIntentCopy = intent?.let { Intent(it) }
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                if (com.google.firebase.FirebaseApp.getApps(appCtx).isEmpty()) {
+                    com.example.core.ai.FirebaseSafeGuard.safeInitialize(appCtx)
+                }
+                if (com.example.core.ai.FirebaseSafeGuard.isFirebaseAvailable(appCtx)) {
+                    configureAppCheck(appCtx, launchIntentCopy)
+                }
+            } catch (_: Throwable) {
+                // Silently continue in Direct REST mode without crashing or showing any Firebase error
             }
-            if (com.example.core.ai.FirebaseSafeGuard.isFirebaseAvailable(this)) {
-                configureAppCheck(this, intent)
-            }
-        } catch (_: Throwable) {
-            // Silently continue in Direct REST mode without crashing or showing any Firebase error
         }
 
         extractWakeIntent(intent)
@@ -292,11 +301,14 @@ private fun MarkLviiApp(
         val observer = LifecycleEventObserver { owner, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
-                    viewModel.refreshAccessibilityStatus()
-                    viewModel.refreshCommunicationPermissions()
-                    viewModel.refreshScheduledPhotoState()
-                    viewModel.refreshTacticalPermissions()
-                    viewModel.attachMoodLifecycleOnResume(owner)
+                    owner.lifecycleScope.launch {
+                        yield()
+                        viewModel.refreshAccessibilityStatus()
+                        viewModel.refreshCommunicationPermissions()
+                        viewModel.refreshScheduledPhotoState()
+                        viewModel.refreshTacticalPermissions()
+                        viewModel.attachMoodLifecycleOnResume(owner)
+                    }
                 }
                 Lifecycle.Event.ON_PAUSE,
                 Lifecycle.Event.ON_STOP -> {

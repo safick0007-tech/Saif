@@ -697,13 +697,29 @@ fun HudHomeScreen(
                         Spacer(Modifier.height(2.dp))
 
                         // Main Holographic Stage — Smooth Holographic Morph: Arc Reactor / 3D Face / Girlfriend Hologram <-> Inline Holo-Canvas
+                        val showTopHoloBar = settings.holographicArchCaptionsEnabled
+                        val topBarExtraHeight = if (showTopHoloBar) 24.dp else 0.dp
+                        val isUserTalkingNow = (!hudState.liveSoul.isActive && hudState.reactorState == ReactorState.LISTENING) ||
+                            (hudState.liveSoul.isActive &&
+                                hudState.liveSoul.status == com.example.core.livesoul.LiveSoulStatus.LISTENING &&
+                                (hudState.liveSoul.isUserVoiceDetected || hudState.liveSoul.inputAmplitude > 0.04f))
+                        val activeUserVoiceEnergy = if (hudState.liveSoul.isActive) {
+                            maxOf(hudState.liveSoul.inputAmplitude, hudState.audioLevel)
+                        } else {
+                            hudState.audioLevel
+                        }
+                        val activeJarvisSpeakEnergy = if (hudState.liveSoul.isActive) {
+                            maxOf(hudState.liveSoul.outputAmplitude, hudState.audioLevel)
+                        } else {
+                            hudState.audioLevel
+                        }
                         val stageHeight = when {
                             isHoloYouTubeMode -> 560.dp
                             hudState.holoCanvas.isOpen -> 485.dp
-                            gfActive && settings.avatarFullFocus -> 392.dp
-                            gfActive && settings.avatarMode -> 454.dp
-                            settings.avatarMode && !settings.avatarFullFocus -> 380.dp
-                            else -> 326.dp
+                            gfActive && settings.avatarFullFocus -> 392.dp + topBarExtraHeight
+                            gfActive && settings.avatarMode -> 454.dp + topBarExtraHeight
+                            settings.avatarMode && !settings.avatarFullFocus -> 380.dp + topBarExtraHeight
+                            else -> 326.dp + topBarExtraHeight
                         }
                         AnimatedContent(
                             targetState = hudState.holoCanvas.isOpen,
@@ -738,47 +754,35 @@ fun HudHomeScreen(
                                     modifier = Modifier.fillMaxSize()
                                 )
                             } else {
-                                Box(
+                                Column(
                                     modifier = Modifier.fillMaxSize(),
-                                    contentAlignment = Alignment.TopCenter
+                                    horizontalAlignment = Alignment.CenterHorizontally
                                 ) {
-                                    if (settings.avatarFullFocus) {
-                                        if (gfActive) {
-                                            HolographicGirlfriendAvatar(
-                                                reactorState = hudState.reactorState,
-                                                visemeLevel = hudState.visemeLevel,
-                                                visemeShape = hudState.visemeShape,
-                                                detectedMood = hudState.moodSensor.detectedMood,
-                                                reactorEffect = hudState.girlfriendReactorEffect,
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .height(366.dp)
-                                                    .align(Alignment.Center)
-                                            )
-                                        } else {
-                                            HolographicAvatarCanvas(
-                                                reactorState = hudState.reactorState,
-                                                visemeLevel = hudState.visemeLevel,
-                                                visemeShape = hudState.visemeShape,
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .height(274.dp)
-                                                    .align(Alignment.Center)
-                                            )
-                                        }
-                                    } else {
-                                        ArcReactorCanvas(
-                                            reactorState = hudState.reactorState,
+                                    // Pure, Shadow-Free Floating Holographic Text straight above the Iron Man logo
+                                    if (showTopHoloBar) {
+                                        HolographicArchCaptionsOverlay(
+                                            captionText = hudState.activeArchCaptionText,
+                                            isSpeaking = hudState.isJarvisSpeakingNow,
                                             audioLevel = hudState.audioLevel,
-                                            detectedMood = hudState.moodSensor.detectedMood,
+                                            enabled = settings.holographicArchCaptionsEnabled,
+                                            fontSizeSp = settings.holographicCaptionSizeSp,
+                                            hasBottomAvatar = settings.avatarMode && !settings.avatarFullFocus,
+                                            captionUpdatedAtMs = hudState.captionUpdatedAtMs,
                                             modifier = Modifier
-                                                .padding(top = if (gfActive && settings.avatarMode) 6.dp else 22.dp)
-                                                .size(if (gfActive && settings.avatarMode) 196.dp else 268.dp)
-                                                .align(Alignment.TopCenter)
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 2.dp)
                                         )
-                                        if (settings.avatarMode) {
+                                        Spacer(Modifier.height(2.dp))
+                                    }
+
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .weight(1f),
+                                        contentAlignment = Alignment.TopCenter
+                                    ) {
+                                        if (settings.avatarFullFocus) {
                                             if (gfActive) {
-                                                // Full-bust animated Holographic Iron Man Girl right beneath the Arc Reactor
                                                 HolographicGirlfriendAvatar(
                                                     reactorState = hudState.reactorState,
                                                     visemeLevel = hudState.visemeLevel,
@@ -787,42 +791,69 @@ fun HudHomeScreen(
                                                     reactorEffect = hudState.girlfriendReactorEffect,
                                                     modifier = Modifier
                                                         .fillMaxWidth()
-                                                        .height(294.dp)
-                                                        .align(Alignment.BottomCenter)
+                                                        .height(366.dp)
+                                                        .align(Alignment.Center)
                                                 )
                                             } else {
-                                                // Complete 3D Wireframe Face centered in exact 182dp proportions;
-                                                // full width lets female flowing hair & Aero Glow lip waveform sweep unclipped!
                                                 HolographicAvatarCanvas(
                                                     reactorState = hudState.reactorState,
                                                     visemeLevel = hudState.visemeLevel,
                                                     visemeShape = hudState.visemeShape,
                                                     modifier = Modifier
                                                         .fillMaxWidth()
-                                                        .height(184.dp)
-                                                        .align(Alignment.BottomCenter)
+                                                        .height(274.dp)
+                                                        .align(Alignment.Center)
                                                 )
                                             }
+                                        } else {
+                                            ArcReactorCanvas(
+                                                reactorState = hudState.reactorState,
+                                                audioLevel = hudState.audioLevel,
+                                                detectedMood = hudState.moodSensor.detectedMood,
+                                                isUserSpeaking = isUserTalkingNow,
+                                                voiceEnergy = activeUserVoiceEnergy,
+                                                isJarvisSpeaking = hudState.isJarvisSpeakingNow,
+                                                speakingEnergy = activeJarvisSpeakEnergy,
+                                                modifier = Modifier
+                                                    .padding(top = if (gfActive && settings.avatarMode) 4.dp else 8.dp)
+                                                    .size(if (gfActive && settings.avatarMode) 196.dp else 268.dp)
+                                                    .align(Alignment.TopCenter)
+                                            )
+                                            if (settings.avatarMode) {
+                                                if (gfActive) {
+                                                    // Full-bust animated Holographic Iron Man Girl right beneath the Arc Reactor
+                                                    HolographicGirlfriendAvatar(
+                                                        reactorState = hudState.reactorState,
+                                                        visemeLevel = hudState.visemeLevel,
+                                                        visemeShape = hudState.visemeShape,
+                                                        detectedMood = hudState.moodSensor.detectedMood,
+                                                        reactorEffect = hudState.girlfriendReactorEffect,
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .height(294.dp)
+                                                            .align(Alignment.BottomCenter)
+                                                    )
+                                                } else {
+                                                    // Complete 3D Wireframe Face centered in exact 182dp proportions;
+                                                    // full width lets female flowing hair & Aero Glow lip waveform sweep unclipped!
+                                                    HolographicAvatarCanvas(
+                                                        reactorState = hudState.reactorState,
+                                                        visemeLevel = hudState.visemeLevel,
+                                                        visemeShape = hudState.visemeShape,
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .height(184.dp)
+                                                            .align(Alignment.BottomCenter)
+                                                    )
+                                                }
+                                            }
                                         }
-                                    }
 
-                                    // Glossy Curved Holographic Live Captions wrapping clockwise around the Arc Reactor arch
-                                    HolographicArchCaptionsOverlay(
-                                        captionText = hudState.activeArchCaptionText,
-                                        isSpeaking = hudState.isJarvisSpeakingNow,
-                                        audioLevel = hudState.audioLevel,
-                                        enabled = settings.holographicArchCaptionsEnabled,
-                                        fontSizeSp = settings.holographicCaptionSizeSp,
-                                        hasBottomAvatar = settings.avatarMode && !settings.avatarFullFocus,
-                                        captionUpdatedAtMs = hudState.captionUpdatedAtMs,
-                                        modifier = Modifier.matchParentSize()
-                                    )
-
-                                    // Iron Man Listening Light Effect — reactive sonar rings, visor side-arcs & live 9-bar voice equalizer
-                                    IronManListeningLightOverlay(
-                                        state = hudState.liveSoul,
-                                        modifier = Modifier.matchParentSize()
-                                    )
+                                        // Iron Man Listening Light Effect — reactive sonar rings, visor side-arcs & live 9-bar voice equalizer
+                                        IronManListeningLightOverlay(
+                                            state = hudState.liveSoul,
+                                            modifier = Modifier.matchParentSize()
+                                        )
 
                                     // Left Flanking Energy Orb Gauge + HUD Connector Line
                                     Row(
@@ -842,22 +873,23 @@ fun HudHomeScreen(
                                         )
                                     }
 
-                                    // Right Flanking Battery % + Lightning Bolt Gauge + HUD Connector Line
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier
-                                            .align(Alignment.BottomEnd)
-                                            .padding(end = 6.dp, bottom = 8.dp)
-                                    ) {
-                                        Box(
+                                        // Right Flanking Battery % + Lightning Bolt Gauge + HUD Connector Line
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
                                             modifier = Modifier
-                                                .width(18.dp)
-                                                .height(1.dp)
-                                                .background(palette.primary.copy(alpha = 0.38f))
-                                        )
-                                        BatteryBoltMiniGauge(
-                                            batteryPercent = hudState.telemetry.batteryPercent
-                                        )
+                                                .align(Alignment.BottomEnd)
+                                                .padding(end = 6.dp, bottom = 8.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .width(18.dp)
+                                                    .height(1.dp)
+                                                    .background(palette.primary.copy(alpha = 0.38f))
+                                            )
+                                            BatteryBoltMiniGauge(
+                                                batteryPercent = hudState.telemetry.batteryPercent
+                                            )
+                                        }
                                     }
                                 }
                             }

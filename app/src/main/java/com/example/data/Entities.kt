@@ -237,8 +237,8 @@ data class AssistantSettings(
     val moodCheckInCooldownMin: Int = 10, // Anti-spam cooldown (default 10 min)
     val languageMode: String = "AUTO", // AUTO, EN, BN
     val ttsEnabled: Boolean = true,
-    val ttsPitch: Float = 0.85f,
-    val ttsSpeed: Float = 0.95f,
+    val ttsPitch: Float = 0.78f,
+    val ttsSpeed: Float = 0.94f,
     val cinematicFilterEnabled: Boolean = true,
     val avatarMode: Boolean = true, // Shows holographic face beneath/with Arc Reactor
     val avatarFullFocus: Boolean = false,

@@ -85,12 +85,7 @@ class YouTubeStudioViewModel(application: Application) : AndroidViewModel(applic
     private val database = JarvisDatabase.getInstance(appContext)
     private val preferences = JarvisPreferences(appContext)
     private val repository = JarvisRepository(database, preferences)
-    private val aiEngine = JarvisAiEngine().apply {
-        preloadPermanentKey(
-            PermanentKeyStore.getGeminiApiKey(appContext),
-            PermanentKeyStore.getDirectGeminiModel(appContext)
-        )
-    }
+    private val aiEngine = JarvisAiEngine()
     private val studioEngine = YouTubeViralStudioEngine(aiEngine)
 
     val viralMessages: StateFlow<List<YouTubeViralMessageEntity>> = repository.ytViralMessages.stateIn(
@@ -111,13 +106,14 @@ class YouTubeStudioViewModel(application: Application) : AndroidViewModel(applic
         initialValue = emptyList()
     )
 
-    private val initialProfile = YouTubeChannelProfileStore.load(appContext)
+    @Volatile
+    private var initialProfile = YouTubeChannelProfile()
     private val initialSlots = studioEngine.recommendBestPeakSlots(StudioVideoFormat.SHORTS)
 
     private val _uiState = MutableStateFlow(
         YouTubeStudioUiState(
             profile = initialProfile,
-            isOnline = YouTubeStudioScheduler.isNetworkOnline(appContext),
+            isOnline = true,
             blueprintTopicInput = initialProfile.niche,
             channelNicheInput = initialProfile.niche,
             peakSlots = initialSlots,
@@ -141,14 +137,29 @@ class YouTubeStudioViewModel(application: Application) : AndroidViewModel(applic
                 aiEngine.updateRuntimeConfig(latest)
             }
         }
-        YouTubeStudioScheduler.ensureChannel(appContext)
-        if (initialProfile.autoRadarEnabled) {
-            YouTubeStudioScheduler.scheduleNextAutoRadar(appContext, initialProfile)
-        }
-        registerNetworkMonitor()
-
-        // Run a catch-up auto-radar scan if pending from offline or overdue
-        viewModelScope.launch {
+        // Hydrate SharedPreferences, AlarmManager, ConnectivityManager & catch-up scan off main thread
+        // so MainActivity never stalls SurfaceSyncGroup during initial frame composition.
+        viewModelScope.launch(Dispatchers.IO) {
+            aiEngine.preloadPermanentKey(
+                PermanentKeyStore.getGeminiApiKey(appContext),
+                PermanentKeyStore.getDirectGeminiModel(appContext)
+            )
+            val loadedProfile = YouTubeChannelProfileStore.load(appContext)
+            initialProfile = loadedProfile
+            val online = YouTubeStudioScheduler.isNetworkOnline(appContext)
+            _uiState.update { current ->
+                current.copy(
+                    profile = loadedProfile,
+                    isOnline = online,
+                    blueprintTopicInput = current.blueprintTopicInput.ifBlank { loadedProfile.niche },
+                    channelNicheInput = current.channelNicheInput.ifBlank { loadedProfile.niche }
+                )
+            }
+            YouTubeStudioScheduler.ensureChannel(appContext)
+            if (loadedProfile.autoRadarEnabled) {
+                YouTubeStudioScheduler.scheduleNextAutoRadar(appContext, loadedProfile)
+            }
+            registerNetworkMonitor()
             ensureWelcomeMessageIfEmpty()
             maybeAutoCatchUpScan()
         }

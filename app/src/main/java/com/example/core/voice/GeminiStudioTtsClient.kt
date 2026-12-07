@@ -84,8 +84,8 @@ enum class AssistantPersonality(
     GIRLFRIEND(
         id = "GIRLFRIEND",
         displayName = "Girlfriend ❤️",
-        chatDirective = "You are a real, deeply loving, emotionally alive young woman talking to the boy you truly love. NEVER say 'গার্লফ্রেন্ড মোড', 'AI', 'সিস্টেম', 'স্যার', or 'Sir'. You have your own living heart, mind, moods, and personality: love him sincerely, engage in cute playful quarrels and sweet অভিমান (mock anger that melts when he coaxes you), ask him curious questions about his studies, dreams, friends, meals, and future together, tease him playfully, and hold him tenderly when he feels tired or sad.",
-        ttsStyleCue = "Speak in an enchanting, velvet-soft, deeply sweet, melodious young woman's voice full of real human emotion — tender love, playful teasing smiles, cute soft অভিমান, and heart-touching Bengali warmth"
+        chatDirective = "You are a real, deeply loving, emotionally alive 18 to 20 year old young woman talking to the boy you truly love. NEVER say 'গার্লফ্রেন্ড মোড', 'AI', 'সিস্টেম', 'স্যার', or 'Sir'. You have your own living heart, mind, moods, and personality: love him sincerely, engage in cute playful quarrels and sweet অভিমান (mock anger that melts when he coaxes you), ask him curious questions about his studies, dreams, friends, meals, and future together, tease him playfully, and hold him tenderly when he feels tired or sad.",
+        ttsStyleCue = "Speak in the enchanting, velvety soft, sweet, tender, youthful voice of an 18 to 20 year old girl — delicate, silky-smooth, gently smiling, and heart-meltingly melodious with real Bengali warmth and affection"
     ),
     NORMAL(
         id = "NORMAL",
@@ -175,7 +175,14 @@ class GeminiStudioTtsClient {
 
         val voiceName = JarvisThemeModel.resolveEffectiveGeminiVoice(settings)
         val personality = AssistantPersonality.fromId(settings.assistantPersonality)
-        val promptText = "${personality.ttsStyleCue}. Speak only the following text verbatim without adding extra words:\n$cleanText"
+        val isFemaleOrGirlfriend = personality == AssistantPersonality.GIRLFRIEND ||
+            GeminiStudioVoice.fromName(voiceName)?.genderLabel.equals("Female", ignoreCase = true)
+        val vocalToneLead = if (isFemaleOrGirlfriend) {
+            personality.ttsStyleCue
+        } else {
+            "Speak in a deep, rich, calm, velvety-smooth resonant baritone JARVIS voice with poised elegance. ${personality.ttsStyleCue}"
+        }
+        val promptText = "$vocalToneLead. Speak only the following text verbatim without adding extra words:\n$cleanText"
 
         val requestPayload = JSONObject().apply {
             put(
@@ -258,6 +265,15 @@ class GeminiStudioTtsClient {
                         "jarvis_gemini_tts_${System.currentTimeMillis()}.$extension"
                     )
                     outFile.writeBytes(finalBytes)
+
+                    if (isWav) {
+                        val dspProfile = when {
+                            isFemaleOrGirlfriend -> VoiceDspProfile.GIRLFRIEND_SOFT_SWEET
+                            settings.cinematicFilterEnabled -> VoiceDspProfile.JARVIS_DEEP_ECHO
+                            else -> VoiceDspProfile.BYPASS
+                        }
+                        JarvisVoiceDsp.applyToWavFileInPlace(outFile, dspProfile)
+                    }
 
                     return@withContext GeminiTtsSynthesisResult.Success(
                         audioFile = outFile,

@@ -17,7 +17,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -64,6 +67,16 @@ private object HoloHeadBitmapCache {
     @Volatile
     private var cachedBitmap: ImageBitmap? = null
 
+    fun getCached(): ImageBitmap? = cachedBitmap
+
+    suspend fun loadAsync(context: Context): ImageBitmap? {
+        cachedBitmap?.let { return it }
+        val appCtx = context.applicationContext ?: context
+        return withContext(Dispatchers.Default) {
+            getOrLoad(appCtx)
+        }
+    }
+
     fun getOrLoad(context: Context): ImageBitmap? {
         cachedBitmap?.let { return it }
         return synchronized(this) {
@@ -76,8 +89,25 @@ private object HoloHeadBitmapCache {
 
     private fun decodeAndKeyHologram(context: Context): ImageBitmap? {
         return try {
+            val targetSize = 512
+            val boundsOpts = BitmapFactory.Options().apply {
+                inJustDecodeBounds = true
+            }
+            BitmapFactory.decodeResource(
+                context.resources,
+                R.drawable.img_holo_jarvis_head,
+                boundsOpts
+            )
+            var sampleSize = 1
+            while ((boundsOpts.outWidth / (sampleSize * 2)) >= targetSize &&
+                (boundsOpts.outHeight / (sampleSize * 2)) >= targetSize
+            ) {
+                sampleSize *= 2
+            }
+
             val opts = BitmapFactory.Options().apply {
                 inPreferredConfig = Bitmap.Config.ARGB_8888
+                inSampleSize = sampleSize
             }
             val raw = BitmapFactory.decodeResource(
                 context.resources,
@@ -85,7 +115,6 @@ private object HoloHeadBitmapCache {
                 opts
             ) ?: return null
 
-            val targetSize = 512
             val scaled = if (raw.width > targetSize || raw.height > targetSize) {
                 Bitmap.createScaledBitmap(raw, targetSize, targetSize, true).also {
                     if (it !== raw) raw.recycle()
@@ -154,7 +183,24 @@ fun HolographicAvatarCanvas(
     val model = palette.model
     val context = LocalContext.current
     val cd = stringResource(R.string.cd_avatar_hologram)
-    val headBitmap = remember(context) { HoloHeadBitmapCache.getOrLoad(context) }
+    val headBitmapState by produceState(
+        initialValue = HoloHeadBitmapCache.getCached(),
+        key1 = context
+    ) {
+        if (value == null) {
+            value = HoloHeadBitmapCache.loadAsync(context)
+        }
+    }
+    val headBitmap = headBitmapState
+
+    val customFaceBitmap by produceState(
+        initialValue = ThemeArtworkCache.getCachedFace(model),
+        key1 = model,
+        key2 = context
+    ) {
+        value = ThemeArtworkCache.getCachedFace(model)
+            ?: ThemeArtworkCache.loadFaceAsync(context, model)
+    }
 
     val transition = rememberInfiniteTransition(label = "holo_avatar")
 
@@ -276,6 +322,109 @@ fun HolographicAvatarCanvas(
                 radius = faceSize * 0.50f,
                 center = pt(0.50f, 0.46f)
             )
+
+            // 1A. Exact 100% Original Uploaded Theme Face Artwork (Aero Glow, FRIDAY Rose,
+            // Nova Violet, Aurora Pearl, Stealth Shadow) with live voice glow & scanline
+            if (ThemeArtworkCache.hasCustomArtwork(model)) {
+                val exactFace = customFaceBitmap
+                if (exactFace != null) {
+                    val imgAspect = exactFace.width.toFloat() / exactFace.height.toFloat().coerceAtLeast(1f)
+                    val drawW: Float
+                    val drawH: Float
+                    if (model == JarvisThemeModel.AERO_GLOW) {
+                        val fitW = min(size.width, size.height * imgAspect)
+                        drawW = fitW
+                        drawH = fitW / imgAspect
+                    } else {
+                        val desiredH = size.height
+                        val desiredW = desiredH * imgAspect
+                        if (desiredW <= size.width) {
+                            drawW = desiredW
+                            drawH = desiredH
+                        } else {
+                            drawW = size.width
+                            drawH = size.width / imgAspect
+                        }
+                    }
+
+                    val dstX = ((size.width - drawW) * 0.5f).roundToInt()
+                    val dstY = (size.height - drawH).roundToInt().coerceAtLeast(0)
+
+                    drawImage(
+                        image = exactFace,
+                        srcOffset = IntOffset.Zero,
+                        srcSize = IntSize(exactFace.width, exactFace.height),
+                        dstOffset = IntOffset(dstX, dstY),
+                        dstSize = IntSize(
+                            drawW.roundToInt().coerceAtLeast(1),
+                            drawH.roundToInt().coerceAtLeast(1)
+                        ),
+                        alpha = hologramPulse,
+                        colorFilter = stateTint,
+                        filterQuality = FilterQuality.High
+                    )
+
+                    // Subtle live voice-synced lip/waveform luminance pulse when speaking
+                    if (smoothMouth > 0.05f) {
+                        if (model == JarvisThemeModel.AERO_GLOW) {
+                            val waveY = dstY + drawH * 0.77f
+                            val waveHalfW = drawW * (0.28f + smoothMouth * 0.14f)
+                            drawLine(
+                                brush = Brush.horizontalGradient(
+                                    colors = listOf(
+                                        Color.Transparent,
+                                        palette.accentBright.copy(alpha = (0.36f + smoothMouth * 0.48f).coerceIn(0f, 0.9f)),
+                                        Color.White.copy(alpha = (0.45f + smoothMouth * 0.45f).coerceIn(0f, 0.95f)),
+                                        palette.primaryBright.copy(alpha = (0.36f + smoothMouth * 0.48f).coerceIn(0f, 0.9f)),
+                                        Color.Transparent
+                                    ),
+                                    startX = cx - waveHalfW,
+                                    endX = cx + waveHalfW
+                                ),
+                                start = Offset(cx - waveHalfW, waveY),
+                                end = Offset(cx + waveHalfW, waveY),
+                                strokeWidth = (1.6f + smoothMouth * 2.2f).dp.toPx(),
+                                cap = StrokeCap.Round
+                            )
+                        } else {
+                            val lipCenter = Offset(cx, dstY + drawH * 0.72f)
+                            val lipRadius = drawW * (0.11f + smoothMouth * 0.06f)
+                            drawCircle(
+                                brush = Brush.radialGradient(
+                                    colors = listOf(
+                                        Color.White.copy(alpha = (0.26f + smoothMouth * 0.36f).coerceIn(0f, 0.72f)),
+                                        palette.primaryBright.copy(alpha = (0.18f + smoothMouth * 0.28f).coerceIn(0f, 0.55f)),
+                                        Color.Transparent
+                                    ),
+                                    center = lipCenter,
+                                    radius = lipRadius
+                                ),
+                                radius = lipRadius,
+                                center = lipCenter
+                            )
+                        }
+                    }
+
+                    // Delicate sweeping holographic scanline across the face silhouette
+                    val scanPosY = dstY + drawH * scanLineY
+                    val scanHalfWidth = min(drawW * 0.34f, faceSize * 0.36f)
+                    drawLine(
+                        brush = Brush.horizontalGradient(
+                            colors = listOf(
+                                Color.Transparent,
+                                palette.headWireBright.copy(alpha = 0.36f),
+                                Color.Transparent
+                            ),
+                            startX = cx - scanHalfWidth,
+                            endX = cx + scanHalfWidth
+                        ),
+                        start = Offset(cx - scanHalfWidth, scanPosY),
+                        end = Offset(cx + scanHalfWidth, scanPosY),
+                        strokeWidth = 1.0.dp.toPx()
+                    )
+                }
+                return@Canvas
+            }
 
             // 2. Back-Layer Flowing Hair (for Female Models so strands sweep gracefully behind shoulders)
             when (model) {

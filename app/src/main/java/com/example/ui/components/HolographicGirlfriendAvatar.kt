@@ -17,7 +17,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -64,6 +67,16 @@ private object HoloGirlfriendBitmapCache {
     @Volatile
     private var cachedBitmap: ImageBitmap? = null
 
+    fun getCached(): ImageBitmap? = cachedBitmap
+
+    suspend fun loadAsync(context: Context): ImageBitmap? {
+        cachedBitmap?.let { return it }
+        val appCtx = context.applicationContext ?: context
+        return withContext(Dispatchers.Default) {
+            getOrLoad(appCtx)
+        }
+    }
+
     fun getOrLoad(context: Context): ImageBitmap? {
         cachedBitmap?.let { return it }
         return synchronized(this) {
@@ -76,8 +89,23 @@ private object HoloGirlfriendBitmapCache {
 
     private fun decodeAndHologramKey(context: Context): ImageBitmap? {
         return try {
+            val targetW = 520
+            val boundsOpts = BitmapFactory.Options().apply {
+                inJustDecodeBounds = true
+            }
+            BitmapFactory.decodeResource(
+                context.resources,
+                R.drawable.img_holo_girlfriend_iron_girl,
+                boundsOpts
+            )
+            var sampleSize = 1
+            while ((boundsOpts.outWidth / (sampleSize * 2)) >= targetW) {
+                sampleSize *= 2
+            }
+
             val opts = BitmapFactory.Options().apply {
                 inPreferredConfig = Bitmap.Config.ARGB_8888
+                inSampleSize = sampleSize
             }
             val raw = BitmapFactory.decodeResource(
                 context.resources,
@@ -86,7 +114,6 @@ private object HoloGirlfriendBitmapCache {
             ) ?: return null
 
             // Scale cleanly to portrait 520x840 for razor-sharp rendering with low RAM footprint
-            val targetW = 520
             val targetH = ((raw.height.toFloat() / raw.width.toFloat()) * targetW)
                 .roundToInt()
                 .coerceIn(640, 900)
@@ -310,7 +337,15 @@ fun HolographicGirlfriendAvatar(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val holoBitmap = remember(context) { HoloGirlfriendBitmapCache.getOrLoad(context) }
+    val holoBitmapState by produceState(
+        initialValue = HoloGirlfriendBitmapCache.getCached(),
+        key1 = context
+    ) {
+        if (value == null) {
+            value = HoloGirlfriendBitmapCache.loadAsync(context)
+        }
+    }
+    val holoBitmap = holoBitmapState
 
     val transition = rememberInfiniteTransition(label = "holo_girlfriend_avatar")
 

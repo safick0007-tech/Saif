@@ -106,6 +106,7 @@ import coil.compose.AsyncImage
 import com.example.core.holocanvas.HoloYouTubeFeedFetcher
 import com.example.core.holocanvas.HoloYouTubeSession
 import com.example.core.holocanvas.HoloYouTubeVideoItem
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private const val TAG = "HoloCanvasYouTube"
@@ -894,13 +895,30 @@ private fun HoloYouTubeEmbedStage(
     val lifecycleOwner = LocalLifecycleOwner.current
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
 
-    var engineMode by remember(video.videoId) { mutableStateOf(EmbedEngineMode.NOCOOKIE_IFRAME_API) }
-    var isPlayerLoading by remember(video.videoId, engineMode) { mutableStateOf(true) }
+    // Keep ONE persistent MutableState instance for each field so long-lived WebView callbacks
+    // inside AndroidView.factory never write to a stale state instance after switching videos!
+    var lastVideoId by remember { mutableStateOf(video.videoId) }
+    var engineMode by remember { mutableStateOf(EmbedEngineMode.NOCOOKIE_IFRAME_API) }
+    var isPlayerLoading by remember { mutableStateOf(true) }
     var activeWebView by remember { mutableStateOf<WebView?>(null) }
     var webViewRecoveryKey by remember { mutableIntStateOf(0) }
-    var lastLoadedRequestKey by remember(webViewRecoveryKey) { mutableStateOf("") }
+    var lastLoadedRequestKey by remember { mutableStateOf("") }
     var isCustomVideoFullscreen by remember { mutableStateOf(false) }
     var exitFullscreenCallback by remember { mutableStateOf<(() -> Unit)?>(null) }
+
+    if (lastVideoId != video.videoId) {
+        lastVideoId = video.videoId
+        engineMode = EmbedEngineMode.NOCOOKIE_IFRAME_API
+        isPlayerLoading = true
+    }
+
+    // Failsafe: never allow the red loading spinner to linger over an already-playing video
+    LaunchedEffect(video.videoId, engineMode, isPlayerLoading) {
+        if (isPlayerLoading) {
+            delay(2_000L)
+            isPlayerLoading = false
+        }
+    }
 
     val latestEngineMode by rememberUpdatedState(engineMode)
     val latestOnVideoEnded by rememberUpdatedState(onVideoEnded)
@@ -1080,12 +1098,22 @@ private fun HoloYouTubeEmbedStage(
                                         hideFullscreen()
                                     }
 
+                                    override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                                        if (newProgress >= 75) {
+                                            isPlayerLoading = false
+                                        }
+                                    }
+
                                     override fun onPermissionRequest(request: PermissionRequest?) {
                                         runCatching { request?.deny() }
                                     }
                                 }
 
                                 webViewClient = object : WebViewClient() {
+                                    override fun onPageCommitVisible(view: WebView?, url: String?) {
+                                        isPlayerLoading = false
+                                    }
+
                                     override fun onPageFinished(view: WebView?, url: String?) {
                                         isPlayerLoading = false
                                     }
@@ -1272,6 +1300,7 @@ private fun HoloYouTubeEmbedStage(
                         }
                         Button(
                             onClick = {
+                                lastLoadedRequestKey = ""
                                 if (webViewDead) {
                                     webViewDead = false
                                     webViewRecoveryKey += 1

@@ -16,12 +16,14 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
@@ -31,9 +33,12 @@ import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.core.mood.DetectedMood
@@ -44,6 +49,7 @@ import com.example.viewmodel.ReactorState
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 @Composable
@@ -51,11 +57,24 @@ fun ArcReactorCanvas(
     reactorState: ReactorState,
     audioLevel: Float,
     detectedMood: DetectedMood = DetectedMood.STANDBY,
+    isUserSpeaking: Boolean = false,
+    voiceEnergy: Float = audioLevel,
+    isJarvisSpeaking: Boolean = false,
+    speakingEnergy: Float = audioLevel,
     modifier: Modifier = Modifier
 ) {
     val palette = LocalJarvisPalette.current
     val model = palette.model
+    val context = LocalContext.current
     val cd = stringResource(R.string.cd_arc_reactor)
+    val customReactorBitmap by produceState(
+        initialValue = ThemeArtworkCache.getCachedReactor(model),
+        key1 = model,
+        key2 = context
+    ) {
+        value = ThemeArtworkCache.getCachedReactor(model)
+            ?: ThemeArtworkCache.loadReactorAsync(context, model)
+    }
     val transition = rememberInfiniteTransition(label = "arc_reactor")
 
     val slowRotation by transition.animateFloat(
@@ -126,6 +145,68 @@ fun ArcReactorCanvas(
         label = "happy_warmth"
     )
 
+    // Smooth 12-color prism lighting intensity strictly inside the Arc Reactor center core when user talks
+    val prismIntensity by animateFloatAsState(
+        targetValue = if (isUserSpeaking) 1f else 0f,
+        animationSpec = tween(
+            durationMillis = if (isUserSpeaking) 240 else 560,
+            easing = FastOutSlowInEasing
+        ),
+        label = "center_prism_intensity"
+    )
+
+    val prismColorPhase by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 12f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 3600, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "center_prism_color_phase"
+    )
+
+    val prismSpinDeg by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 2400, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "center_prism_spin"
+    )
+
+    val smoothVoiceEnergy by animateFloatAsState(
+        targetValue = if (isUserSpeaking) voiceEnergy.coerceIn(0.24f, 1f) else 0f,
+        animationSpec = spring(stiffness = 320f, dampingRatio = 0.72f),
+        label = "center_prism_voice_energy"
+    )
+
+    // Smooth outer-perimeter lighting & periodic lightning flashes around the Iron Man logo when JARVIS speaks
+    val speakRimIntensity by animateFloatAsState(
+        targetValue = if (isJarvisSpeaking) 1f else 0f,
+        animationSpec = tween(
+            durationMillis = if (isJarvisSpeaking) 220 else 480,
+            easing = FastOutSlowInEasing
+        ),
+        label = "jarvis_speak_rim_intensity"
+    )
+
+    val smoothSpeakingEnergy by animateFloatAsState(
+        targetValue = if (isJarvisSpeaking) speakingEnergy.coerceIn(0.28f, 1f) else 0f,
+        animationSpec = spring(stiffness = 300f, dampingRatio = 0.70f),
+        label = "jarvis_speak_energy"
+    )
+
+    val lightningClock by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 10f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 10_000, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "jarvis_perimeter_lightning_clock"
+    )
+
     val coreTint = when {
         reactorState == ReactorState.WAKE_STANDBY -> palette.statusActive
         happyWarmth > 0.05f -> lerp(palette.primary, palette.accentBright, happyWarmth * 0.40f)
@@ -163,6 +244,99 @@ fun ArcReactorCanvas(
                 radius = maxR,
                 center = center
             )
+
+            // 1A. Exact 100% Original Uploaded Theme Arc Reactor Renderer (Aero Glow, FRIDAY Rose,
+            // Nova Violet, Aurora Pearl, Stealth Shadow) with live animations & voice lighting
+            if (ThemeArtworkCache.hasCustomArtwork(model)) {
+                val exactReactor = customReactorBitmap
+                if (exactReactor != null) {
+                    val pulseScale = (0.985f + (smoothLevel - 0.22f) * 0.032f + (breathPulse - 1f) * 0.016f)
+                        .coerceIn(0.96f, 1.03f)
+                    val drawDiameter = (maxR * 2f * pulseScale).roundToInt().coerceAtLeast(1)
+                    val halfDraw = drawDiameter / 2
+                    val dstOffset = IntOffset(
+                        (cx - halfDraw).roundToInt(),
+                        (cy - halfDraw).roundToInt()
+                    )
+
+                    drawImage(
+                        image = exactReactor,
+                        srcOffset = IntOffset.Zero,
+                        srcSize = IntSize(exactReactor.width, exactReactor.height),
+                        dstOffset = dstOffset,
+                        dstSize = IntSize(drawDiameter, drawDiameter),
+                        filterQuality = FilterQuality.High
+                    )
+
+                    // Subtle animated light sheen orbiting the outer ring without altering original design
+                    val glintRadius = maxR * 0.77f * pulseScale
+                    rotate(degrees = slowRotation, pivot = center) {
+                        drawArc(
+                            brush = Brush.sweepGradient(
+                                0.00f to Color.Transparent,
+                                0.08f to palette.primaryBright.copy(alpha = 0.20f + smoothLevel * 0.16f),
+                                0.16f to Color.White.copy(alpha = 0.26f + smoothLevel * 0.18f),
+                                0.24f to Color.Transparent,
+                                0.56f to Color.Transparent,
+                                0.64f to palette.accentBright.copy(alpha = 0.16f + smoothLevel * 0.14f),
+                                0.72f to Color.Transparent,
+                                1.00f to Color.Transparent,
+                                center = center
+                            ),
+                            startAngle = 0f,
+                            sweepAngle = 360f,
+                            useCenter = false,
+                            topLeft = Offset(cx - glintRadius, cy - glintRadius),
+                            size = Size(glintRadius * 2f, glintRadius * 2f),
+                            style = Stroke(width = 2.0.dp.toPx(), cap = StrokeCap.Round)
+                        )
+                    }
+
+                    // Subtle breathing inner core glow synced to voice level
+                    val liveCoreR = maxR * 0.30f * pulseScale
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                Color.White.copy(alpha = (0.09f + smoothLevel * 0.17f) * breathPulse.coerceIn(0.9f, 1.05f)),
+                                palette.primaryBright.copy(alpha = 0.07f + smoothLevel * 0.13f),
+                                Color.Transparent
+                            ),
+                            center = center,
+                            radius = liveCoreR
+                        ),
+                        radius = liveCoreR,
+                        center = center
+                    )
+
+                    // 12-Color Prismatic Holographic Voice Core strictly inside center when user talks
+                    if (prismIntensity > 0.01f) {
+                        drawTwelveColorVoiceCore(
+                            center = center,
+                            innerCollarR = maxR * 0.31f,
+                            intensity = prismIntensity,
+                            voiceEnergy = smoothVoiceEnergy,
+                            colorPhase = prismColorPhase,
+                            spinDeg = prismSpinDeg,
+                            wavePhase = wavePhase
+                        )
+                    }
+
+                    // Outer Perimeter Lighting + Periodic Electric Lightning Flashes when JARVIS speaks
+                    if (speakRimIntensity > 0.01f) {
+                        drawJarvisSpeakingPerimeterLightning(
+                            center = center,
+                            maxR = maxR,
+                            intensity = speakRimIntensity,
+                            speakingEnergy = smoothSpeakingEnergy,
+                            spinDeg = prismSpinDeg,
+                            lightningClock = lightningClock,
+                            wavePhase = wavePhase,
+                            palette = palette
+                        )
+                    }
+                }
+                return@Canvas
+            }
 
             // 1B. Model-Specific Outer Atmosphere (Matrix Rain / Aero Wave Filaments / Ice Shards)
             when (model) {
@@ -632,7 +806,452 @@ fun ArcReactorCanvas(
                     palette = palette
                 )
             }
+
+            // 8B. 12-Color Prismatic Holographic Voice Core strictly inside the Arc Reactor center when user speaks
+            if (prismIntensity > 0.01f) {
+                drawTwelveColorVoiceCore(
+                    center = center,
+                    innerCollarR = innerCollarR,
+                    intensity = prismIntensity,
+                    voiceEnergy = smoothVoiceEnergy,
+                    colorPhase = prismColorPhase,
+                    spinDeg = prismSpinDeg,
+                    wavePhase = wavePhase
+                )
+            }
+
+            // 9. Outer Perimeter Lighting + Periodic Electric Lightning Flashes around the Iron Man logo when JARVIS speaks
+            if (speakRimIntensity > 0.01f) {
+                drawJarvisSpeakingPerimeterLightning(
+                    center = center,
+                    maxR = maxR,
+                    intensity = speakRimIntensity,
+                    speakingEnergy = smoothSpeakingEnergy,
+                    spinDeg = prismSpinDeg,
+                    lightningClock = lightningClock,
+                    wavePhase = wavePhase,
+                    palette = palette
+                )
+            }
         }
+    }
+}
+
+private val TWELVE_CORE_PRISM_COLORS = listOf(
+    Color(0xFF00F0FF), // 1. Electric Arc Cyan
+    Color(0xFF2979FF), // 2. Hyper Plasma Blue
+    Color(0xFF651FFF), // 3. Quantum Indigo
+    Color(0xFFAA00FF), // 4. Neon Ultraviolet
+    Color(0xFFFF00CC), // 5. Hologram Magenta
+    Color(0xFFFF1744), // 6. Crimson Nova
+    Color(0xFFFF5722), // 7. Solar Vermilion
+    Color(0xFFFFAB00), // 8. Stark Amber Gold
+    Color(0xFFFFEE00), // 9. Arc Sunburst Yellow
+    Color(0xFF76FF03), // 10. Bio-Lime Neon
+    Color(0xFF00E676), // 11. Emerald Plasma
+    Color(0xFF1DE9B6)  // 12. Prism Turquoise
+)
+
+/**
+ * Renders a vibrant 12-color rotating holographic plasma spectrum strictly inside the center core
+ * (`innerCollarR`) of the Iron Man Arc Reactor whenever the user speaks.
+ */
+private fun DrawScope.drawTwelveColorVoiceCore(
+    center: Offset,
+    innerCollarR: Float,
+    intensity: Float,
+    voiceEnergy: Float,
+    colorPhase: Float,
+    spinDeg: Float,
+    wavePhase: Float
+) {
+    val count = TWELVE_CORE_PRISM_COLORS.size
+    val idxA = colorPhase.toInt().mod(count)
+    val idxB = (idxA + 1) % count
+    val idxC = (idxA + 4) % count
+    val idxD = (idxA + 8) % count
+    val frac = colorPhase - colorPhase.toInt()
+
+    val primaryCycle = lerp(TWELVE_CORE_PRISM_COLORS[idxA], TWELVE_CORE_PRISM_COLORS[idxB], frac)
+    val secondaryCycle = lerp(TWELVE_CORE_PRISM_COLORS[idxC], TWELVE_CORE_PRISM_COLORS[(idxC + 1) % count], frac)
+    val tertiaryCycle = lerp(TWELVE_CORE_PRISM_COLORS[idxD], TWELVE_CORE_PRISM_COLORS[(idxD + 1) % count], frac)
+
+    val coreR = innerCollarR * (0.94f + voiceEnergy * 0.04f)
+    val sweepColors = TWELVE_CORE_PRISM_COLORS + TWELVE_CORE_PRISM_COLORS.first()
+
+    // 1. Deep multi-color radial plasma bloom strictly inside innerCollarR
+    drawCircle(
+        brush = Brush.radialGradient(
+            colors = listOf(
+                Color.White.copy(alpha = 0.92f * intensity),
+                primaryCycle.copy(alpha = (0.88f * intensity).coerceIn(0f, 1f)),
+                secondaryCycle.copy(alpha = (0.76f * intensity).coerceIn(0f, 1f)),
+                tertiaryCycle.copy(alpha = (0.48f * intensity).coerceIn(0f, 1f)),
+                Color.Transparent
+            ),
+            center = center,
+            radius = coreR
+        ),
+        radius = coreR,
+        center = center
+    )
+
+    // 2. Swirling 12-color prismatic energy ring orbiting inside the core
+    rotate(degrees = spinDeg, pivot = center) {
+        val outerRingR = innerCollarR * 0.80f
+        drawCircle(
+            brush = Brush.sweepGradient(
+                colors = sweepColors.map { it.copy(alpha = (0.90f * intensity).coerceIn(0f, 1f)) },
+                center = center
+            ),
+            radius = outerRingR,
+            center = center,
+            style = Stroke(width = (4.2f + voiceEnergy * 3.0f).dp.toPx())
+        )
+
+        // 12 individual prismatic color-arcs pulsing dynamically with voice
+        val arcR = innerCollarR * 0.62f
+        val arcBox = Offset(center.x - arcR, center.y - arcR)
+        val arcSize = Size(arcR * 2f, arcR * 2f)
+        for (i in 0 until count) {
+            val pulse = 0.55f + 0.45f * abs(sin(wavePhase * 1.5f + i * 0.65f))
+            val color = TWELVE_CORE_PRISM_COLORS[i]
+            drawArc(
+                color = color.copy(alpha = (intensity * (0.65f + 0.35f * pulse)).coerceIn(0f, 1f)),
+                startAngle = i * 30f + 3f,
+                sweepAngle = 22f,
+                useCenter = false,
+                topLeft = arcBox,
+                size = arcSize,
+                style = Stroke(
+                    width = (2.8f + voiceEnergy * 2.6f * pulse).dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+            )
+        }
+    }
+
+    // 3. Counter-rotating inner 12-color holographic starburst petals inside core
+    rotate(degrees = -spinDeg * 1.4f, pivot = center) {
+        val innerR = innerCollarR * 0.24f
+        for (i in 0 until count) {
+            val rad = (i * 30.0) * (PI / 180.0)
+            val pulse = 0.48f + 0.52f * abs(cos(wavePhase * 1.8f + i * 0.9f))
+            val tipR = innerCollarR * (0.44f + voiceEnergy * 0.30f * pulse)
+            drawLine(
+                color = TWELVE_CORE_PRISM_COLORS[i].copy(alpha = (0.85f * intensity).coerceIn(0f, 1f)),
+                start = Offset(
+                    center.x + (cos(rad) * innerR).toFloat(),
+                    center.y + (sin(rad) * innerR).toFloat()
+                ),
+                end = Offset(
+                    center.x + (cos(rad) * tipR).toFloat(),
+                    center.y + (sin(rad) * tipR).toFloat()
+                ),
+                strokeWidth = (1.6f + voiceEnergy * 1.2f).dp.toPx(),
+                cap = StrokeCap.Round
+            )
+        }
+    }
+
+    // 4. Breathing luminous prismatic center heart (cycles smoothly across all 12 colors)
+    val heartR = innerCollarR * (0.34f + voiceEnergy * 0.12f)
+    drawCircle(
+        brush = Brush.radialGradient(
+            colors = listOf(
+                Color.White.copy(alpha = 0.95f * intensity),
+                primaryCycle.copy(alpha = 0.85f * intensity),
+                secondaryCycle.copy(alpha = 0.45f * intensity),
+                Color.Transparent
+            ),
+            center = center,
+            radius = heartR * 1.35f
+        ),
+        radius = heartR * 1.35f,
+        center = center
+    )
+    drawCircle(
+        color = Color.White.copy(alpha = 0.92f * intensity),
+        radius = heartR * 0.45f,
+        center = center
+    )
+}
+
+/**
+ * Deterministic pseudo-random helper in [-1f, 1f] for crisp organic lightning bolt geometry.
+ */
+private fun lightningNoise(seed: Int): Float {
+    var x = seed * 374761393 + 668265263
+    x = (x xor (x ushr 13)) * 1274126177
+    x = x xor (x ushr 16)
+    return ((x and 0xFFFF) / 32767.5f) - 1f
+}
+
+/**
+ * Renders vibrant outer-perimeter holographic lighting and periodic high-voltage electric
+ * lightning flashes ("বিদ্যুৎ চমকানোর মতন ঝলক") strictly around the outer sides/rim of the
+ * Iron Man Arc Reactor logo whenever JARVIS speaks (never obscuring the center core).
+ */
+private fun DrawScope.drawJarvisSpeakingPerimeterLightning(
+    center: Offset,
+    maxR: Float,
+    intensity: Float,
+    speakingEnergy: Float,
+    spinDeg: Float,
+    lightningClock: Float,
+    wavePhase: Float,
+    palette: JarvisThemePalette
+) {
+    val rimR = maxR * 0.885f
+    val electricCyan = Color(0xFF00F0FF)
+    val electricIce = Color(0xFFA8FAFF)
+    val starkGold = palette.accentBright
+
+    // Compute periodic double-flicker lightning strike envelope (~every 1.35s)
+    val primaryPeriod = 1.35f
+    val primaryCycle = (lightningClock / primaryPeriod).toInt()
+    val primaryLocal = (lightningClock % primaryPeriod) / primaryPeriod
+    val primaryFlash = when {
+        primaryLocal < 0.055f -> (primaryLocal / 0.055f)
+        primaryLocal < 0.095f -> 1f - ((primaryLocal - 0.055f) / 0.04f) * 0.72f
+        primaryLocal < 0.150f -> 0.28f + ((primaryLocal - 0.095f) / 0.055f) * 0.68f
+        primaryLocal < 0.235f -> 0.96f * (1f - ((primaryLocal - 0.150f) / 0.085f))
+        else -> 0f
+    }.coerceIn(0f, 1f)
+
+    // Secondary staggered micro-spark burst when voice energy is lively
+    val shiftedClock = (lightningClock + 0.68f) % 10f
+    val secondaryPeriod = 1.65f
+    val secondaryCycle = (shiftedClock / secondaryPeriod).toInt() + 100
+    val secondaryLocal = (shiftedClock % secondaryPeriod) / secondaryPeriod
+    val secondaryFlash = if (speakingEnergy > 0.34f) {
+        when {
+            secondaryLocal < 0.045f -> secondaryLocal / 0.045f
+            secondaryLocal < 0.135f -> 1f - ((secondaryLocal - 0.045f) / 0.09f)
+            else -> 0f
+        }.coerceIn(0f, 1f) * 0.82f
+    } else {
+        0f
+    }
+
+    val combinedFlash = maxOf(primaryFlash, secondaryFlash)
+
+    // 1. Luminous Electric Rim Aura strictly hugging the outer circumference of the Arc Reactor logo
+    val glowWidth = (10f + speakingEnergy * 6f + combinedFlash * 5f).dp.toPx()
+    drawCircle(
+        brush = Brush.sweepGradient(
+            colors = listOf(
+                electricCyan.copy(alpha = (0.34f + speakingEnergy * 0.22f + combinedFlash * 0.24f) * intensity),
+                starkGold.copy(alpha = (0.28f + speakingEnergy * 0.20f) * intensity),
+                palette.primaryBright.copy(alpha = (0.36f + speakingEnergy * 0.22f + combinedFlash * 0.24f) * intensity),
+                electricIce.copy(alpha = (0.30f + combinedFlash * 0.30f) * intensity),
+                electricCyan.copy(alpha = (0.34f + speakingEnergy * 0.22f + combinedFlash * 0.24f) * intensity)
+            ),
+            center = center
+        ),
+        radius = rimR,
+        center = center,
+        style = Stroke(width = glowWidth)
+    )
+
+    // 2. Smoothly Orbiting High-Voltage Plasma Energy Arcs along the outer sides of the logo
+    val arcBox = Offset(center.x - rimR, center.y - rimR)
+    val arcSize = Size(rimR * 2f, rimR * 2f)
+    val pulseSweep = 46f + speakingEnergy * 34f
+    for (k in 0 until 3) {
+        val startAngle = (spinDeg * 1.15f + k * 120f) % 360f
+        val arcAccent = if (k % 2 == 0) electricCyan else starkGold
+        // Soft plasma bloom
+        drawArc(
+            color = arcAccent.copy(alpha = (0.36f + speakingEnergy * 0.25f) * intensity),
+            startAngle = startAngle,
+            sweepAngle = pulseSweep,
+            useCenter = false,
+            topLeft = arcBox,
+            size = arcSize,
+            style = Stroke(width = (6.0f + speakingEnergy * 2.5f).dp.toPx(), cap = StrokeCap.Round)
+        )
+        // Razor-crisp bright filament core
+        drawArc(
+            color = electricIce.copy(alpha = (0.82f + combinedFlash * 0.18f) * intensity),
+            startAngle = startAngle + 5f,
+            sweepAngle = (pulseSweep - 10f).coerceAtLeast(18f),
+            useCenter = false,
+            topLeft = arcBox,
+            size = arcSize,
+            style = Stroke(width = (2.1f + speakingEnergy * 1.1f).dp.toPx(), cap = StrokeCap.Round)
+        )
+    }
+
+    // Counter-rotating fine electric current highlight around the rim
+    val counterR = maxR * 0.925f
+    val counterBox = Offset(center.x - counterR, center.y - counterR)
+    val counterSize = Size(counterR * 2f, counterR * 2f)
+    for (k in 0 until 2) {
+        val startAngle = ((-spinDeg * 1.6f) + k * 180f) % 360f
+        drawArc(
+            color = palette.primaryBright.copy(alpha = (0.58f + 0.24f * abs(sin(wavePhase + k))) * intensity),
+            startAngle = startAngle,
+            sweepAngle = 38f + speakingEnergy * 22f,
+            useCenter = false,
+            topLeft = counterBox,
+            size = counterSize,
+            style = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round)
+        )
+    }
+
+    // 3. Periodic Jagged Electric Lightning Flashes ("মাঝে মাঝে বিদ্যুৎ চমকানোর মতন ঝলক") around the outer rim
+    if (primaryFlash > 0.04f) {
+        // Brief bright electric flash rim surge
+        drawCircle(
+            color = electricIce.copy(alpha = (0.45f * primaryFlash * intensity).coerceIn(0f, 0.7f)),
+            radius = rimR,
+            center = center,
+            style = Stroke(width = 2.6.dp.toPx())
+        )
+        // 2-3 crisp jagged lightning bolts crackling along different sides of the outer logo rim
+        val boltCount = if (speakingEnergy > 0.52f) 3 else 2
+        for (b in 0 until boltCount) {
+            val seedBase = primaryCycle * 97 + b * 31
+            val startDeg = ((lightningNoise(seedBase) + 1f) * 180f + b * 125f) % 360f
+            val spanDeg = 42f + (lightningNoise(seedBase + 7) + 1f) * 16f
+            drawPerimeterLightningBolt(
+                center = center,
+                baseR = maxR * 0.905f,
+                jitterR = maxR * 0.068f,
+                startDeg = startDeg,
+                spanDeg = spanDeg,
+                seed = seedBase + (primaryLocal * 24f).toInt(),
+                flashAlpha = primaryFlash * intensity,
+                coronaColor = electricCyan,
+                edgeColor = electricIce
+            )
+        }
+    }
+
+    if (secondaryFlash > 0.05f) {
+        val seedBase = secondaryCycle * 73 + 19
+        val startDeg = ((lightningNoise(seedBase) + 1f) * 180f) % 360f
+        drawPerimeterLightningBolt(
+            center = center,
+            baseR = maxR * 0.915f,
+            jitterR = maxR * 0.060f,
+            startDeg = startDeg,
+            spanDeg = 36f + (lightningNoise(seedBase + 5) + 1f) * 12f,
+            seed = seedBase + (secondaryLocal * 20f).toInt(),
+            flashAlpha = secondaryFlash * intensity,
+            coronaColor = starkGold,
+            edgeColor = electricIce
+        )
+    }
+}
+
+/**
+ * Draws a single realistic jagged electric lightning bolt with forked micro-branches and bright
+ * discharge node bursts tightly hugging the outer perimeter of the Arc Reactor logo.
+ */
+private fun DrawScope.drawPerimeterLightningBolt(
+    center: Offset,
+    baseR: Float,
+    jitterR: Float,
+    startDeg: Float,
+    spanDeg: Float,
+    seed: Int,
+    flashAlpha: Float,
+    coronaColor: Color,
+    edgeColor: Color
+) {
+    val alpha = flashAlpha.coerceIn(0f, 1f)
+    if (alpha <= 0.02f) return
+
+    val segments = 10
+    val boltPath = Path()
+    val points = ArrayList<Offset>(segments + 1)
+
+    for (s in 0..segments) {
+        val t = s / segments.toFloat()
+        val deg = startDeg + spanDeg * t
+        val rad = deg * (PI / 180.0)
+        // Pin start and end anchors near the logo rim, jagged spikes in the middle
+        val endTaper = sin(t * PI).toFloat()
+        val rOffset = lightningNoise(seed + s * 13) * jitterR * (0.25f + 0.75f * endTaper)
+        val r = (baseR + rOffset).coerceIn(baseR - jitterR * 0.85f, baseR + jitterR * 1.15f)
+        val pt = Offset(
+            center.x + (cos(rad) * r).toFloat(),
+            center.y + (sin(rad) * r).toFloat()
+        )
+        points.add(pt)
+        if (s == 0) boltPath.moveTo(pt.x, pt.y) else boltPath.lineTo(pt.x, pt.y)
+    }
+
+    // 3-layer high-voltage lightning discharge (wide electric corona -> bright cyan plasma -> white-hot core)
+    drawPath(
+        path = boltPath,
+        color = coronaColor.copy(alpha = 0.42f * alpha),
+        style = Stroke(width = 6.2.dp.toPx(), cap = StrokeCap.Round)
+    )
+    drawPath(
+        path = boltPath,
+        color = edgeColor.copy(alpha = 0.86f * alpha),
+        style = Stroke(width = 2.6.dp.toPx(), cap = StrokeCap.Round)
+    )
+    drawPath(
+        path = boltPath,
+        color = Color.White.copy(alpha = 0.98f * alpha),
+        style = Stroke(width = 1.25.dp.toPx(), cap = StrokeCap.Round)
+    )
+
+    // Forked micro-lightning branch shooting out from middle of bolt
+    val forkIdx = 4 + (abs(seed) % 3)
+    if (forkIdx in 2 until points.size - 2) {
+        val origin = points[forkIdx]
+        val forkDeg = startDeg + spanDeg * (forkIdx / segments.toFloat()) + lightningNoise(seed + 41) * 14f
+        val forkRad = forkDeg * (PI / 180.0)
+        val midPt = Offset(
+            origin.x + (cos(forkRad) * jitterR * 0.65f).toFloat(),
+            origin.y + (sin(forkRad) * jitterR * 0.65f).toFloat()
+        )
+        val tipRad = (forkDeg + lightningNoise(seed + 53) * 22f) * (PI / 180.0)
+        val tipPt = Offset(
+            midPt.x + (cos(tipRad) * jitterR * 0.55f).toFloat(),
+            midPt.y + (sin(tipRad) * jitterR * 0.55f).toFloat()
+        )
+        val forkPath = Path().apply {
+            moveTo(origin.x, origin.y)
+            lineTo(midPt.x, midPt.y)
+            lineTo(tipPt.x, tipPt.y)
+        }
+        drawPath(
+            path = forkPath,
+            color = coronaColor.copy(alpha = 0.45f * alpha),
+            style = Stroke(width = 3.2.dp.toPx(), cap = StrokeCap.Round)
+        )
+        drawPath(
+            path = forkPath,
+            color = Color.White.copy(alpha = 0.92f * alpha),
+            style = Stroke(width = 1.0.dp.toPx(), cap = StrokeCap.Round)
+        )
+    }
+
+    // Crisp electric spark flash bursts at the bolt anchor points
+    val firstPt = points.first()
+    val lastPt = points.last()
+    val sparkR = 11.dp.toPx() * (0.7f + 0.5f * alpha)
+    listOf(firstPt, lastPt).forEach { pt ->
+        drawCircle(
+            brush = Brush.radialGradient(
+                colors = listOf(
+                    Color.White.copy(alpha = 0.95f * alpha),
+                    edgeColor.copy(alpha = 0.65f * alpha),
+                    coronaColor.copy(alpha = 0.28f * alpha),
+                    Color.Transparent
+                ),
+                center = pt,
+                radius = sparkR
+            ),
+            radius = sparkR,
+            center = pt
+        )
     }
 }
 

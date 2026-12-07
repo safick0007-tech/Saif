@@ -1,6 +1,7 @@
 package com.example.ui.components
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -10,6 +11,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -42,7 +44,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -171,18 +175,40 @@ fun JarvisThemeStudioCard(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            // Dual glowing color orb swatch
-                            Box(
-                                modifier = Modifier
-                                    .size(26.dp)
-                                    .clip(CircleShape)
-                                    .background(
-                                        Brush.linearGradient(
-                                            listOf(model.swatchPrimary, model.swatchAccent)
+                            // Exact uploaded Arc Reactor circular thumbnail preview (or glowing dual-orb swatch)
+                            val reactorThumbRes = ThemeArtworkCache.reactorDrawableRes(model)
+                            if (reactorThumbRes != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(38.dp)
+                                        .clip(CircleShape)
+                                        .background(Color.Black)
+                                        .border(
+                                            width = if (isSelected) 1.6.dp else 1.2.dp,
+                                            color = if (isSelected) model.swatchPrimary else model.swatchPrimary.copy(alpha = 0.70f),
+                                            shape = CircleShape
                                         )
+                                ) {
+                                    Image(
+                                        painter = painterResource(id = reactorThumbRes),
+                                        contentDescription = model.displayName,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
                                     )
-                                    .border(1.2.dp, Color.White.copy(alpha = 0.75f), CircleShape)
-                            )
+                                }
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .size(38.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            Brush.radialGradient(
+                                                listOf(Color.White, model.swatchPrimary, model.swatchAccent, Color.Black)
+                                            )
+                                        )
+                                        .border(1.2.dp, Color.White.copy(alpha = 0.75f), CircleShape)
+                                )
+                            }
                             Surface(
                                 shape = RoundedCornerShape(6.dp),
                                 color = if (model.gender == JarvisModelGender.FEMALE) {

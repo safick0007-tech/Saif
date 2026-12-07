@@ -52,14 +52,15 @@ class AmbientPianoSynthesizer(
         if (running) return
         running = true
         synthJob = scope.launch(Dispatchers.Default) {
-            val minBuf = AudioTrack.getMinBufferSize(
+            val rawMinBuf = AudioTrack.getMinBufferSize(
                 sampleRate,
                 AudioFormat.CHANNEL_OUT_MONO,
                 AudioFormat.ENCODING_PCM_16BIT
-            ).coerceAtLeast(4800)
+            ).coerceAtLeast(4_800)
+            val alignedBufBytes = ((maxOf(rawMinBuf * 4, 16_384) + 63) / 64) * 64
 
             val track = try {
-                AudioTrack.Builder()
+                val builder = AudioTrack.Builder()
                     .setAudioAttributes(
                         AudioAttributes.Builder()
                             .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -74,8 +75,11 @@ class AmbientPianoSynthesizer(
                             .build()
                     )
                     .setTransferMode(AudioTrack.MODE_STREAM)
-                    .setBufferSizeInBytes(minBuf * 2)
-                    .build()
+                    .setBufferSizeInBytes(alignedBufBytes)
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                    builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_NONE)
+                }
+                builder.build()
             } catch (t: Throwable) {
                 Log.w(TAG, "Unable to initialize ambient piano AudioTrack", t)
                 running = false
@@ -92,11 +96,6 @@ class AmbientPianoSynthesizer(
                 audioTrack = track
             }
             try {
-                synchronized(trackLock) {
-                    if (running && audioTrack === track) {
-                        track.play()
-                    }
-                }
                 val chunkSamples = 1200 // 50ms chunks
                 val pcmBuffer = ShortArray(chunkSamples)
                 val chordDurationSec = 4.6
@@ -150,12 +149,19 @@ class AmbientPianoSynthesizer(
                             if (!running || audioTrack !== track || track.state != AudioTrack.STATE_INITIALIZED) {
                                 -1
                             } else {
-                                runCatching {
+                                val res = runCatching {
                                     track.write(pcmBuffer, offset, pcmBuffer.size - offset, AudioTrack.WRITE_NON_BLOCKING)
                                 }.getOrDefault(-1)
+                                if (res >= 0 && track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                                    runCatching { track.play() }
+                                }
+                                res
                             }
                         }
-                        if (written < 0) break
+                        if (written < 0) {
+                            running = false
+                            break
+                        }
                         if (written == 0) {
                             kotlinx.coroutines.delay(12L)
                             continue
@@ -167,10 +173,11 @@ class AmbientPianoSynthesizer(
                 Log.w(TAG, "Ambient piano playback ended: ${t.localizedMessage}")
             } finally {
                 synchronized(trackLock) {
+                    // Only release if stop() did not already claim and release this exact track instance
                     if (audioTrack === track) {
                         audioTrack = null
+                        releaseTrackLocked(track)
                     }
-                    releaseTrackLocked(track)
                 }
             }
         }
@@ -192,9 +199,12 @@ class AmbientPianoSynthesizer(
     private fun releaseTrackLocked(track: AudioTrack) {
         try {
             if (track.state == AudioTrack.STATE_INITIALIZED) {
-                track.pause()
-                track.flush()
-                track.stop()
+                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                    track.pause()
+                    track.flush()
+                } else if (track.playState == AudioTrack.PLAYSTATE_PAUSED) {
+                    track.flush()
+                }
             }
         } catch (_: Throwable) {
         }

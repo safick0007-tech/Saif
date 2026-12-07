@@ -96,7 +96,10 @@ class VoiceEngine(
     val currentSpokenText: StateFlow<String> = _currentSpokenText.asStateFlow()
 
     init {
-        initTts()
+        // Defer TTS service bind until after the initial Activity frame commits to SurfaceSyncGroup
+        mainHandler.postDelayed({
+            if (tts == null) initTts()
+        }, 250L)
     }
 
     fun updateSettings(settings: AssistantSettings) {
@@ -589,6 +592,7 @@ class VoiceEngine(
             cancelPilotRearm()
             stopRecognizerOnly()
         }
+        if (tts == null) initTts()
         stopPlaybackResourcesOnly()
         val settingsSnapshot = currentSettings
 
@@ -753,7 +757,12 @@ class VoiceEngine(
         if (settings.cinematicFilterEnabled) {
             val wavFile = synthesizeNativeToWav(cleanText, settings)
             if (wavFile != null && wavFile.exists() && wavFile.length() > 100L) {
+                val isGirlfriend = settings.assistantPersonality.equals("GIRLFRIEND", ignoreCase = true)
                 val envelope = withContext(Dispatchers.IO) {
+                    JarvisVoiceDsp.applyToWavFileInPlace(
+                        wavFile = wavFile,
+                        profile = if (isGirlfriend) VoiceDspProfile.GIRLFRIEND_SOFT_SWEET else VoiceDspProfile.JARVIS_DEEP_ECHO
+                    )
                     audioFxController.extractWavAmplitudeEnvelope(wavFile, windowMs = 45)
                 }
                 val started = playAudioFileWithFx(
@@ -802,9 +811,16 @@ class VoiceEngine(
             }
         }
 
-        // Apply tuned deep JARVIS pitch (default 0.85f) and calm speech rate (default 0.95f)
-        tts?.setPitch(settings.ttsPitch.coerceIn(0.5f, 2.0f))
-        tts?.setSpeechRate(settings.ttsSpeed.coerceIn(0.5f, 2.0f))
+        val isGirlfriend = settings.assistantPersonality.equals("GIRLFRIEND", ignoreCase = true)
+        if (isGirlfriend) {
+            // Sweet, soft, youthful 18–20 year old female tone for native fallback
+            tts?.setPitch(1.18f)
+            tts?.setSpeechRate(0.97f)
+        } else {
+            // Deep, resonant, smooth JARVIS baritone pitch (default 0.78f) and calm speech rate (0.94f)
+            tts?.setPitch(settings.ttsPitch.coerceIn(0.5f, 2.0f))
+            tts?.setSpeechRate(settings.ttsSpeed.coerceIn(0.5f, 2.0f))
+        }
     }
 
     private suspend fun synthesizeNativeToWav(
@@ -896,10 +912,25 @@ class VoiceEngine(
                                 enabled = useHelmetFx
                             )
                         }.getOrDefault(false)
+                        // Subtle formant-preserving pitch polish: deeper smooth baritone for JARVIS,
+                        // delicate youthful 18–20yo sweetness for Girlfriend Mode.
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+                            runCatching {
+                                val params = mp.playbackParams
+                                if (isGirlfriendVoice) {
+                                    params.pitch = 1.03f
+                                    params.speed = 1.0f
+                                } else if (useHelmetFx) {
+                                    params.pitch = 0.94f
+                                    params.speed = 0.98f
+                                }
+                                mp.playbackParams = params
+                            }
+                        }
                         val fxSuffix = when {
                             isGirlfriendVoice -> " • Soft Sweet Voice ❤️"
-                            useHelmetFx && fxApplied -> " • HUD Filter ON"
-                            useHelmetFx -> " • HUD Filter Ready"
+                            useHelmetFx && fxApplied -> " • Deep Smooth HUD Echo"
+                            useHelmetFx -> " • Deep Smooth Echo"
                             else -> " • Direct Audio"
                         }
 

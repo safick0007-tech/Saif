@@ -354,16 +354,19 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     init {
         aiEngine.preloadPermanentKey(initialPermanentKey, initialPermanentModel)
-        ReminderScheduler.ensureChannel(appContext)
-        JarvisAccessibilityBridge.refreshSystemEnabledStatus(appContext)
-        refreshCommunicationPermissions()
-        refreshMoodCameraPermission()
-        refreshTacticalPermissions()
-        inAppCallMonitor.start()
 
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
+            ReminderScheduler.ensureChannel(appContext)
+            JarvisAccessibilityBridge.refreshSystemEnabledStatus(appContext)
+            refreshCommunicationPermissions()
+            refreshMoodCameraPermission()
+            refreshTacticalPermissions()
             repository.ensureStarterData()
             loadInstalledApps()
+        }
+        viewModelScope.launch {
+            delay(150L)
+            inAppCallMonitor.start()
         }
 
         // Subtly display transient server retry/fallback status (e.g., "SWITCHING SERVER...") on the HUD
@@ -850,13 +853,13 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             val cur = settings.value
             val wasLiveSoulActive = liveSoulEngine.state.value.isActive
-            val softSweetVoices = setOf("Vindemiatrix", "Achernar")
+            val softSweetVoices = setOf("Leda", "Achernar", "Zephyr")
             val effectiveVoice = com.example.ui.theme.JarvisThemeModel.resolveEffectiveGeminiVoice(cur)
 
             repository.updateSettings { s ->
                 if (enabled) {
                     val keepSoftVoice = effectiveVoice in softSweetVoices
-                    val chosenVoice = if (keepSoftVoice) effectiveVoice else "Vindemiatrix"
+                    val chosenVoice = if (keepSoftVoice) effectiveVoice else "Leda"
                     s.copy(
                         assistantPersonality = "GIRLFRIEND",
                         voiceGenderMode = "FEMALE",
@@ -866,11 +869,15 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                         avatarFullFocus = false
                     )
                 } else {
-                    val resetAutoVoice = s.geminiVoiceOverride == "Vindemiatrix" || s.geminiVoiceOverride == "Aoede"
+                    val resetAutoVoice = s.geminiVoiceOverride == "Leda" ||
+                        s.geminiVoiceOverride == "Vindemiatrix" ||
+                        s.geminiVoiceOverride == "Achernar" ||
+                        s.geminiVoiceOverride == "Aoede"
                     s.copy(
                         assistantPersonality = "FRIENDLY",
                         voiceGenderMode = if (resetAutoVoice) "AUTO" else s.voiceGenderMode,
-                        geminiVoiceOverride = if (resetAutoVoice) "" else s.geminiVoiceOverride
+                        geminiVoiceOverride = if (resetAutoVoice) "" else s.geminiVoiceOverride,
+                        liveSoulVoicePreset = if (resetAutoVoice) "Charon" else s.liveSoulVoicePreset
                     )
                 }
             }
@@ -934,7 +941,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
             repository.logAction(
                 "core/persona",
-                if (enabled) "Switched to Girlfriend Companion (Hologram + Vindemiatrix)" else "Restored JARVIS Mode"
+                if (enabled) "Switched to Girlfriend Companion (18-20yo Soft Sweet Voice • Leda)" else "Restored Deep Smooth JARVIS Mode"
             )
             repository.addMessage(MessageRole.JARVIS, message, InteractionMode.HUD)
             showToast(if (enabled) "❤️" else "JARVIS Mode Restored")

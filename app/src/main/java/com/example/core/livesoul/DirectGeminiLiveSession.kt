@@ -120,10 +120,11 @@ internal class DirectGeminiLiveSession private constructor(
     companion object {
         private val wsHttpClient by lazy {
             OkHttpClient.Builder()
-                .connectTimeout(8, TimeUnit.SECONDS)
-                .writeTimeout(8, TimeUnit.SECONDS)
+                .connectTimeout(25, TimeUnit.SECONDS)
+                .writeTimeout(25, TimeUnit.SECONDS)
                 .readTimeout(0, TimeUnit.MILLISECONDS)
-                .pingInterval(20, TimeUnit.SECONDS)
+                .pingInterval(15, TimeUnit.SECONDS)
+                .retryOnConnectionFailure(true)
                 .build()
         }
 
@@ -134,8 +135,9 @@ internal class DirectGeminiLiveSession private constructor(
             systemPrompt: String,
             includeRealtimeInputConfig: Boolean = true,
             disableThinkingBudget: Boolean = true,
-            connectTimeoutMs: Long = 10_000L,
-            setupCompleteTimeoutMs: Long = 8_000L
+            isLowBandwidth: Boolean = false,
+            connectTimeoutMs: Long = 20_000L,
+            setupCompleteTimeoutMs: Long = 16_000L
         ): DirectGeminiLiveSession {
             val cleanedKey = apiKey.replace("\\s+".toRegex(), "")
             if (cleanedKey.isBlank()) {
@@ -205,9 +207,12 @@ internal class DirectGeminiLiveSession private constructor(
                                     JSONObject().apply {
                                         put("disabled", false)
                                         put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
-                                        put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
-                                        put("prefixPaddingMs", 80)
-                                        put("silenceDurationMs", 250)
+                                        put(
+                                            "endOfSpeechSensitivity",
+                                            if (isLowBandwidth) "END_SENSITIVITY_LOW" else "END_SENSITIVITY_HIGH"
+                                        )
+                                        put("prefixPaddingMs", if (isLowBandwidth) 180 else 120)
+                                        put("silenceDurationMs", if (isLowBandwidth) 650 else 380)
                                     }
                                 )
                             )

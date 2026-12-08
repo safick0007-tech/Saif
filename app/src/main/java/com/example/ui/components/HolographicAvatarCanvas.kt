@@ -128,7 +128,7 @@ private object HoloHeadBitmapCache {
             val pixels = IntArray(w * h)
             scaled.getPixels(pixels, 0, w, 0, 0, w, h)
 
-            val blackFloor = 10
+            val blackFloor = 16
             val denom = 255 - blackFloor
 
             for (y in 0 until h) {
@@ -276,7 +276,23 @@ fun HolographicAvatarCanvas(
         label = "mouth_open"
     )
 
-    val isBlinking = blinkCycle in 0.945f..0.982f
+    // Natural smooth eyelid blink progress (0f = open, 1f = closed) with gentle realistic timing
+    val blinkProgress = when {
+        blinkCycle in 0.935f..0.958f -> ((blinkCycle - 0.935f) / 0.023f).coerceIn(0f, 1f)
+        blinkCycle in 0.958f..0.982f -> (1f - (blinkCycle - 0.958f) / 0.024f).coerceIn(0f, 1f)
+        else -> 0f
+    }
+    val isBlinking = blinkProgress > 0.55f
+    // Natural conversational head nod subtly synced to voice cadence while speaking
+    val talkNodDegrees by animateFloatAsState(
+        targetValue = if (reactorState == ReactorState.SPEAKING) {
+            (sin(flowPhase * 1.4f) * 2.6f + smoothMouth * 2.4f).coerceIn(-3.2f, 4.2f)
+        } else {
+            0f
+        },
+        animationSpec = spring(stiffness = 180f, dampingRatio = 0.72f),
+        label = "head_talk_nod"
+    )
     val stateTint: ColorFilter? = when (reactorState) {
         ReactorState.THINKING -> ColorFilter.tint(
             palette.primaryBright,
@@ -290,6 +306,7 @@ fun HolographicAvatarCanvas(
             .semantics { contentDescription = cd }
             .graphicsLayer {
                 rotationY = yawDegrees
+                rotationX = talkNodDegrees
                 translationY = floatOffset * density
                 cameraDistance = 14f * density
             }
@@ -309,120 +326,32 @@ fun HolographicAvatarCanvas(
             // Subtle jaw drop motion synced to real-time voice amplitude
             val jawDrop = faceSize * 0.028f * smoothMouth
 
-            // 1. Ambient Hologram Aura Behind Head
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        palette.headWirePrimary.copy(alpha = if (reactorState == ReactorState.SPEAKING) 0.25f else 0.14f),
-                        Color.Transparent
-                    ),
-                    center = pt(0.50f, 0.46f),
-                    radius = faceSize * 0.50f
-                ),
-                radius = faceSize * 0.50f,
-                center = pt(0.50f, 0.46f)
-            )
-
-            // 1A. Exact 100% Original Uploaded Theme Face Artwork (Aero Glow, FRIDAY Rose,
-            // Nova Violet, Aurora Pearl, Stealth Shadow) with live voice glow & scanline
-            if (ThemeArtworkCache.hasCustomArtwork(model)) {
-                val exactFace = customFaceBitmap
-                if (exactFace != null) {
-                    val imgAspect = exactFace.width.toFloat() / exactFace.height.toFloat().coerceAtLeast(1f)
-                    val drawW: Float
-                    val drawH: Float
-                    if (model == JarvisThemeModel.AERO_GLOW) {
-                        val fitW = min(size.width, size.height * imgAspect)
-                        drawW = fitW
-                        drawH = fitW / imgAspect
-                    } else {
-                        val desiredH = size.height
-                        val desiredW = desiredH * imgAspect
-                        if (desiredW <= size.width) {
-                            drawW = desiredW
-                            drawH = desiredH
-                        } else {
-                            drawW = size.width
-                            drawH = size.width / imgAspect
-                        }
-                    }
-
-                    val dstX = ((size.width - drawW) * 0.5f).roundToInt()
-                    val dstY = (size.height - drawH).roundToInt().coerceAtLeast(0)
-
-                    drawImage(
-                        image = exactFace,
-                        srcOffset = IntOffset.Zero,
-                        srcSize = IntSize(exactFace.width, exactFace.height),
-                        dstOffset = IntOffset(dstX, dstY),
-                        dstSize = IntSize(
-                            drawW.roundToInt().coerceAtLeast(1),
-                            drawH.roundToInt().coerceAtLeast(1)
-                        ),
-                        alpha = hologramPulse,
-                        colorFilter = stateTint,
-                        filterQuality = FilterQuality.High
-                    )
-
-                    // Subtle live voice-synced lip/waveform luminance pulse when speaking
-                    if (smoothMouth > 0.05f) {
-                        if (model == JarvisThemeModel.AERO_GLOW) {
-                            val waveY = dstY + drawH * 0.77f
-                            val waveHalfW = drawW * (0.28f + smoothMouth * 0.14f)
-                            drawLine(
-                                brush = Brush.horizontalGradient(
-                                    colors = listOf(
-                                        Color.Transparent,
-                                        palette.accentBright.copy(alpha = (0.36f + smoothMouth * 0.48f).coerceIn(0f, 0.9f)),
-                                        Color.White.copy(alpha = (0.45f + smoothMouth * 0.45f).coerceIn(0f, 0.95f)),
-                                        palette.primaryBright.copy(alpha = (0.36f + smoothMouth * 0.48f).coerceIn(0f, 0.9f)),
-                                        Color.Transparent
-                                    ),
-                                    startX = cx - waveHalfW,
-                                    endX = cx + waveHalfW
-                                ),
-                                start = Offset(cx - waveHalfW, waveY),
-                                end = Offset(cx + waveHalfW, waveY),
-                                strokeWidth = (1.6f + smoothMouth * 2.2f).dp.toPx(),
-                                cap = StrokeCap.Round
-                            )
-                        } else {
-                            val lipCenter = Offset(cx, dstY + drawH * 0.72f)
-                            val lipRadius = drawW * (0.11f + smoothMouth * 0.06f)
-                            drawCircle(
-                                brush = Brush.radialGradient(
-                                    colors = listOf(
-                                        Color.White.copy(alpha = (0.26f + smoothMouth * 0.36f).coerceIn(0f, 0.72f)),
-                                        palette.primaryBright.copy(alpha = (0.18f + smoothMouth * 0.28f).coerceIn(0f, 0.55f)),
-                                        Color.Transparent
-                                    ),
-                                    center = lipCenter,
-                                    radius = lipRadius
-                                ),
-                                radius = lipRadius,
-                                center = lipCenter
-                            )
-                        }
-                    }
-
-                    // Delicate sweeping holographic scanline across the face silhouette
-                    val scanPosY = dstY + drawH * scanLineY
-                    val scanHalfWidth = min(drawW * 0.34f, faceSize * 0.36f)
-                    drawLine(
-                        brush = Brush.horizontalGradient(
-                            colors = listOf(
-                                Color.Transparent,
-                                palette.headWireBright.copy(alpha = 0.36f),
-                                Color.Transparent
-                            ),
-                            startX = cx - scanHalfWidth,
-                            endX = cx + scanHalfWidth
-                        ),
-                        start = Offset(cx - scanHalfWidth, scanPosY),
-                        end = Offset(cx + scanHalfWidth, scanPosY),
-                        strokeWidth = 1.0.dp.toPx()
-                    )
-                }
+            // 1A. Unified Lifelike Human Hologram Renderer for ALL 7 Models (100% shadow-free & crisp!)
+            // Classic JARVIS, Crimson Armor (100% realistic human!), Stealth Shadow,
+            // FRIDAY Rose, Nova Violet, Aurora Pearl, and Aero Glow
+            val activeHumanBitmap = if (ThemeArtworkCache.hasCustomFaceArtwork(model)) {
+                customFaceBitmap
+            } else {
+                headBitmap
+            }
+            if (activeHumanBitmap != null) {
+                drawLivingAnimatedHumanFace(
+                    bitmap = activeHumanBitmap,
+                    model = model,
+                    palette = palette,
+                    reactorState = reactorState,
+                    smoothMouth = smoothMouth,
+                    visemeShape = visemeShape,
+                    blinkProgress = blinkProgress,
+                    hologramPulse = hologramPulse,
+                    flowPhase = flowPhase,
+                    scanLineY = scanLineY,
+                    stateTint = stateTint
+                )
+                return@Canvas
+            }
+            if (ThemeArtworkCache.hasCustomFaceArtwork(model)) {
+                // Keep soft aura while exact human bitmap finishes async off-thread decode (~25ms)
                 return@Canvas
             }
 

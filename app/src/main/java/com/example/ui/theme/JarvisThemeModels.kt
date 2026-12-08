@@ -89,7 +89,7 @@ enum class JarvisThemeModel(
         tagline = "Tech Blue & Brushed Gold",
         gender = JarvisModelGender.MALE,
         defaultGeminiVoiceName = "Charon",
-        voiceDescription = "Charon — Calm, deep JARVIS male voice",
+        voiceDescription = "Charon — Deep, rich JARVIS baritone with 2–3% smooth echo",
         swatchPrimary = Color(0xFF00F0FF),
         swatchAccent = Color(0xFFFFD700)
     ),
@@ -99,7 +99,7 @@ enum class JarvisThemeModel(
         tagline = "Fiery Iron Red & Armored Gold",
         gender = JarvisModelGender.MALE,
         defaultGeminiVoiceName = "Fenrir",
-        voiceDescription = "Fenrir — Bold, strong male voice",
+        voiceDescription = "Fenrir — Deep, commanding resonant male voice with smooth echo",
         swatchPrimary = Color(0xFFFF0909),
         swatchAccent = Color(0xFFFFB000)
     ),
@@ -109,7 +109,7 @@ enum class JarvisThemeModel(
         tagline = "Obsidian & Neon Emerald Matrix",
         gender = JarvisModelGender.MALE,
         defaultGeminiVoiceName = "Orus",
-        voiceDescription = "Orus — Sharp, smart male voice",
+        voiceDescription = "Orus — Deep, sleek smooth baritone voice with subtle echo",
         swatchPrimary = Color(0xFF00FF66),
         swatchAccent = Color(0xFF9BB83E)
     ),
@@ -118,8 +118,8 @@ enum class JarvisThemeModel(
         displayName = "FRIDAY Rose",
         tagline = "Rose Gold & Pink Neon Crystal",
         gender = JarvisModelGender.FEMALE,
-        defaultGeminiVoiceName = "Kore",
-        voiceDescription = "Kore — Warm, melodic, lively female voice",
+        defaultGeminiVoiceName = "Leda",
+        voiceDescription = "Leda — Sweet, youthful, enchanting & captivating female voice",
         swatchPrimary = Color(0xFFFF007F),
         swatchAccent = Color(0xFFE2A19E)
     ),
@@ -129,7 +129,7 @@ enum class JarvisThemeModel(
         tagline = "Cosmic Violet & Cyber Cyan Galaxy",
         gender = JarvisModelGender.FEMALE,
         defaultGeminiVoiceName = "Achernar",
-        voiceDescription = "Achernar — Very soft, gentle female voice",
+        voiceDescription = "Achernar — Velvety-soft, dreamy & heart-melting female voice",
         swatchPrimary = Color(0xFF8A2BE2),
         swatchAccent = Color(0xFF00FFFF)
     ),
@@ -139,7 +139,7 @@ enum class JarvisThemeModel(
         tagline = "Frost Silver, Ice Blue & Diamond",
         gender = JarvisModelGender.FEMALE,
         defaultGeminiVoiceName = "Vindemiatrix",
-        voiceDescription = "Vindemiatrix — Calm, sweet female voice",
+        voiceDescription = "Vindemiatrix — Delicate, calm & irresistibly sweet female voice",
         swatchPrimary = Color(0xFFA5F3FC),
         swatchAccent = Color(0xFFEAF4FF)
     ),
@@ -148,8 +148,8 @@ enum class JarvisThemeModel(
         displayName = "Aero Glow",
         tagline = "Rose Gold, Sapphire & Glossy Bubbles",
         gender = JarvisModelGender.FEMALE,
-        defaultGeminiVoiceName = "Sulafat",
-        voiceDescription = "Sulafat — Warm, expressive female voice",
+        defaultGeminiVoiceName = "Aoede",
+        voiceDescription = "Aoede — Silky, melodic & irresistibly charming female voice",
         swatchPrimary = Color(0xFF007FFF),
         swatchAccent = Color(0xFFE8A4A0)
     );

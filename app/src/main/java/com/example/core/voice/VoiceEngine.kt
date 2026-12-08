@@ -5,6 +5,9 @@ import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.MediaPlayer
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -67,6 +70,7 @@ class VoiceEngine(
     private var pilotPausedForTask = false
     private var pilotRearmRunnable: Runnable? = null
     private var waitingForWakeCommand = false
+    private var retriedOfflineThisTurn = false
     private var speakJob: Job? = null
     private var visemeJob: Job? = null
     private var mutedBeepStreams = mutableListOf<Int>()
@@ -362,8 +366,40 @@ class VoiceEngine(
         }
     }
 
-    private fun startRecognitionInternal(forWakeWord: Boolean, silentMode: Boolean = true) {
-        if (!SpeechRecognizer.isRecognitionAvailable(context)) {
+    private fun checkNetworkCondition(): Pair<Boolean, Boolean> {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return false to false
+        val net = cm.activeNetwork ?: return true to true
+        val caps = cm.getNetworkCapabilities(net) ?: return true to true
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+            return true to true
+        }
+        val upKbps = caps.linkUpstreamBandwidthKbps
+        val downKbps = caps.linkDownstreamBandwidthKbps
+        val isWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        val isSlow = if (isWifi) {
+            (upKbps in 1..2_500) || (downKbps in 1..3_000)
+        } else {
+            upKbps <= 0 || upKbps < 5_000 || (downKbps in 1..5_000)
+        }
+        return false to isSlow
+    }
+
+    private fun startRecognitionInternal(
+        forWakeWord: Boolean,
+        silentMode: Boolean = true,
+        preferOffline: Boolean = false
+    ) {
+        if (!preferOffline) {
+            retriedOfflineThisTurn = false
+        }
+        val (isOffline, isSlowNet) = checkNetworkCondition()
+        val useOfflineNow = preferOffline || isOffline
+
+        val canOnDevice = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            runCatching { SpeechRecognizer.isOnDeviceRecognitionAvailable(context) }.getOrDefault(false)
+
+        if (!SpeechRecognizer.isRecognitionAvailable(context) && !canOnDevice) {
             onVoiceError("Android Speech Recognition service is unavailable on this device.")
             _voiceState.value = VoiceState.IDLE
             handsFreeActive = false
@@ -374,8 +410,15 @@ class VoiceEngine(
             if (silentMode) {
                 muteRecognizerBeepStreams(includeMusicChime = true)
             }
+            _partialTranscript.value = ""
             speechRecognizer?.destroy()
-            speechRecognizer = SpeechRecognizer.createSpeechRecognizer(context).apply {
+            val createdRecognizer = if (useOfflineNow && canOnDevice && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                runCatching { SpeechRecognizer.createOnDeviceSpeechRecognizer(context) }.getOrNull()
+                    ?: SpeechRecognizer.createSpeechRecognizer(context)
+            } else {
+                SpeechRecognizer.createSpeechRecognizer(context)
+            }
+            speechRecognizer = createdRecognizer.apply {
                 setRecognitionListener(object : RecognitionListener {
                     override fun onReadyForSpeech(params: Bundle?) {
                         _voiceState.value = if (forWakeWord && !waitingForWakeCommand) {
@@ -416,8 +459,36 @@ class VoiceEngine(
                             if (silentMode) {
                                 scheduleRestoreBeepStreams(delayMs = 360L)
                             }
+                            val isNetworkOrServerErr = error == SpeechRecognizer.ERROR_NETWORK ||
+                                error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT ||
+                                error == SpeechRecognizer.ERROR_SERVER ||
+                                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                                    error == SpeechRecognizer.ERROR_SERVER_DISCONNECTED)
                             val isBenign = error == SpeechRecognizer.ERROR_NO_MATCH ||
                                 error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+
+                            // LOW-NETWORK PARTIAL TRANSCRIPT RESCUE: if weak internet dropped right after
+                            // capturing the user's words in partialResults, deliver it instead of losing their voice!
+                            val rescuedPartial = _partialTranscript.value.trim()
+                            if (rescuedPartial.length >= 2 && (isNetworkOrServerErr || isBenign)) {
+                                Log.i(TAG, "Rescued partial transcript on low-network error ($error): $rescuedPartial")
+                                _partialTranscript.value = ""
+                                handleTranscript(rescuedPartial, forWakeWord)
+                                return@runCatching
+                            }
+
+                            // AUTOMATIC OFFLINE ON-DEVICE FALLBACK: on weak/dropped network, immediately
+                            // retry with EXTRA_PREFER_OFFLINE / on-device recognizer so JARVIS still hears 100%!
+                            if (isNetworkOrServerErr && !useOfflineNow && !retriedOfflineThisTurn) {
+                                retriedOfflineThisTurn = true
+                                Log.w(TAG, "SpeechRecognizer network error ($error) — auto-retrying offline on-device STT")
+                                mainHandler.postDelayed(
+                                    { startRecognitionInternal(forWakeWord, silentMode, preferOffline = true) },
+                                    160L
+                                )
+                                return@runCatching
+                            }
+
                             if (handsFreeActive) {
                                 _voiceState.value = VoiceState.WAKE_STANDBY
                                 mainHandler.postDelayed(
@@ -461,6 +532,7 @@ class VoiceEngine(
                                 ?.firstOrNull()
                                 ?.trim()
                                 .orEmpty()
+                                .ifBlank { _partialTranscript.value.trim() }
                             _partialTranscript.value = ""
 
                             if (spoken.isBlank()) {
@@ -509,12 +581,19 @@ class VoiceEngine(
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeTag)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, localeTag)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+                if (useOfflineNow || isSlowNet) {
+                    putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, useOfflineNow)
+                }
                 if (pilotContinuousMode) {
                     // Ultra-fast end-of-speech detection so execution begins the moment user finishes speaking
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 550L)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 400L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, if (isSlowNet) 900L else 550L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, if (isSlowNet) 650L else 400L)
                     putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 200L)
+                } else if (isSlowNet || useOfflineNow) {
+                    // Generous silence buffer on slow networks so sentences are never cut off early
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1_600L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1_200L)
                 }
             }
             speechRecognizer?.startListening(intent)
@@ -757,11 +836,13 @@ class VoiceEngine(
         if (settings.cinematicFilterEnabled) {
             val wavFile = synthesizeNativeToWav(cleanText, settings)
             if (wavFile != null && wavFile.exists() && wavFile.length() > 100L) {
-                val isGirlfriend = settings.assistantPersonality.equals("GIRLFRIEND", ignoreCase = true)
+                val activeVoice = JarvisThemeModel.resolveEffectiveGeminiVoice(settings)
+                val isFemaleOrGirlfriend = settings.assistantPersonality.equals("GIRLFRIEND", ignoreCase = true) ||
+                    GeminiStudioVoice.fromName(activeVoice)?.genderLabel.equals("Female", ignoreCase = true)
                 val envelope = withContext(Dispatchers.IO) {
                     JarvisVoiceDsp.applyToWavFileInPlace(
                         wavFile = wavFile,
-                        profile = if (isGirlfriend) VoiceDspProfile.GIRLFRIEND_SOFT_SWEET else VoiceDspProfile.JARVIS_DEEP_ECHO
+                        profile = if (isFemaleOrGirlfriend) VoiceDspProfile.GIRLFRIEND_SOFT_SWEET else VoiceDspProfile.JARVIS_DEEP_ECHO
                     )
                     audioFxController.extractWavAmplitudeEnvelope(wavFile, windowMs = 45)
                 }
@@ -811,14 +892,16 @@ class VoiceEngine(
             }
         }
 
-        val isGirlfriend = settings.assistantPersonality.equals("GIRLFRIEND", ignoreCase = true)
-        if (isGirlfriend) {
-            // Sweet, soft, youthful 18–20 year old female tone for native fallback
-            tts?.setPitch(1.18f)
-            tts?.setSpeechRate(0.97f)
+        val activeVoice = JarvisThemeModel.resolveEffectiveGeminiVoice(settings)
+        val isFemaleOrGirlfriend = settings.assistantPersonality.equals("GIRLFRIEND", ignoreCase = true) ||
+            GeminiStudioVoice.fromName(activeVoice)?.genderLabel.equals("Female", ignoreCase = true)
+        if (isFemaleOrGirlfriend) {
+            // Sweet, soft, enchanting & captivating female tone for native fallback
+            tts?.setPitch(1.16f)
+            tts?.setSpeechRate(0.96f)
         } else {
-            // Deep, resonant, smooth JARVIS baritone pitch (default 0.78f) and calm speech rate (0.94f)
-            tts?.setPitch(settings.ttsPitch.coerceIn(0.5f, 2.0f))
+            // Deep, resonant, smooth JARVIS baritone pitch and calm speech rate
+            tts?.setPitch(settings.ttsPitch.coerceIn(0.5f, 0.90f))
             tts?.setSpeechRate(settings.ttsSpeed.coerceIn(0.5f, 2.0f))
         }
     }

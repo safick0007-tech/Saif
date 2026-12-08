@@ -37,6 +37,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -723,10 +724,14 @@ fun MoodSensorSettingsCard(
 @Composable
 fun GirlfriendModeSettingsCard(
     settings: AssistantSettings,
-    onToggleGirlfriendMode: (Boolean) -> Unit
+    onToggleGirlfriendMode: (Boolean) -> Unit,
+    onUpdateSettings: ((AssistantSettings) -> AssistantSettings) -> Unit = {}
 ) {
     val isActive = settings.assistantPersonality == "GIRLFRIEND"
     val accent = if (isActive) JarvisGoldBright else ArcCyanBright
+    val lesson = com.example.core.ai.GirlfriendSpokenEnglishCoach.lessonForLevel(settings.spokenEnglishLevel)
+    val levelProgress = (settings.spokenEnglishTurnsInLevel.toFloat() /
+        com.example.core.ai.GirlfriendSpokenEnglishCoach.TURNS_PER_LEVEL.toFloat()).coerceIn(0f, 1f)
 
     HudGlassCard(accentGold = isActive) {
         Row(
@@ -755,8 +760,8 @@ fun GirlfriendModeSettingsCard(
                         )
                     )
                     Text(
-                        text = if (isActive) "সক্রিয় • হলোগ্রাফিক আইরন ম্যান গার্ল + ১৮-২০ বছরের সুইট নরম মায়াবী কণ্ঠ (Leda)"
-                        else "বন্ধ আছে • চালু করলেই হলোগ্রাফিক আইরন ম্যান গার্ল সামনে এসে কথা বলবে",
+                        text = if (isActive) "সক্রিয় • মিষ্টি গল্প + ভালোবেসে স্পোকেন ইংলিশ টিচার (Leda)"
+                        else "বন্ধ আছে • চালু করলেই মিষ্টি কথা ও ভালোবেসে ইংরেজি শেখাবে",
                         style = MaterialTheme.typography.labelSmall.copy(
                             color = if (isActive) HudTextPrimary else HudTextSecondary
                         )
@@ -779,25 +784,96 @@ fun GirlfriendModeSettingsCard(
 
         Spacer(Modifier.height(8.dp))
 
+        // Built-in Loving Bengali-to-English Spoken English Coach inside Girlfriend Mode (zero separate screen!)
         Surface(
             shape = RoundedCornerShape(10.dp),
             color = HudDeepSpace,
             border = BorderStroke(
                 1.dp,
-                if (isActive) JarvisGoldBright.copy(alpha = 0.6f) else HudBorderCyan
+                if (settings.girlfriendSpokenEnglishEnabled && isActive) JarvisGoldBright.copy(alpha = 0.7f) else HudBorderCyan
             ),
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(
                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "ভালোবেসে Spoken English শেখা (লেভেল ${lesson.level}/${com.example.core.ai.GirlfriendSpokenEnglishCoach.MAX_LEVEL})",
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                color = JarvisGoldBright,
+                                fontWeight = FontWeight.Bold
+                            )
+                        )
+                        Text(
+                            text = "${lesson.titleBn} • প্র্যাকটিস: ${settings.spokenEnglishMasteredCount} টি বাক্য",
+                            style = MaterialTheme.typography.labelSmall.copy(color = HudTextPrimary)
+                        )
+                    }
+                    Switch(
+                        checked = settings.girlfriendSpokenEnglishEnabled,
+                        onCheckedChange = { on ->
+                            onUpdateSettings { it.copy(girlfriendSpokenEnglishEnabled = on) }
+                        },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = HudDeepSpace,
+                            checkedTrackColor = ArcCyanBright,
+                            uncheckedThumbColor = HudTextSecondary,
+                            uncheckedTrackColor = HudDeepSpace
+                        ),
+                        modifier = Modifier.testTag("girlfriend_spoken_english_switch")
+                    )
+                }
+
+                if (settings.girlfriendSpokenEnglishEnabled) {
+                    LinearProgressIndicator(
+                        progress = { levelProgress.coerceAtLeast(0.08f) },
+                        color = JarvisGoldBright,
+                        trackColor = ArcCyan.copy(alpha = 0.18f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                    )
+                    Text(
+                        text = "• বাংলায় ভালোবাসার সাথে বুঝিয়ে ধাপে ধাপে শূন্য থেকে সাবলীল ইংরেজি বলা শেখাবে।\n• ভুল হলে মিষ্টি করে শুধরে দেবে এবং প্রতিটি লেভেল শেষ না হওয়া পর্যন্ত গাইড করবে।",
+                        style = MaterialTheme.typography.bodySmall.copy(color = HudTextPrimary)
+                    )
+                    if (settings.spokenEnglishLevel > 1 || settings.spokenEnglishTurnsInLevel > 0) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
+                        ) {
+                            Text(
+                                text = "লেভেল ১ থেকে আবার শুরু",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    color = ArcCyanBright,
+                                    fontWeight = FontWeight.SemiBold
+                                ),
+                                modifier = Modifier
+                                    .testTag("spoken_english_reset_button")
+                                    .clickable {
+                                        onUpdateSettings {
+                                            it.copy(
+                                                spokenEnglishLevel = 1,
+                                                spokenEnglishTurnsInLevel = 0
+                                            )
+                                        }
+                                    }
+                                    .padding(horizontal = 6.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
+
                 Text(
-                    text = "• চালু করলেই হলোগ্রাফিক আইরন ম্যান গার্ল সামনে আসবে — কথা বলার সাথে ঠোঁট নড়বে, চোখ পলক ফেলবে ও চুল উড়বে।\n• মায়াবী নরম সুইট মেয়েলি কণ্ঠে 'তুমি/জান/সোনা' বলে ভালোবাসা, খুনসুটি ও যত্নে কথা বলবে।\n• মুড সেন্সরে মন খারাপ বা ক্লান্তি দেখলেই নরম গলায় পাশে দাঁড়াবে।",
-                    style = MaterialTheme.typography.bodySmall.copy(color = HudTextPrimary)
-                )
-                Text(
-                    text = "ভয়েস কমান্ড: \"গার্লফ্রেন্ড মোড চালু করো\" / \"গার্লফ্রেন্ড মোড বন্ধ করো\" / \"আমার মুড চেক করো\"",
+                    text = "ভয়েস কমান্ড: \"গার্লফ্রেন্ড মোড ওপেন করো\" / \"আমাকে ইংরেজি শেখাও\" / \"পরের লেসন\"",
                     style = MaterialTheme.typography.labelSmall.copy(
                         color = ArcCyanBright,
                         fontWeight = FontWeight.SemiBold

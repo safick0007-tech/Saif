@@ -11,6 +11,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.AudioManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -347,20 +349,40 @@ class JarvisWakeWordService : Service() {
         }
     }
 
+    private var preferOfflineNextCycle: Boolean = false
+
+    private fun isNetworkOfflineOrWeak(): Boolean {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        val net = cm.activeNetwork ?: return true
+        val caps = cm.getNetworkCapabilities(net) ?: return true
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return true
+        val upKbps = caps.linkUpstreamBandwidthKbps
+        val isWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        return if (isWifi) upKbps in 1..2_000 else (upKbps <= 0 || upKbps < 3_500)
+    }
+
     private fun startListeningCycle() {
         if (isDestroyed || isPausedForForeground || isListeningNow) return
         if (!hasRecordAudioPermission(this)) {
             stopEverythingAndSelf()
             return
         }
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+        val canOnDevice = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            runCatching { SpeechRecognizer.isOnDeviceRecognitionAvailable(this) }.getOrDefault(false)
+        if (!SpeechRecognizer.isRecognitionAvailable(this) && !canOnDevice) {
             scheduleRestart(3_000L)
             return
         }
 
         stopRecognizerQuietly()
 
-        val recognizer = runCatching { SpeechRecognizer.createSpeechRecognizer(this) }.getOrNull()
+        val useOffline = preferOfflineNextCycle || isNetworkOfflineOrWeak()
+        val recognizer = if (useOffline && canOnDevice && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching { SpeechRecognizer.createOnDeviceSpeechRecognizer(this) }.getOrNull()
+                ?: runCatching { SpeechRecognizer.createSpeechRecognizer(this) }.getOrNull()
+        } else {
+            runCatching { SpeechRecognizer.createSpeechRecognizer(this) }.getOrNull()
+        }
         if (recognizer == null) {
             scheduleRestart(2_500L)
             return
@@ -386,7 +408,16 @@ class JarvisWakeWordService : Service() {
                 isListeningNow = false
                 restoreRecognizerBeepStreams()
                 if (isDestroyed || isPausedForForeground) return
+                val isNetErr = error == SpeechRecognizer.ERROR_NETWORK ||
+                    error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT ||
+                    error == SpeechRecognizer.ERROR_SERVER
+                if (isNetErr) {
+                    preferOfflineNextCycle = true
+                }
                 val backoffMs = when (error) {
+                    SpeechRecognizer.ERROR_NETWORK,
+                    SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
+                    SpeechRecognizer.ERROR_SERVER -> 700L
                     SpeechRecognizer.ERROR_NO_MATCH,
                     SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 1_500L
                     SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 2_000L
@@ -400,6 +431,7 @@ class JarvisWakeWordService : Service() {
             override fun onResults(results: Bundle?) {
                 isListeningNow = false
                 restoreRecognizerBeepStreams()
+                preferOfflineNextCycle = false
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
                 if (!handleCandidates(matches)) {
                     scheduleRestart(1_500L)
@@ -422,6 +454,9 @@ class JarvisWakeWordService : Service() {
             putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, false)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+            if (useOffline) {
+                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+            }
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1_500L)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1_200L)
         }

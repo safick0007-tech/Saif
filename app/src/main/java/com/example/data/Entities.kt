@@ -267,5 +267,9 @@ data class AssistantSettings(
     val autoStartLiveSoulOnOpen: Boolean = true, // Silently connect Live Soul on HUD open (default ON)
     val holographicArchCaptionsEnabled: Boolean = true, // Glossy Curved Holographic Live Captions (Default ON)
     val holographicCaptionSizeSp: Float = 13.5f, // Small (11sp) to Medium (16sp)
+    val girlfriendSpokenEnglishEnabled: Boolean = true, // Built-in loving Bengali-to-English Spoken English teacher inside Girlfriend Mode
+    val spokenEnglishLevel: Int = 1, // Current mastery level (1..12)
+    val spokenEnglishTurnsInLevel: Int = 0, // Completed practice turns in current level (0..4)
+    val spokenEnglishMasteredCount: Int = 0, // Total English speaking turns practiced
     val excludedAccessibilityPackages: Set<String> = emptySet()
 )

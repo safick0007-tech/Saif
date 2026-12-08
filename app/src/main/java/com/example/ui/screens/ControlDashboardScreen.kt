@@ -194,7 +194,8 @@ fun ControlDashboardScreen(
         item {
             GirlfriendModeSettingsCard(
                 settings = settings,
-                onToggleGirlfriendMode = onToggleGirlfriendMode
+                onToggleGirlfriendMode = onToggleGirlfriendMode,
+                onUpdateSettings = onUpdateSettings
             )
         }
 

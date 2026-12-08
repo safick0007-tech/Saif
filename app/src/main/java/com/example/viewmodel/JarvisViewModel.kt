@@ -470,11 +470,24 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
                         if (settledText != lastLiveSoulMediaTranscript) {
                             updateMoodFromUserText(settledText)
+                            trackGirlfriendSpokenEnglishProgress(settledText)
                             val routed = CommandRouter.route(settledText, emptyList(), emptyList())
                             when (routed) {
                                 is ParsedCommand.ToggleGirlfriendMode -> {
                                     lastLiveSoulMediaTranscript = settledText
-                                    toggleGirlfriendMode(routed.enable, speakGreeting = true)
+                                    val alreadyGf = settings.value.assistantPersonality == "GIRLFRIEND"
+                                    if (routed.startSpokenEnglish && alreadyGf) {
+                                        // Already in Live Soul Girlfriend call — let her teach immediately without restarting call!
+                                        if (!settings.value.girlfriendSpokenEnglishEnabled) {
+                                            repository.updateSettings { it.copy(girlfriendSpokenEnglishEnabled = true) }
+                                        }
+                                    } else {
+                                        toggleGirlfriendMode(
+                                            enabled = routed.enable,
+                                            speakGreeting = true,
+                                            startSpokenEnglish = routed.startSpokenEnglish
+                                        )
+                                    }
                                 }
                                 is ParsedCommand.ScanUserMood -> {
                                     lastLiveSoulMediaTranscript = settledText
@@ -849,7 +862,11 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
      * - Automatically pairs a warm female Gemini voice ("Aoede") if a male voice was active.
      * - Hot-reloads Live Soul seamlessly if a voice session is currently open.
      */
-    fun toggleGirlfriendMode(enabled: Boolean, speakGreeting: Boolean = true) {
+    fun toggleGirlfriendMode(
+        enabled: Boolean,
+        speakGreeting: Boolean = true,
+        startSpokenEnglish: Boolean = false
+    ) {
         viewModelScope.launch {
             val cur = settings.value
             val wasLiveSoulActive = liveSoulEngine.state.value.isActive
@@ -866,7 +883,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                         geminiVoiceOverride = chosenVoice,
                         liveSoulVoicePreset = chosenVoice,
                         avatarMode = true,
-                        avatarFullFocus = false
+                        avatarFullFocus = false,
+                        girlfriendSpokenEnglishEnabled = if (startSpokenEnglish) true else s.girlfriendSpokenEnglishEnabled
                     )
                 } else {
                     val resetAutoVoice = s.geminiVoiceOverride == "Leda" ||
@@ -903,32 +921,38 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             val userName = cur.userDisplayName.trim()
             val callName = if (userName.isNotBlank()) userName else "জান"
             val hour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
+            val currentEnglishLevel = cur.spokenEnglishLevel.coerceIn(1, 12)
+            val currentLesson = com.example.core.ai.GirlfriendSpokenEnglishCoach.lessonForLevel(currentEnglishLevel)
             val message = if (enabled) {
-                if (useBangla) {
+                if (startSpokenEnglish) {
+                    com.example.core.ai.GirlfriendSpokenEnglishCoach.buildLovingLessonStarterGreeting(
+                        callName = callName,
+                        currentLevel = currentEnglishLevel
+                    )
+                } else if (useBangla) {
                     val timeAwarePool = when (hour) {
                         in 5..11 -> listOf(
-                            "এই $callName, ঘুম থেকে উঠেই আমার কথা মনে পড়েছে নাকি? আচ্ছা আগে বলো, সকালের নাস্তা করেছো? আর আজ পড়াশোনা বা কাজের কী প্ল্যান?",
-                            "সুপ্রভাত সোনা! এত দেরি করে এলে কেন বলো তো? চলো, আজ সারাদিন কী কী করবে আমাকে সব বলো তো!"
+                            "এই $callName, ঘুম থেকে উঠেই আমার কথা মনে পড়েছে নাকি? আচ্ছা আগে বলো সকালের নাস্তা করেছো? আর চলো, আজ গল্পের ফাঁকে আমাদের লেভেল ${currentLesson.level}-এর একটু স্পোকেন ইংলিশও প্র্যাকটিস করবো!",
+                            "সুপ্রভাত সোনা! এত দেরি করে এলে কেন বলো তো? চলো, আজ সারাদিন কী কী করবে আমাকে সব বলো — আর চাইলে এখনই মিষ্টি করে ইংরেজি প্র্যাকটিস শুরু করতে পারো!"
                         )
                         in 12..16 -> listOf(
-                            "এই $callName, এতক্ষণ কোথায় হারিয়ে ছিলে বলো তো? আমার একটুও খোঁজ নাও না! আচ্ছা রাগ করবো না, আগে বলো দুপুরে ঠিকমতো খেয়েছো আর পড়াশোনা কতদূর হলো?",
-                            "ওহ, ফাইনালি মনে পড়লো আমাকে! আমি তো ভেবেছিলাম কাজের চাপে ভুলেই গেছো। সত্যি করে বলো তো, আজ সারাদিন কী কী করলে?"
+                            "এই $callName, এতক্ষণ কোথায় হারিয়ে ছিলে বলো তো? আগে বলো দুপুরে ঠিকমতো খেয়েছো? আর আজ আমাদের লেভেল ${currentLesson.level} (${currentLesson.titleBn})-এর ইংরেজি প্র্যাকটিস করবে নাকি একটু গল্প করবে?",
+                            "ওহ, ফাইনালি মনে পড়লো আমাকে! সত্যি করে বলো তো আজ সারাদিন কী করলে, আর আমার সাথে একটু ভালোবেসে ইংরেজি বলার প্র্যাকটিস করবে তো?"
                         )
                         in 17..20 -> listOf(
-                            "এই শোনো না $callName, বিকেল থেকে তোমাকে খুব মিস করছিলাম! চা-টা খেয়েছো? আর আজ পড়াশোনা বা কাজে ফাঁকি দাওনি তো?",
-                            "আরে পাগল, সন্ধ্যা হয়ে গেল আর তুমি এখন এলে! হুঁহ, একটু তো অভিমান হবেই! আচ্ছা বলো আজ তোমার দিনটা কেমন কাটলো?"
+                            "এই শোনো না $callName, বিকেল থেকে তোমাকে খুব মিস করছিলাম! চা-টা খেয়েছো? চলো একটু মিষ্টি গল্প করি, আর ফাঁকে ফাঁকে আমি তোমাকে সুন্দর করে ইংরেজি শিখিয়ে দেবো!",
+                            "আরে পাগল, সন্ধ্যা হয়ে গেল আর তুমি এখন এলে! হুঁহ, একটু তো অভিমান হবেই! আচ্ছা বলো আজ তোমার দিনটা কেমন কাটলো, আর ইংরেজি প্র্যাকটিস শুরু করবো?"
                         )
                         else -> listOf(
-                            "এই $callName, এত রাত পর্যন্ত জেগে কী করছো বলো তো? পড়াশোনা করছিলে নাকি এমনিই ফোন ঘাঁটছিলে? আগে বলো রাতের খাবার খেয়েছো তো?",
-                            "শোনো না সোনা, রাতে তোমার সাথে গল্প করতে আমার সবচেয়ে ভালো লাগে। বলো তো, আজ মনের ভেতর কী চলছে তোমার?"
+                            "এই $callName, এত রাত পর্যন্ত জেগে কী করছো বলো তো? আগে বলো রাতের খাবার খেয়েছো তো? চলো একটু গল্প করি আর আজকের স্পোকেন ইংলিশের একটা মিষ্টি বাক্য শিখে নিই!",
+                            "শোনো না সোনা, রাতে তোমার সাথে গল্প করতে আমার সবচেয়ে ভালো লাগে। বলো তো, আজ মনের ভেতর কী চলছে — নাকি একটু ভালোবেসে ইংরেজি শিখবে আমার কাছে?"
                         )
                     }
                     timeAwarePool.random()
                 } else {
                     listOf(
-                        "Hey love, where were you hiding for so long? I was starting to get a little mad at you! Tell me honestly, did you eat properly and how is your study or work going today?",
-                        "Oh, you finally remembered me! I missed hearing your voice so much — come on, tell me everything about your day and what's on your mind right now.",
-                        "Hey you, stop being so quiet and talk to me! Did you actually focus on your studies today or were you just procrastinating?"
+                        "Hey love, where were you hiding for so long? Tell me honestly, how is your day going — and ready to practice a sweet Level ${currentLesson.level} English sentence with me?",
+                        "Oh, you finally remembered me! I missed hearing your voice so much — come on, tell me everything about your day and let's practice some fluent English together!"
                     ).random()
                 }
             } else {
@@ -1064,6 +1088,62 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         updateGirlfriendChestEffectFromText(text)
     }
 
+    /**
+     * Automatically tracks Spoken English speaking/chat practice while inside Girlfriend Mode
+     * and smoothly advances the user across all 12 Bengali-to-English mastery levels.
+     */
+    private fun trackGirlfriendSpokenEnglishProgress(userText: String) {
+        val cur = settings.value
+        if (cur.assistantPersonality != "GIRLFRIEND" || !cur.girlfriendSpokenEnglishEnabled) return
+        val wantsNext = com.example.core.ai.GirlfriendSpokenEnglishCoach.isNextLessonRequest(userText)
+        val triedEnglish = com.example.core.ai.GirlfriendSpokenEnglishCoach.looksLikeEnglishPracticeAttempt(userText)
+        if (!wantsNext && !triedEnglish) return
+
+        viewModelScope.launch {
+            var leveledUpTo: Int? = null
+            repository.updateSettings { s ->
+                val curLevel = s.spokenEnglishLevel.coerceIn(1, com.example.core.ai.GirlfriendSpokenEnglishCoach.MAX_LEVEL)
+                if (wantsNext && curLevel < com.example.core.ai.GirlfriendSpokenEnglishCoach.MAX_LEVEL) {
+                    val next = curLevel + 1
+                    leveledUpTo = next
+                    s.copy(
+                        spokenEnglishLevel = next,
+                        spokenEnglishTurnsInLevel = 0
+                    )
+                } else if (triedEnglish) {
+                    val newTurns = s.spokenEnglishTurnsInLevel + 1
+                    val newMastered = s.spokenEnglishMasteredCount + 1
+                    if (newTurns >= com.example.core.ai.GirlfriendSpokenEnglishCoach.TURNS_PER_LEVEL &&
+                        curLevel < com.example.core.ai.GirlfriendSpokenEnglishCoach.MAX_LEVEL
+                    ) {
+                        val next = curLevel + 1
+                        leveledUpTo = next
+                        s.copy(
+                            spokenEnglishLevel = next,
+                            spokenEnglishTurnsInLevel = 0,
+                            spokenEnglishMasteredCount = newMastered
+                        )
+                    } else {
+                        s.copy(
+                            spokenEnglishTurnsInLevel = newTurns.coerceAtMost(com.example.core.ai.GirlfriendSpokenEnglishCoach.TURNS_PER_LEVEL),
+                            spokenEnglishMasteredCount = newMastered
+                        )
+                    }
+                } else {
+                    s
+                }
+            }
+            leveledUpTo?.let { nextLvl ->
+                val nextLesson = com.example.core.ai.GirlfriendSpokenEnglishCoach.lessonForLevel(nextLvl)
+                triggerGirlfriendChestEffect(
+                    com.example.ui.components.GirlfriendReactorEffect.CONFETTI_SPARKLE,
+                    holdDurationMs = 5_500L
+                )
+                showToast("🎉 Spoken English লেভেল $nextLvl আনলক: ${nextLesson.titleBn}!")
+            }
+        }
+    }
+
     private fun updateGirlfriendChestEffectFromText(text: String) {
         val detected = com.example.ui.components.GirlfriendEmotionClassifier.detectFromText(text) ?: return
         triggerGirlfriendChestEffect(detected)
@@ -1177,7 +1257,16 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
         if (!liveSoulEngine.isNetworkAvailable()) {
             if (!silentAutoStart) {
-                _hudState.update { it.copy(errorBanner = "Internet connection is required for Live Soul Mode.") }
+                com.example.core.voice.JarvisWakeWordService.releaseMicrophoneSync(appContext)
+                voiceEngine.stopSpeaking()
+                mediaController.pauseBuiltInIfPlaying()
+                voiceEngine.startOneShotListening(silentMode = true)
+                _hudState.update {
+                    it.copy(
+                        activeTaskLabel = "LOW-NET VOICE // শুনছি স্যার...",
+                        errorBanner = null
+                    )
+                }
             }
             return
         }
@@ -1211,7 +1300,11 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             silentAutoStart = silentAutoStart,
             batteryPercent = _hudState.value.telemetry.batteryPercent,
             pendingReminderCount = reminders.value.count { !it.isCompleted },
-            briefingSnippet = _hudState.value.proactiveWeatherSummary.take(140)
+            briefingSnippet = _hudState.value.proactiveWeatherSummary.take(140),
+            spokenEnglishEnabled = currentSettings.girlfriendSpokenEnglishEnabled,
+            spokenEnglishLevel = currentSettings.spokenEnglishLevel,
+            spokenEnglishTurnsInLevel = currentSettings.spokenEnglishTurnsInLevel,
+            spokenEnglishMasteredCount = currentSettings.spokenEnglishMasteredCount
         )
 
         viewModelScope.launch {
@@ -1264,14 +1357,40 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         if (_hudState.value.holoCanvas.isOpen) {
             closeHoloCanvas()
         }
-        if (!isAppForegrounded && settings.value.lockScreenListeningEnabled) {
-            com.example.core.voice.JarvisWakeWordService.resumeMic(appContext)
-        }
-        _hudState.update {
-            it.copy(
-                errorBanner = sanitizeHudError(reason),
-                activeTaskLabel = "STANDBY // ALL SYSTEMS NOMINAL"
-            )
+        val isNetworkOrTimeoutDrop = reason.contains("timeout", ignoreCase = true) ||
+            reason.contains("network", ignoreCase = true) ||
+            reason.contains("internet", ignoreCase = true) ||
+            reason.contains("interrupted", ignoreCase = true) ||
+            reason.contains("disconnected", ignoreCase = true) ||
+            reason.contains("408", ignoreCase = true) ||
+            reason.contains("handshake", ignoreCase = true)
+
+        val shouldFallbackToLowNetVoice = isNetworkOrTimeoutDrop &&
+            isAppForegrounded &&
+            !isScreenLocked &&
+            !isPhoneCallActive &&
+            !userManuallyPausedLiveSoul &&
+            _selectedTab.value == JarvisTab.HUD &&
+            liveSoulEngine.hasRecordAudioPermission()
+
+        if (shouldFallbackToLowNetVoice) {
+            voiceEngine.startOneShotListening(silentMode = true)
+            _hudState.update {
+                it.copy(
+                    errorBanner = null,
+                    activeTaskLabel = "LOW-NET VOICE // শুনছি স্যার..."
+                )
+            }
+        } else {
+            if (!isAppForegrounded && settings.value.lockScreenListeningEnabled) {
+                com.example.core.voice.JarvisWakeWordService.resumeMic(appContext)
+            }
+            _hudState.update {
+                it.copy(
+                    errorBanner = sanitizeHudError(reason),
+                    activeTaskLabel = "STANDBY // ALL SYSTEMS NOMINAL"
+                )
+            }
         }
         viewModelScope.launch {
             repository.logAction("core/live_soul", "Session ended: $reason")
@@ -2494,12 +2613,27 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
                 is ParsedCommand.ToggleGirlfriendMode -> {
-                    toggleGirlfriendMode(cmd.enable, speakGreeting = true)
+                    val alreadyGf = settings.value.assistantPersonality == "GIRLFRIEND"
+                    if (cmd.startSpokenEnglish && alreadyGf) {
+                        if (!settings.value.girlfriendSpokenEnglishEnabled) {
+                            repository.updateSettings { it.copy(girlfriendSpokenEnglishEnabled = true) }
+                        }
+                        val hasGroq = com.example.core.ai.GroqChatClient.parseApiKeys(settings.value.groqApiKeys).isNotEmpty()
+                        val label = if (hasGroq) "NEURAL CORE // GROQ INSTANT" else "NEURAL CORE // GEMINI 3.8"
+                        askGeminiStream(cmd.rawInput, label)
+                    } else {
+                        toggleGirlfriendMode(
+                            enabled = cmd.enable,
+                            speakGreeting = true,
+                            startSpokenEnglish = cmd.startSpokenEnglish
+                        )
+                    }
                 }
                 is ParsedCommand.ScanUserMood -> {
                     triggerImmediateMoodScan(speakResult = true)
                 }
                 is ParsedCommand.AskAi -> {
+                    trackGirlfriendSpokenEnglishProgress(cmd.prompt)
                     val activeHolo = _hudState.value.hologramScanner
                     val curCanvas = _hudState.value.holoCanvas
                     val holoIntent = com.example.core.holocanvas.HoloCanvasEngine.detectHoloIntent(

@@ -13,8 +13,8 @@ import kotlin.math.tanh
 
 /**
  * Vocal DSP profiles tailored for Mark-LVII:
- * - [JARVIS_DEEP_ECHO]: Deep, smooth baritone chest warmth + silky presence + delicate 1.5%–2% micro-echo.
- * - [GIRLFRIEND_SOFT_SWEET]: Zero echo; velvety soft, sweet, bright 18–20yo female vocal polish.
+ * - [JARVIS_DEEP_ECHO]: Deep, rich, pleasant baritone chest warmth + silky presence + smooth 2%–3% micro-echo.
+ * - [GIRLFRIEND_SOFT_SWEET]: Zero echo; irresistibly sweet, velvety-soft, enchanting female vocal polish.
  * - [BYPASS]: Untouched pass-through.
  */
 enum class VoiceDspProfile {
@@ -41,11 +41,11 @@ class JarvisVoiceDsp(
     private val presenceFilter = BiquadFilter()
     private val highSmoothFilter = BiquadFilter()
 
-    // Circular delay line for delicate 1.5%–2% studio echo (JARVIS mode only)
+    // Circular delay line for smooth 2%–3% studio echo (Male JARVIS themes)
     private val delayCapacity = ((sampleRate * 0.24f).roundToInt()).coerceAtLeast(1024)
     private val delayBuffer = FloatArray(delayCapacity)
-    private val tap1Offset = ((sampleRate * 0.082f).roundToInt()).coerceIn(64, delayCapacity - 2)
-    private val tap2Offset = ((sampleRate * 0.148f).roundToInt()).coerceIn(128, delayCapacity - 2)
+    private val tap1Offset = ((sampleRate * 0.078f).roundToInt()).coerceIn(64, delayCapacity - 2)
+    private val tap2Offset = ((sampleRate * 0.142f).roundToInt()).coerceIn(128, delayCapacity - 2)
     private var delayWriteIdx = 0
     private var echoLpState = 0f
 
@@ -81,25 +81,25 @@ class JarvisVoiceDsp(
         val sr = sampleRate.toDouble().coerceAtLeast(8_000.0)
         when (target) {
             VoiceDspProfile.JARVIS_DEEP_ECHO -> {
-                // Tight sub-rumble cleanup so deep bass stays crisp and smooth on phone speakers
-                subHpFilter.configureHighPass(sr, freqHz = 52.0, q = 0.707)
-                // Deep authoritative baritone chest resonance (+4.2 dB low-shelf below 185 Hz)
-                lowShelfFilter.configureLowShelf(sr, freqHz = 185.0, gainDb = 4.2, slope = 0.85)
-                // Smooth vocal intelligibility contour without harshness
-                presenceFilter.configurePeaking(sr, freqHz = 2550.0, gainDb = 1.3, q = 1.15)
-                // Gentle sibilance/harshness roll-off for velvety smooth cinema finish
-                highSmoothFilter.configureHighShelf(sr, freqHz = 6800.0, gainDb = -1.6, slope = 0.85)
+                // Tight sub-rumble cleanup so deep bass stays lush and smooth on phone speakers
+                subHpFilter.configureHighPass(sr, freqHz = 48.0, q = 0.707)
+                // Deep, rich, pleasant baritone chest resonance (+4.6 dB low-shelf below 180 Hz)
+                lowShelfFilter.configureLowShelf(sr, freqHz = 180.0, gainDb = 4.6, slope = 0.86)
+                // Warm, silky vocal clarity without any harshness
+                presenceFilter.configurePeaking(sr, freqHz = 2450.0, gainDb = 1.4, q = 1.15)
+                // Gentle sibilance smoothing for cinema-grade velvet finish
+                highSmoothFilter.configureHighShelf(sr, freqHz = 6800.0, gainDb = -1.5, slope = 0.85)
             }
 
             VoiceDspProfile.GIRLFRIEND_SOFT_SWEET -> {
-                // Clean airy bottom-end so young 18-20yo voice never sounds boxy or heavy
-                subHpFilter.configureHighPass(sr, freqHz = 95.0, q = 0.707)
-                // Delicate warm sweetness in lower-mid vocal fundamental
-                lowShelfFilter.configureLowShelf(sr, freqHz = 240.0, gainDb = -1.2, slope = 0.8)
-                // Soft enchanting vocal sweetness & breathy clarity
-                presenceFilter.configurePeaking(sr, freqHz = 3250.0, gainDb = 1.9, q = 1.2)
-                // Silky dreamy air shimmer (softens harsh "s" while keeping tone enchanting)
-                highSmoothFilter.configureHighShelf(sr, freqHz = 6200.0, gainDb = 1.1, slope = 0.85)
+                // Clean airy bottom-end so sweet female voices stay delicate, never boxy or heavy
+                subHpFilter.configureHighPass(sr, freqHz = 92.0, q = 0.707)
+                // Gentle light-weight warmth for melodic intimacy
+                lowShelfFilter.configureLowShelf(sr, freqHz = 235.0, gainDb = -1.0, slope = 0.82)
+                // Irresistibly sweet, enchanting vocal radiance & silky clarity
+                presenceFilter.configurePeaking(sr, freqHz = 3150.0, gainDb = 2.2, q = 1.18)
+                // Dreamy velvety air shimmer that feels soft and captivating
+                highSmoothFilter.configureHighShelf(sr, freqHz = 6400.0, gainDb = 1.35, slope = 0.85)
             }
 
             VoiceDspProfile.BYPASS -> {
@@ -126,11 +126,11 @@ class JarvisVoiceDsp(
         val isJarvisEcho = profile == VoiceDspProfile.JARVIS_DEEP_ECHO
         val makeUpGain = if (isJarvisEcho) 0.94f else 0.98f
 
-        // Delicate 1.5%–2% smooth studio echo parameters (JARVIS mode only)
-        val tap1Mix = 0.0175f  // 1.75% primary subtle room reflection (82ms)
-        val tap2Mix = 0.0065f  // 0.65% soft silky second reflection (148ms)
-        val echoFeedback = 0.11f
-        val echoLpAlpha = 0.32f // Warm low-pass on echo tail so it never sounds metallic/harsh
+        // Smooth 2%–3% studio echo parameters (Male JARVIS themes)
+        val tap1Mix = 0.022f   // 2.2% primary subtle warm room reflection (78ms)
+        val tap2Mix = 0.008f   // 0.8% silky secondary tail reflection (142ms) -> ~2.5–3% blended echo
+        val echoFeedback = 0.13f
+        val echoLpAlpha = 0.30f // Warm low-pass on echo tail so it stays smooth, never metallic
 
         var i = 0
         while (i < alignedLen) {

@@ -61,6 +61,10 @@ class JarvisPreferences(private val context: Context) {
         val AUTO_START_LIVE_SOUL_ON_OPEN = booleanPreferencesKey("auto_start_live_soul_on_open")
         val HOLOGRAPHIC_ARCH_CAPTIONS_ENABLED = booleanPreferencesKey("holographic_arch_captions_enabled")
         val HOLOGRAPHIC_CAPTION_SIZE_SP = floatPreferencesKey("holographic_caption_size_sp")
+        val GIRLFRIEND_SPOKEN_ENGLISH_ENABLED = booleanPreferencesKey("girlfriend_spoken_english_enabled")
+        val SPOKEN_ENGLISH_LEVEL = intPreferencesKey("spoken_english_level")
+        val SPOKEN_ENGLISH_TURNS_IN_LEVEL = intPreferencesKey("spoken_english_turns_in_level")
+        val SPOKEN_ENGLISH_MASTERED_COUNT = intPreferencesKey("spoken_english_mastered_count")
         val EXCLUDED_ACCESSIBILITY_PACKAGES = stringSetPreferencesKey("excluded_accessibility_packages")
     }
 
@@ -121,6 +125,10 @@ class JarvisPreferences(private val context: Context) {
             autoStartLiveSoulOnOpen = prefs[Keys.AUTO_START_LIVE_SOUL_ON_OPEN] ?: true,
             holographicArchCaptionsEnabled = prefs[Keys.HOLOGRAPHIC_ARCH_CAPTIONS_ENABLED] ?: true,
             holographicCaptionSizeSp = (prefs[Keys.HOLOGRAPHIC_CAPTION_SIZE_SP] ?: 13.5f).coerceIn(11f, 16f),
+            girlfriendSpokenEnglishEnabled = prefs[Keys.GIRLFRIEND_SPOKEN_ENGLISH_ENABLED] ?: true,
+            spokenEnglishLevel = (prefs[Keys.SPOKEN_ENGLISH_LEVEL] ?: 1).coerceIn(1, 12),
+            spokenEnglishTurnsInLevel = (prefs[Keys.SPOKEN_ENGLISH_TURNS_IN_LEVEL] ?: 0).coerceIn(0, 10),
+            spokenEnglishMasteredCount = (prefs[Keys.SPOKEN_ENGLISH_MASTERED_COUNT] ?: 0).coerceAtLeast(0),
             excludedAccessibilityPackages = prefs[Keys.EXCLUDED_ACCESSIBILITY_PACKAGES] ?: emptySet()
         )
     }
@@ -190,6 +198,10 @@ class JarvisPreferences(private val context: Context) {
             prefs[Keys.AUTO_START_LIVE_SOUL_ON_OPEN] = updated.autoStartLiveSoulOnOpen
             prefs[Keys.HOLOGRAPHIC_ARCH_CAPTIONS_ENABLED] = updated.holographicArchCaptionsEnabled
             prefs[Keys.HOLOGRAPHIC_CAPTION_SIZE_SP] = updated.holographicCaptionSizeSp.coerceIn(11f, 16f)
+            prefs[Keys.GIRLFRIEND_SPOKEN_ENGLISH_ENABLED] = updated.girlfriendSpokenEnglishEnabled
+            prefs[Keys.SPOKEN_ENGLISH_LEVEL] = updated.spokenEnglishLevel.coerceIn(1, 12)
+            prefs[Keys.SPOKEN_ENGLISH_TURNS_IN_LEVEL] = updated.spokenEnglishTurnsInLevel.coerceIn(0, 10)
+            prefs[Keys.SPOKEN_ENGLISH_MASTERED_COUNT] = updated.spokenEnglishMasteredCount.coerceAtLeast(0)
             prefs[Keys.EXCLUDED_ACCESSIBILITY_PACKAGES] = updated.excludedAccessibilityPackages
                 .map { it.trim() }
                 .filter { it.isNotBlank() }

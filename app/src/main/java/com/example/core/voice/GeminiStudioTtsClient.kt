@@ -178,9 +178,9 @@ class GeminiStudioTtsClient {
         val isFemaleOrGirlfriend = personality == AssistantPersonality.GIRLFRIEND ||
             GeminiStudioVoice.fromName(voiceName)?.genderLabel.equals("Female", ignoreCase = true)
         val vocalToneLead = if (isFemaleOrGirlfriend) {
-            personality.ttsStyleCue
+            "Speak in an irresistibly sweet, velvety-soft, melodic, deeply enchanting and captivating young woman's voice — silky-smooth, warm, gently smiling, and heart-meltingly charming. ${personality.ttsStyleCue}"
         } else {
-            "Speak in a deep, rich, calm, velvety-smooth resonant baritone JARVIS voice with poised elegance. ${personality.ttsStyleCue}"
+            "Speak in an unmistakably deep, rich, calm, velvety-smooth resonant baritone male JARVIS voice with poised elegance and pleasant warmth. ${personality.ttsStyleCue}"
         }
         val promptText = "$vocalToneLead. Speak only the following text verbatim without adding extra words:\n$cleanText"
 
@@ -228,15 +228,16 @@ class GeminiStudioTtsClient {
                         val code = response.code
                         val apiDetail = extractApiErrorMessage(rawBody)
                         Log.w(TTS_TAG, "Gemini TTS $modelName failed with HTTP $code: $apiDetail")
-                        lastHttpError = GeminiTtsSynthesisResult.HttpError(
+                        val httpError = GeminiTtsSynthesisResult.HttpError(
                             httpCode = code,
                             reason = "Gemini TTS HTTP $code ($modelName): ${apiDetail.take(160)}"
                         )
+                        lastHttpError = httpError
                         // Automatically fall back on 404 (unavailable), 429 (quota), or 500/502/503/504 (busy)
                         if (code == 404 || code == 429 || code in 500..504) {
                             return@use
                         }
-                        return@withContext lastHttpError!!
+                        return@withContext httpError
                     }
 
                     val extracted = extractAudioInlineData(rawBody)
@@ -267,10 +268,10 @@ class GeminiStudioTtsClient {
                     outFile.writeBytes(finalBytes)
 
                     if (isWav) {
-                        val dspProfile = when {
-                            isFemaleOrGirlfriend -> VoiceDspProfile.GIRLFRIEND_SOFT_SWEET
-                            settings.cinematicFilterEnabled -> VoiceDspProfile.JARVIS_DEEP_ECHO
-                            else -> VoiceDspProfile.BYPASS
+                        val dspProfile = if (isFemaleOrGirlfriend) {
+                            VoiceDspProfile.GIRLFRIEND_SOFT_SWEET
+                        } else {
+                            VoiceDspProfile.JARVIS_DEEP_ECHO
                         }
                         JarvisVoiceDsp.applyToWavFileInPlace(outFile, dspProfile)
                     }

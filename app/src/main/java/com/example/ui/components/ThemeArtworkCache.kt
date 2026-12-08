@@ -40,6 +40,7 @@ object ThemeArtworkCache {
 
     @DrawableRes
     fun faceDrawableRes(model: JarvisThemeModel): Int? = when (model) {
+        JarvisThemeModel.CRIMSON_ARMOR -> R.drawable.img_theme_face_crimson_armor
         JarvisThemeModel.AERO_GLOW -> R.drawable.img_theme_face_aero_glow
         JarvisThemeModel.FRIDAY_ROSE -> R.drawable.img_theme_face_friday_rose
         JarvisThemeModel.NOVA_VIOLET -> R.drawable.img_theme_face_nova_violet
@@ -49,6 +50,8 @@ object ThemeArtworkCache {
     }
 
     fun hasCustomArtwork(model: JarvisThemeModel): Boolean = reactorDrawableRes(model) != null
+
+    fun hasCustomFaceArtwork(model: JarvisThemeModel): Boolean = faceDrawableRes(model) != null
 
     fun getCachedReactor(model: JarvisThemeModel): ImageBitmap? = reactorCache[model]
 
@@ -105,8 +108,8 @@ object ThemeArtworkCache {
             val cx = w * 0.5f
             val cy = h * 0.5f
             val maxR = min(cx, cy)
-            val blackFloor = 10
-            val softRange = 42f
+            val blackFloor = 14
+            val softRange = 46f
 
             for (y in 0 until h) {
                 val dy = (y - cy) / maxR
@@ -115,7 +118,7 @@ object ThemeArtworkCache {
                     val idx = row + x
                     val dx = (x - cx) / maxR
                     val rNorm = sqrt(dx * dx + dy * dy)
-                    if (rNorm >= 0.995f) {
+                    if (rNorm >= 0.992f) {
                         pixels[idx] = 0
                         continue
                     }
@@ -131,20 +134,20 @@ object ThemeArtworkCache {
                         continue
                     }
 
-                    // Keep inner core & metallic bevels 100% opaque while melting outer black halo smoothly
-                    val radialFade = if (rNorm > 0.87f) {
-                        ((0.995f - rNorm) / 0.125f).coerceIn(0f, 1f)
+                    // Keep inner core & metallic bevels 100% opaque while melting outer black halo cleanly
+                    val radialFade = if (rNorm > 0.86f) {
+                        ((0.992f - rNorm) / 0.132f).coerceIn(0f, 1f)
                     } else {
                         1f
                     }
                     val lumaAlpha = if (rNorm < 0.64f) {
-                        // Inner metallic rings & dark shadow crevices stay solid & crisp!
                         ((maxC - blackFloor) / 14f).coerceIn(0f, 1f)
                     } else {
-                        ((maxC - blackFloor) / softRange).coerceIn(0f, 1f)
+                        val t = ((maxC - blackFloor) / softRange).coerceIn(0f, 1f)
+                        t * t * (3f - 2f * t)
                     }
                     val alpha = (255f * radialFade * lumaAlpha).roundToInt().coerceIn(0, 255)
-                    pixels[idx] = if (alpha <= 2) {
+                    pixels[idx] = if (alpha <= 3) {
                         0
                     } else {
                         (alpha shl 24) or (r shl 16) or (g shl 8) or b
@@ -171,7 +174,7 @@ object ThemeArtworkCache {
                 inPreferredConfig = Bitmap.Config.ARGB_8888
             }
             val raw = BitmapFactory.decodeResource(context.resources, resId, opts) ?: return null
-            val maxW = if (model == JarvisThemeModel.AERO_GLOW) 760 else 500
+            val maxW = if (model == JarvisThemeModel.AERO_GLOW) 800 else 520
             val bmp = if (raw.width > maxW) {
                 val newH = ((raw.height.toFloat() / raw.width.toFloat()) * maxW).roundToInt().coerceAtLeast(64)
                 Bitmap.createScaledBitmap(raw, maxW, newH, true).also {
@@ -186,17 +189,18 @@ object ThemeArtworkCache {
             val pixels = IntArray(w * h)
             bmp.getPixels(pixels, 0, w, 0, 0, w, h)
 
-            // Solid cybernetic skin on Nova Violet uses tighter dark floor so shading stays rich & opaque;
-            // luminous wireframe faces (Aero Glow, FRIDAY Rose, Aurora Pearl, Stealth Shadow) key smoothly.
-            val isSolidCyberFace = model == JarvisThemeModel.NOVA_VIOLET
-            val blackFloor = if (isSolidCyberFace) 10 else 12
-            val ramp = if (isSolidCyberFace) 24f else 46f
+            // Solid/richly shaded 3D faces (Nova Violet, Crimson Armor) keep smooth depth while cutting
+            // every dark background speck to 0 alpha; wireframe faces lift edge color so zero smoky dark halo remains!
+            val isRichShadedFace = model == JarvisThemeModel.NOVA_VIOLET ||
+                model == JarvisThemeModel.CRIMSON_ARMOR
+            val blackFloor = if (isRichShadedFace) 14 else 18
+            val ramp = if (isRichShadedFace) 28f else 54f
 
             for (y in 0 until h) {
                 val yNorm = y.toFloat() / h.toFloat()
-                // Smooth bottom neck fade so there is zero hard horizontal cutoff
-                val bottomFade = if (yNorm > 0.88f) {
-                    ((1f - yNorm) / 0.12f).coerceIn(0f, 1f)
+                val bottomFade = if (yNorm > 0.87f) {
+                    val t = ((1f - yNorm) / 0.13f).coerceIn(0f, 1f)
+                    t * t * (3f - 2f * t)
                 } else {
                     1f
                 }
@@ -222,19 +226,28 @@ object ThemeArtworkCache {
 
                     val xNorm = x.toFloat() / w.toFloat()
                     val sideFade = when {
-                        xNorm < 0.04f -> (xNorm / 0.04f).coerceIn(0f, 1f)
-                        xNorm > 0.96f -> ((1f - xNorm) / 0.04f).coerceIn(0f, 1f)
+                        xNorm < 0.03f -> (xNorm / 0.03f).coerceIn(0f, 1f)
+                        xNorm > 0.97f -> ((1f - xNorm) / 0.03f).coerceIn(0f, 1f)
                         else -> 1f
                     }
 
-                    val lumaAlpha = ((maxC - blackFloor) / ramp).coerceIn(0f, 1f)
-                    val alpha = (255f * lumaAlpha * bottomFade * topFade * sideFade)
+                    val normLuma = ((maxC - blackFloor) / ramp).coerceIn(0f, 1f)
+                    // Smooth Hermite ramp kills hazy background fog completely while keeping bright lines crisp
+                    val cleanAlpha = normLuma * normLuma * (3f - 2f * normLuma)
+                    val alpha = (255f * cleanAlpha * bottomFade * topFade * sideFade)
                         .roundToInt()
                         .coerceIn(0, 255)
-                    pixels[idx] = if (alpha <= 2) {
-                        0
+                    if (alpha <= 3) {
+                        pixels[idx] = 0
+                    } else if (!isRichShadedFace && maxC < 165) {
+                        // De-darken semi-transparent wireframe edges so ZERO grey/black shadow fringe ever appears
+                        val lift = (1f + (1f - maxC / 165f) * 0.58f).coerceIn(1f, 1.58f)
+                        val nr = min(255, (r * lift).roundToInt())
+                        val ng = min(255, (g * lift).roundToInt())
+                        val nb = min(255, (b * lift).roundToInt())
+                        pixels[idx] = (alpha shl 24) or (nr shl 16) or (ng shl 8) or nb
                     } else {
-                        (alpha shl 24) or (r shl 16) or (g shl 8) or b
+                        pixels[idx] = (alpha shl 24) or (r shl 16) or (g shl 8) or b
                     }
                 }
             }

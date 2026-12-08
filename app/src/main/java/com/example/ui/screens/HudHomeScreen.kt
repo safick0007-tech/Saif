@@ -855,9 +855,8 @@ fun HudHomeScreen(
                                             modifier = Modifier.matchParentSize()
                                         )
 
-                                    // Left Flanking Energy Orb Gauge + HUD Connector Line
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
+                                    // Left Flanking Energy Orb Gauge (clean, zero stray connector lines)
+                                    Box(
                                         modifier = Modifier
                                             .align(Alignment.BottomStart)
                                             .padding(start = 6.dp, bottom = 12.dp)
@@ -865,31 +864,18 @@ fun HudHomeScreen(
                                         EnergyOrbMiniGauge(
                                             progress = hudState.telemetry.ramUsageFraction
                                         )
-                                        Box(
-                                            modifier = Modifier
-                                                .width(18.dp)
-                                                .height(1.dp)
-                                                .background(palette.primary.copy(alpha = 0.38f))
-                                        )
                                     }
 
-                                        // Right Flanking Battery % + Lightning Bolt Gauge + HUD Connector Line
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            modifier = Modifier
-                                                .align(Alignment.BottomEnd)
-                                                .padding(end = 6.dp, bottom = 8.dp)
-                                        ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .width(18.dp)
-                                                    .height(1.dp)
-                                                    .background(palette.primary.copy(alpha = 0.38f))
-                                            )
-                                            BatteryBoltMiniGauge(
-                                                batteryPercent = hudState.telemetry.batteryPercent
-                                            )
-                                        }
+                                    // Right Flanking Battery % + Lightning Bolt Gauge (clean, zero stray connector lines)
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.BottomEnd)
+                                            .padding(end = 6.dp, bottom = 8.dp)
+                                    ) {
+                                        BatteryBoltMiniGauge(
+                                            batteryPercent = hudState.telemetry.batteryPercent
+                                        )
+                                    }
                                     }
                                 }
                             }
@@ -1356,7 +1342,7 @@ fun HudHomeScreen(
                         listOf(Color.Transparent, palette.bgDeep.copy(alpha = 0.94f), palette.bgDeep)
                     )
                 )
-                .padding(horizontal = 14.dp, vertical = 6.dp),
+                .padding(horizontal = 14.dp, vertical = 4.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             VoiceMicGoldButton(
@@ -1365,7 +1351,7 @@ fun HudHomeScreen(
                 onClick = { launchLiveSoulSafely(fromEmpathyBanner = false) }
             )
 
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(6.dp))
 
             // Command Input Bar + Quick Holo Photo Projection Button
             Row(

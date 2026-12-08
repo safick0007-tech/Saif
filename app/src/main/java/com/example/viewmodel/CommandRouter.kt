@@ -57,7 +57,11 @@ sealed interface ParsedCommand {
     data class ToggleHandsFreePilot(val enable: Boolean, val rawInput: String) : ParsedCommand
     data class GuideAppScreen(val appQuery: String?, val rawInput: String) : ParsedCommand
     data class CurrentScreenTask(val goal: String, val rawInput: String) : ParsedCommand
-    data class ToggleGirlfriendMode(val enable: Boolean, val rawInput: String) : ParsedCommand
+    data class ToggleGirlfriendMode(
+        val enable: Boolean,
+        val rawInput: String,
+        val startSpokenEnglish: Boolean = false
+    ) : ParsedCommand
     data class ScanUserMood(val rawInput: String) : ParsedCommand
     data class OpenYouTubeStudio(
         val subTab: com.example.core.ytstudio.StudioSubTab,
@@ -245,7 +249,7 @@ object CommandRouter {
             )
         }
 
-        // 0e. Girlfriend Mode toggle ("গার্লফ্রেন্ড মোড চালু করো" / "girlfriend mode on/off")
+        // 0e. Girlfriend Mode toggle ("গার্লফ্রেন্ড মোড চালু/ওপেন করো") & Loving Spoken English Coach trigger
         val mentionsGirlfriendMode = lower.contains("girlfriend mode") ||
             lower.contains("gf mode") ||
             lower.contains("girlfriend mood") ||
@@ -254,18 +258,25 @@ object CommandRouter {
             text.contains("গার্লফ্রেন্ডের মতো কথা") ||
             text.contains("গার্লফ্রেন্ডের মত কথা") ||
             text.contains("জার্ভিস মোডে ফিরে")
-        if (mentionsGirlfriendMode) {
-            val turnOff = lower.contains("off") ||
-                lower.contains("stop") ||
-                lower.contains("disable") ||
-                lower.contains("exit") ||
-                lower.contains("close") ||
-                text.contains("বন্ধ") ||
-                text.contains("অফ") ||
-                text.contains("ফিরে যাও") ||
-                text.contains("ফিরে এসো") ||
-                text.contains("জার্ভিস মোডে")
-            return ParsedCommand.ToggleGirlfriendMode(enable = !turnOff, rawInput = text)
+        val asksSpokenEnglish = com.example.core.ai.GirlfriendSpokenEnglishCoach.isSpokenEnglishRequest(text)
+        if (mentionsGirlfriendMode || asksSpokenEnglish) {
+            val turnOff = mentionsGirlfriendMode && !asksSpokenEnglish && (
+                lower.contains("off") ||
+                    lower.contains("stop") ||
+                    lower.contains("disable") ||
+                    lower.contains("exit") ||
+                    lower.contains("close") ||
+                    text.contains("বন্ধ") ||
+                    text.contains("অফ") ||
+                    text.contains("ফিরে যাও") ||
+                    text.contains("ফিরে এসো") ||
+                    text.contains("জার্ভিস মোডে")
+                )
+            return ParsedCommand.ToggleGirlfriendMode(
+                enable = !turnOff,
+                rawInput = text,
+                startSpokenEnglish = asksSpokenEnglish
+            )
         }
 
         // 0f. Instant Mood Sensor Scan ("আমার মুড চেক করো" / "check my mood" / "scan my mood")

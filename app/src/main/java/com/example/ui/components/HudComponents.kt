@@ -664,9 +664,9 @@ fun VoiceMicGoldButton(
     }
 
     val titleFontSize = when {
-        titleLabel.length <= 4 -> 13.sp
-        titleLabel.length <= 6 -> 11.5.sp
-        else -> 9.8.sp
+        titleLabel.length <= 4 -> 11.sp
+        titleLabel.length <= 6 -> 9.5.sp
+        else -> 8.2.sp
     }
 
     val reactiveBoost = if (isPulsing) audioLevel.coerceIn(0f, 1f) else 0f
@@ -681,7 +681,7 @@ fun VoiceMicGoldButton(
             modifier = Modifier
                 .weight(1f)
                 .height(1.dp)
-                .padding(end = 14.dp)
+                .padding(end = 12.dp)
                 .background(
                     Brush.horizontalGradient(
                         listOf(
@@ -695,7 +695,7 @@ fun VoiceMicGoldButton(
         // Single Merged Silent LIVE SOUL Double-Bezel Metallic Circular Toggle synced to active theme
         Box(
             modifier = Modifier
-                .size(118.dp)
+                .size(82.dp)
                 .clip(CircleShape)
                 .testTag("voice_mic_button")
                 .clickable(
@@ -717,14 +717,14 @@ fun VoiceMicGoldButton(
                         color = glowColor.copy(alpha = ((1f - pulse) * 0.58f + reactiveBoost * 0.28f).coerceIn(0f, 0.92f)),
                         radius = rippleR,
                         center = center,
-                        style = Stroke(width = 3.2.dp.toPx())
+                        style = Stroke(width = 2.4.dp.toPx())
                     )
                     val secondPulse = (pulse + 0.5f) % 1f
                     drawCircle(
                         color = glowColor.copy(alpha = ((1f - secondPulse) * 0.36f).coerceIn(0f, 0.55f)),
                         radius = r * (0.86f + secondPulse * 0.14f),
                         center = center,
-                        style = Stroke(width = 1.8.dp.toPx())
+                        style = Stroke(width = 1.4.dp.toPx())
                     )
                 }
 
@@ -741,20 +741,20 @@ fun VoiceMicGoldButton(
                         ),
                         center = center
                     ),
-                    radius = r - 1.5.dp.toPx(),
+                    radius = r - 1.2.dp.toPx(),
                     center = center,
-                    style = Stroke(width = 1.6.dp.toPx())
+                    style = Stroke(width = 1.3.dp.toPx())
                 )
 
                 // 2. Dark recessed channel between outer and inner bezels
                 drawCircle(
                     color = palette.panelDark,
-                    radius = r - 4.2.dp.toPx(),
+                    radius = r - 3.2.dp.toPx(),
                     center = center,
-                    style = Stroke(width = 3.8.dp.toPx())
+                    style = Stroke(width = 2.6.dp.toPx())
                 )
 
-                // 3. Thick 3D Brushed Metallic Inner Bezel Ring
+                // 3. Sleek 3D Brushed Metallic Inner Bezel Ring
                 drawCircle(
                     brush = Brush.sweepGradient(
                         colors = if (isPaused) {
@@ -778,17 +778,17 @@ fun VoiceMicGoldButton(
                         },
                         center = center
                     ),
-                    radius = r - 8.2.dp.toPx(),
+                    radius = r - 6.0.dp.toPx(),
                     center = center,
-                    style = Stroke(width = 5.2.dp.toPx())
+                    style = Stroke(width = 3.6.dp.toPx())
                 )
 
                 // 4. Crisp inner dark groove
                 drawCircle(
                     color = if (isPulsing) glowColor.copy(alpha = 0.55f) else palette.bgDeep,
-                    radius = r - 11.2.dp.toPx(),
+                    radius = r - 8.2.dp.toPx(),
                     center = center,
-                    style = Stroke(width = 1.3.dp.toPx())
+                    style = Stroke(width = 1.0.dp.toPx())
                 )
 
                 // 5. Glossy Radial Glass Dome Interior
@@ -814,7 +814,7 @@ fun VoiceMicGoldButton(
                         center = Offset(cx, cy - r * 0.14f),
                         radius = r * 0.92f
                     ),
-                    radius = r - 11.6.dp.toPx(),
+                    radius = r - 8.6.dp.toPx(),
                     center = center
                 )
             }
@@ -822,23 +822,23 @@ fun VoiceMicGoldButton(
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,
-                modifier = Modifier.padding(horizontal = 10.dp)
+                modifier = Modifier.padding(horizontal = 7.dp)
             ) {
                 Box(
                     modifier = Modifier
-                        .size(7.dp)
+                        .size(5.5.dp)
                         .clip(CircleShape)
                         .background(if (isPaused) palette.textMuted.copy(alpha = 0.55f) else glowColor)
                 )
-                Spacer(Modifier.height(4.dp))
+                Spacer(Modifier.height(2.5.dp))
                 Text(
                     text = titleLabel,
                     style = MaterialTheme.typography.titleSmall.copy(
                         fontFamily = OrbitronFamily,
                         fontWeight = FontWeight.Bold,
                         fontSize = titleFontSize,
-                        lineHeight = 14.sp,
-                        letterSpacing = 0.4.sp,
+                        lineHeight = 11.sp,
+                        letterSpacing = 0.3.sp,
                         color = when {
                             isPulsing -> glowColor
                             isPaused -> palette.textMuted
@@ -850,13 +850,13 @@ fun VoiceMicGoldButton(
                     softWrap = false,
                     overflow = TextOverflow.Ellipsis
                 )
-                Spacer(Modifier.height(3.dp))
+                Spacer(Modifier.height(1.5.dp))
                 Text(
                     text = subtitleLabel,
                     style = MaterialTheme.typography.labelSmall.copy(
                         fontFamily = BilingualSansFamily,
-                        fontSize = 8.5.sp,
-                        lineHeight = 11.sp,
+                        fontSize = 7.4.sp,
+                        lineHeight = 9.5.sp,
                         color = if (isPaused) palette.textMuted else palette.textSecondary,
                         textAlign = TextAlign.Center
                     ),
@@ -872,7 +872,7 @@ fun VoiceMicGoldButton(
             modifier = Modifier
                 .weight(1f)
                 .height(1.dp)
-                .padding(start = 14.dp)
+                .padding(start = 12.dp)
                 .background(
                     Brush.horizontalGradient(
                         listOf(

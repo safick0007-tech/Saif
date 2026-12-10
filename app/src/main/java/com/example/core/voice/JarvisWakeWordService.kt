@@ -94,6 +94,15 @@ class JarvisWakeWordService : Service() {
         restoreRecognizerBeepStreams()
     }
 
+    private var pendingWakePhraseText: String? = null
+    private val pendingWakeRunnable = Runnable {
+        val phrase = pendingWakePhraseText
+        pendingWakePhraseText = null
+        if (!phrase.isNullOrBlank()) {
+            fireWakeNow(phrase)
+        }
+    }
+
     private val restartRunnable = Runnable {
         if (!isDestroyed && !isPausedForForeground) {
             startListeningCycle()
@@ -138,7 +147,7 @@ class JarvisWakeWordService : Service() {
                 isPausedForForeground = false
                 WakeWordServiceBridge.setMicPaused(false)
                 updateNotification("Listening for \"Hey Jarvis\" / \"হে জার্ভিস\"")
-                scheduleRestart(1_500L)
+                scheduleRestart(350L)
             }
 
             else -> {
@@ -150,7 +159,7 @@ class JarvisWakeWordService : Service() {
                     updateNotification("App in foreground • Standby")
                 } else {
                     updateNotification("Listening for \"Hey Jarvis\" / \"হে জার্ভিস\"")
-                    scheduleRestart(1_500L)
+                    scheduleRestart(350L)
                 }
             }
         }
@@ -187,7 +196,7 @@ class JarvisWakeWordService : Service() {
         isPausedForForeground = false
         WakeWordServiceBridge.setMicPaused(false)
         updateNotification("Listening for \"Hey Jarvis\" / \"হে জার্ভিস\"")
-        scheduleRestart(1_500L)
+        scheduleRestart(350L)
     }
 
     private fun stopEverythingAndSelf() {
@@ -333,12 +342,14 @@ class JarvisWakeWordService : Service() {
     private fun scheduleRestart(delayMs: Long) {
         mainHandler.removeCallbacks(restartRunnable)
         if (!isDestroyed && !isPausedForForeground) {
-            mainHandler.postDelayed(restartRunnable, delayMs.coerceAtLeast(1_500L))
+            mainHandler.postDelayed(restartRunnable, delayMs.coerceAtLeast(260L))
         }
     }
 
     private fun stopRecognizerQuietly() {
         mainHandler.removeCallbacks(restartRunnable)
+        mainHandler.removeCallbacks(pendingWakeRunnable)
+        pendingWakePhraseText = null
         isListeningNow = false
         val rec = speechRecognizer
         speechRecognizer = null
@@ -351,14 +362,11 @@ class JarvisWakeWordService : Service() {
 
     private var preferOfflineNextCycle: Boolean = false
 
-    private fun isNetworkOfflineOrWeak(): Boolean {
+    private fun isDeviceCompletelyOffline(): Boolean {
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
         val net = cm.activeNetwork ?: return true
         val caps = cm.getNetworkCapabilities(net) ?: return true
-        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return true
-        val upKbps = caps.linkUpstreamBandwidthKbps
-        val isWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-        return if (isWifi) upKbps in 1..2_000 else (upKbps <= 0 || upKbps < 3_500)
+        return !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
 
     private fun startListeningCycle() {
@@ -370,13 +378,15 @@ class JarvisWakeWordService : Service() {
         val canOnDevice = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
             runCatching { SpeechRecognizer.isOnDeviceRecognitionAvailable(this) }.getOrDefault(false)
         if (!SpeechRecognizer.isRecognitionAvailable(this) && !canOnDevice) {
-            scheduleRestart(3_000L)
+            scheduleRestart(2_000L)
             return
         }
 
         stopRecognizerQuietly()
 
-        val useOffline = preferOfflineNextCycle || isNetworkOfflineOrWeak()
+        val completelyOffline = isDeviceCompletelyOffline()
+        // NEVER force broken English-only on-device STT for Bengali/Banglish while online on 4G/Wi-Fi!
+        val useOffline = completelyOffline || (preferOfflineNextCycle && canOnDevice)
         val recognizer = if (useOffline && canOnDevice && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             runCatching { SpeechRecognizer.createOnDeviceSpeechRecognizer(this) }.getOrNull()
                 ?: runCatching { SpeechRecognizer.createSpeechRecognizer(this) }.getOrNull()
@@ -384,7 +394,7 @@ class JarvisWakeWordService : Service() {
             runCatching { SpeechRecognizer.createSpeechRecognizer(this) }.getOrNull()
         }
         if (recognizer == null) {
-            scheduleRestart(2_500L)
+            scheduleRestart(1_200L)
             return
         }
         speechRecognizer = recognizer
@@ -393,7 +403,7 @@ class JarvisWakeWordService : Service() {
             override fun onReadyForSpeech(params: Bundle?) {
                 isListeningNow = true
                 // Delay unmute slightly past the recognizer start chime window
-                mainHandler.postDelayed({ restoreRecognizerBeepStreams() }, 250L)
+                mainHandler.postDelayed({ restoreRecognizerBeepStreams() }, 220L)
             }
 
             override fun onBeginningOfSpeech() = Unit
@@ -408,22 +418,40 @@ class JarvisWakeWordService : Service() {
                 isListeningNow = false
                 restoreRecognizerBeepStreams()
                 if (isDestroyed || isPausedForForeground) return
+                // If we already captured a partial "Hey Jarvis" before a minor timeout/error, fire it immediately!
+                val pending = pendingWakePhraseText
+                if (!pending.isNullOrBlank()) {
+                    mainHandler.removeCallbacks(pendingWakeRunnable)
+                    pendingWakePhraseText = null
+                    fireWakeNow(pending)
+                    return
+                }
                 val isNetErr = error == SpeechRecognizer.ERROR_NETWORK ||
                     error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT ||
                     error == SpeechRecognizer.ERROR_SERVER
-                if (isNetErr) {
+                val isOnDeviceMissing = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    (error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
+                        error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE)
+
+                // If on-device recognizer failed while online, immediately switch back to cloud recognizer!
+                if (useOffline && !completelyOffline &&
+                    (isOnDeviceMissing || error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_CLIENT)
+                ) {
+                    preferOfflineNextCycle = false
+                } else if (isNetErr && !useOffline && canOnDevice) {
                     preferOfflineNextCycle = true
                 }
+
                 val backoffMs = when (error) {
                     SpeechRecognizer.ERROR_NETWORK,
                     SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
-                    SpeechRecognizer.ERROR_SERVER -> 700L
+                    SpeechRecognizer.ERROR_SERVER -> 450L
                     SpeechRecognizer.ERROR_NO_MATCH,
-                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 1_500L
-                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 2_000L
+                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 260L
+                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 850L
                     SpeechRecognizer.ERROR_AUDIO,
-                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> 2_500L
-                    else -> 1_800L
+                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> 1_600L
+                    else -> 500L
                 }
                 scheduleRestart(backoffMs)
             }
@@ -433,14 +461,21 @@ class JarvisWakeWordService : Service() {
                 restoreRecognizerBeepStreams()
                 preferOfflineNextCycle = false
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
-                if (!handleCandidates(matches)) {
-                    scheduleRestart(1_500L)
+                if (!handleCandidates(matches, isFinalResult = true)) {
+                    val pending = pendingWakePhraseText
+                    if (!pending.isNullOrBlank()) {
+                        mainHandler.removeCallbacks(pendingWakeRunnable)
+                        pendingWakePhraseText = null
+                        fireWakeNow(pending)
+                    } else {
+                        scheduleRestart(260L)
+                    }
                 }
             }
 
             override fun onPartialResults(partialResults: Bundle?) {
                 val partials = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
-                handleCandidates(partials)
+                handleCandidates(partials, isFinalResult = false)
             }
 
             override fun onEvent(eventType: Int, params: Bundle?) = Unit
@@ -449,16 +484,16 @@ class JarvisWakeWordService : Service() {
         val recognizerIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             // Recognize Bengali + English seamlessly
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "bn-IN")
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "bn-IN")
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "bn-BD")
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "bn-BD")
             putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, false)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 4)
             if (useOffline) {
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             }
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1_500L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1_200L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 750L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 550L)
         }
 
         // Mute system & notification streams right before startListening() to eliminate Android's beep
@@ -473,26 +508,42 @@ class JarvisWakeWordService : Service() {
         if (!started) {
             isListeningNow = false
             restoreRecognizerBeepStreams()
-            scheduleRestart(1_800L)
+            scheduleRestart(750L)
         }
     }
 
-    private fun handleCandidates(candidates: List<String>): Boolean {
+    private fun handleCandidates(candidates: List<String>, isFinalResult: Boolean): Boolean {
         if (isDestroyed || isPausedForForeground) return false
         val matchedText = candidates.firstOrNull { isWakePhraseMatch(it) } ?: return false
 
-        val now = System.currentTimeMillis()
-        if (now - lastWakeTriggerAtMs < 2_500L) {
+        if (isFinalResult) {
+            mainHandler.removeCallbacks(pendingWakeRunnable)
+            pendingWakePhraseText = null
+            fireWakeNow(matchedText)
             return true
+        }
+
+        // On partial match ("Hey Jarvis ..."), hold 420ms so any trailing command spoken in the same
+        // breath (e.g. "Hey Jarvis, ইউটিউব ওপেন করো") arrives completely before waking immediately!
+        pendingWakePhraseText = matchedText
+        mainHandler.removeCallbacks(pendingWakeRunnable)
+        mainHandler.postDelayed(pendingWakeRunnable, 420L)
+        return true
+    }
+
+    private fun fireWakeNow(matchedText: String) {
+        if (isDestroyed || isPausedForForeground) return
+        val now = System.currentTimeMillis()
+        if (now - lastWakeTriggerAtMs < 2_200L) {
+            return
         }
         lastWakeTriggerAtMs = now
 
-        // Immediately stop & destroy SpeechRecognizer so Live Soul gets clean exclusive mic access
+        // Immediately stop & destroy SpeechRecognizer so Live Soul / VoiceEngine gets clean exclusive mic access
         pauseAndDestroyRecognizerInternal("Waking JARVIS...")
 
         val trailing = HoloCanvasEngine.stripWakePhrase(matchedText)
         triggerScreenWakeAndLaunch(trailing)
-        return true
     }
 
     private fun triggerScreenWakeAndLaunch(trailingCommand: String) {
@@ -560,11 +611,23 @@ class JarvisWakeWordService : Service() {
             "ok jarvis",
             "jarvis",
             "jarvish",
+            "jarbis",
+            "jarvez",
+            "charvis",
             "হে জার্ভিস",
+            "হে জারভিস",
             "হ্যালো জার্ভিস",
+            "হ্যালো জারভিস",
             "হাই জার্ভিস",
+            "হাই জারভিস",
             "ওহে জার্ভিস",
-            "জার্ভিস"
+            "ওহে জারভিস",
+            "জার্ভিস",
+            "জারভিস",
+            "জারবিস",
+            "জার্বেস",
+            "জারভেস",
+            "জার্ভেস"
         )
 
         fun isWakePhraseMatch(raw: String): Boolean {

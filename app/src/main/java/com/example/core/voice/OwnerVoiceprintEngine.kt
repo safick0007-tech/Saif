@@ -556,17 +556,17 @@ object OwnerVoiceprintEngine {
         // Weighted biometric similarity
         val combinedScore = (timbreScore * 0.52f + pitchScore * 0.32f + centroidScore * 0.16f).coerceIn(0f, 1f)
 
-        // Empirically calibrated strictness curve for real-time 320-480ms onset bursts:
-        // 0.25 -> 0.515, 0.55 (default) -> 0.581, 0.85 -> 0.647, 1.0 -> 0.680
-        val baseThreshold = 0.46f + (strictness.coerceIn(0f, 1f) * 0.22f)
-        // Short single-word calls ("Jarvis", "হ্যালো") have slightly higher single-vowel variance than 3s enrollment
-        val shortUtteranceGrace = if (pcm16k.size <= 7_680) 0.035f else 0f
+        // Empirically calibrated strictness curve for real-time voice commands & Live Soul:
+        // 0.25 -> 0.475, 0.55 (default) -> 0.541, 0.85 -> 0.607, 1.0 -> 0.640
+        val baseThreshold = 0.42f + (strictness.coerceIn(0f, 1f) * 0.22f)
+        // Short commands (<= 1.0s, e.g. "Jarvis", "ব্যাক যাও", "ইউটিউব খোলো") have higher vowel variance than 3s enrollment
+        val shortUtteranceGrace = if (pcm16k.size <= 16_000) 0.055f else 0f
         // When external YouTube/media is genuinely playing out the phone speaker, raise threshold + enforce close-mic proximity
-        val mediaBoost = if (isExternalMediaPlaying) 0.075f else 0f
-        val effectiveThreshold = (baseThreshold - shortUtteranceGrace + mediaBoost).coerceIn(0.46f, 0.80f)
-        val proximityPass = !isExternalMediaPlaying || extracted.meanRms >= max(0.020f, profile.meanRms * 0.35f)
+        val mediaBoost = if (isExternalMediaPlaying) 0.085f else 0f
+        val effectiveThreshold = (baseThreshold - shortUtteranceGrace + mediaBoost).coerceIn(0.40f, 0.78f)
+        val proximityPass = !isExternalMediaPlaying || extracted.meanRms >= max(0.018f, profile.meanRms * 0.30f)
 
-        val matched = combinedScore >= effectiveThreshold && pitchScore >= 0.16f && proximityPass
+        val matched = combinedScore >= effectiveThreshold && pitchScore >= 0.14f && proximityPass
         Log.d(
             VP_TAG,
             "verify: matched=$matched score=${"%.2f".format(combinedScore)} thr=${"%.2f".format(effectiveThreshold)} " +

@@ -93,6 +93,27 @@ internal class DirectGeminiLiveSession private constructor(
         runCatching { webSocket.send(payload) }
     }
 
+    /**
+     * Streams a live upright front-camera RAM JPEG frame into the active Gemini Multimodal Live
+     * session so both Girlfriend Mode and JARVIS literally see the user's face & expression live!
+     */
+    fun sendImageFrameJpeg(jpegBytes: ByteArray): Boolean {
+        if (closed.get() || jpegBytes.isEmpty()) return false
+        val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
+        val payload = JSONObject().put(
+            "realtimeInput",
+            JSONObject().put(
+                "mediaChunks",
+                JSONArray().put(
+                    JSONObject()
+                        .put("mimeType", "image/jpeg")
+                        .put("data", b64)
+                )
+            )
+        ).toString()
+        return runCatching { webSocket.send(payload) }.getOrDefault(false)
+    }
+
     fun sendTextTurn(prompt: String) {
         if (closed.get() || prompt.isBlank()) return
         val payload = JSONObject().put(

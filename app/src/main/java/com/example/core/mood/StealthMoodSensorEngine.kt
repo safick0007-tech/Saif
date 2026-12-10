@@ -274,6 +274,23 @@ class StealthMoodSensorEngine(private val context: Context) {
     }
 
     /**
+     * Returns a fresh temporary copy of the latest upright front-camera RAM JPEG frame (or null if
+     * Mood Sensor live preview is OFF or stale) so Live Soul & Chat models can see the user live.
+     */
+    fun peekLatestLiveJpegCopy(maxAgeMs: Long = 5_500L): ByteArray? {
+        if (!isLivePreviewActive) return null
+        return synchronized(liveFrameLock) {
+            val ageMs = System.currentTimeMillis() - latestLiveFaceSeenAtMs
+            val jpeg = latestLiveJpegInRam
+            if (jpeg != null && jpeg.isNotEmpty() && ageMs <= maxAgeMs) {
+                jpeg.copyOf()
+            } else {
+                null
+            }
+        }
+    }
+
+    /**
      * Immediately unbinds Preview + ImageAnalysis use cases and cancels any in-flight capture.
      * Safe to invoke from any thread (e.g. ON_PAUSE, phone call start, screen lock, Vision Camera).
      */

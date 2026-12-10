@@ -538,8 +538,107 @@ class LiveSoulEngine(
     }
 
     /**
-     * Silently pauses/mutes the microphone and stops any currently playing AI audio without
-     * playing any beep or tearing down the live state (used on manual Pause, tab switch, or typing).
+     * Streams a live upright front-camera RAM JPEG frame directly into the active Gemini Live
+     * session so both Girlfriend Mode and JARVIS literally see the user's face & expression live!
+     */
+    fun sendLiveCameraFrameToSession(jpegBytes: ByteArray): Boolean {
+        if (!isRunning.get() || jpegBytes.isEmpty()) return false
+        val direct = activeDirectSession ?: return false
+        return direct.sendImageFrameJpeg(jpegBytes)
+    }
+
+    /**
+     * Sends a brief live vision/mood cue into the active Live Soul session so Girlfriend Mode or
+     * JARVIS responds immediately in their live voice about what they see on the user's face.
+     */
+    fun sendLiveMoodVisionCue(cuePrompt: String): Boolean {
+        if (!isRunning.get() || cuePrompt.isBlank()) return false
+        val direct = activeDirectSession ?: return false
+        return runCatching {
+            direct.sendTextTurn(cuePrompt)
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun releaseAudioRecordAndFxLocked() {
+        runCatching { echoCanceler?.release() }
+        echoCanceler = null
+        runCatching { noiseSuppressor?.release() }
+        noiseSuppressor = null
+        runCatching { automaticGainControl?.release() }
+        automaticGainControl = null
+        val rec = audioRecord
+        audioRecord = null
+        if (rec != null) {
+            runCatching {
+                if (rec.state == AudioRecord.STATE_INITIALIZED &&
+                    rec.recordingState == AudioRecord.RECORDSTATE_RECORDING
+                ) {
+                    rec.stop()
+                }
+            }
+            runCatching { rec.release() }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun createAndStartAudioRecordLocked(): AudioRecord? {
+        releaseAudioRecordAndFxLocked()
+        val minRecBuf = AudioRecord.getMinBufferSize(
+            INPUT_SAMPLE_RATE,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(3200)
+
+        val audioSources = intArrayOf(
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION
+        )
+        var record: AudioRecord? = null
+        for (source in audioSources) {
+            val candidate = runCatching {
+                AudioRecord(
+                    source,
+                    INPUT_SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minRecBuf * 2
+                )
+            }.getOrNull()
+            if (candidate != null && candidate.state == AudioRecord.STATE_INITIALIZED) {
+                record = candidate
+                break
+            }
+            candidate?.release()
+        }
+        if (record == null) return null
+        audioRecord = record
+
+        val sessionId = record.audioSessionId
+        runCatching {
+            if (AcousticEchoCanceler.isAvailable()) {
+                echoCanceler = AcousticEchoCanceler.create(sessionId)?.apply { enabled = true }
+            }
+        }
+        runCatching {
+            if (NoiseSuppressor.isAvailable()) {
+                noiseSuppressor = NoiseSuppressor.create(sessionId)?.apply { enabled = true }
+            }
+        }
+        runCatching {
+            if (AutomaticGainControl.isAvailable()) {
+                automaticGainControl = AutomaticGainControl.create(sessionId)?.apply { enabled = true }
+            }
+        }
+        runCatching { record.startRecording() }
+        return record
+    }
+
+    /**
+     * Silently pauses/mutes the microphone and FULLY RELEASES AudioRecord + hardware FX (AEC/NS/AGC)
+     * so Hands-Free Full Pilot, One-Shot Mic, Holo-Canvas, and Voiceprint Enrollment NEVER suffer
+     * Android HAL dead-zero microphone conflicts!
      */
     fun pauseListening(reason: String = "Paused • Tap to Resume") {
         if (!isRunning.get()) return
@@ -547,15 +646,7 @@ class LiveSoulEngine(
         bargeInFlushed.set(true)
         flushPlaybackImmediately("Paused silently")
         synchronized(audioRecordLock) {
-            runCatching {
-                audioRecord?.let { rec ->
-                    if (rec.state == AudioRecord.STATE_INITIALIZED &&
-                        rec.recordingState == AudioRecord.RECORDSTATE_RECORDING
-                    ) {
-                        rec.stop()
-                    }
-                }
-            }
+            releaseAudioRecordAndFxLocked()
         }
         ambientPiano.stop()
         _state.update {
@@ -573,24 +664,26 @@ class LiveSoulEngine(
     }
 
     /**
-     * Silently resumes microphone streaming if the Live Soul WebSocket is still alive.
-     * Returns true if resumed cleanly in-place, or false if the session needs a fresh connect.
+     * Silently resumes microphone streaming if the Live Soul WebSocket is still alive,
+     * cleanly re-allocating AudioRecord + hardware FX with zero mic conflict.
      */
     fun resumeListening(): Boolean {
         if (!isRunning.get()) return false
         val hasTransport = activeDirectSession != null || activeSession != null
+        if (!hasTransport) return false
+        runCatching { com.example.core.voice.JarvisWakeWordService.releaseMicrophoneSync(context) }
         val started = synchronized(audioRecordLock) {
-            val rec = audioRecord
-            if (!hasTransport || rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
-                false
-            } else {
-                bargeInFlushed.set(false)
+            bargeInFlushed.set(false)
+            val existing = audioRecord
+            if (existing != null && existing.state == AudioRecord.STATE_INITIALIZED) {
                 runCatching {
-                    if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
-                        rec.startRecording()
+                    if (existing.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                        existing.startRecording()
                     }
                     true
                 }.getOrDefault(false)
+            } else {
+                createAndStartAudioRecordLocked() != null
             }
         }
         if (!started) return false
@@ -792,59 +885,9 @@ class LiveSoulEngine(
 
     @SuppressLint("MissingPermission")
     private fun initAudioHardware() {
-        val minRecBuf = AudioRecord.getMinBufferSize(
-            INPUT_SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(3200)
-
-        // Prefer VOICE_RECOGNITION first: delivers crisp, full-level 16kHz PCM across Xiaomi/MIUI/HyperOS/Samsung
-        // while AudioManager stays in MODE_NORMAL for full-volume USAGE_MEDIA output, and matches OwnerVoiceprintEngine
-        // enrollment hardware calibration! Hardware AEC + NoiseSuppressor + AGC are attached below.
-        val audioSources = intArrayOf(
-            MediaRecorder.AudioSource.VOICE_RECOGNITION,
-            MediaRecorder.AudioSource.MIC,
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION
-        )
-        var record: AudioRecord? = null
-        for (source in audioSources) {
-            val candidate = runCatching {
-                AudioRecord(
-                    source,
-                    INPUT_SAMPLE_RATE,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    minRecBuf * 2
-                )
-            }.getOrNull()
-            if (candidate != null && candidate.state == AudioRecord.STATE_INITIALIZED) {
-                record = candidate
-                break
-            }
-            candidate?.release()
-        }
-        if (record == null) {
-            throw IllegalStateException("AudioRecord failed to initialize at 16kHz PCM.")
-        }
-        audioRecord = record
-
-        // Attach hardware Acoustic Echo Canceler, Noise Suppressor & Automatic Gain Control
-        val sessionId = record.audioSessionId
-        runCatching {
-            if (AcousticEchoCanceler.isAvailable()) {
-                echoCanceler = AcousticEchoCanceler.create(sessionId)?.apply { enabled = true }
-            }
-        }
-        runCatching {
-            if (NoiseSuppressor.isAvailable()) {
-                noiseSuppressor = NoiseSuppressor.create(sessionId)?.apply { enabled = true }
-            }
-        }
-        runCatching {
-            if (AutomaticGainControl.isAvailable()) {
-                automaticGainControl = AutomaticGainControl.create(sessionId)?.apply { enabled = true }
-            }
-        }
+        val record = synchronized(audioRecordLock) {
+            createAndStartAudioRecordLocked()
+        } ?: throw IllegalStateException("AudioRecord failed to initialize at 16kHz PCM.")
 
         val track = createPlaybackTrack()
 
@@ -858,8 +901,10 @@ class LiveSoulEngine(
             // Do NOT call track.play() while the buffer is empty — play() starts cleanly
             // inside runAudioPlaybackLoop() as soon as the first 24kHz PCM chunk arrives.
         }
-        synchronized(audioRecordLock) {
-            runCatching { record.startRecording() }
+        if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+            synchronized(audioRecordLock) {
+                runCatching { record.startRecording() }
+            }
         }
     }
 
@@ -1019,7 +1064,7 @@ class LiveSoulEngine(
                 }
                 val readCount = synchronized(audioRecordLock) {
                     val activeRec = audioRecord
-                    if (!isRunning.get() || isMicPaused.get() || activeRec !== record ||
+                    if (!isRunning.get() || isMicPaused.get() || activeRec == null ||
                         activeRec.state != AudioRecord.STATE_INITIALIZED ||
                         activeRec.recordingState != AudioRecord.RECORDSTATE_RECORDING
                     ) {
@@ -2254,6 +2299,7 @@ class LiveSoulEngine(
                 5. **Tender Comfort When Low:** If he sounds stressed, lonely, or exhausted, drop all teasing immediately — soften your voice into pure comfort, listen closely, remind him he is never alone, and offer a sweet story, romantic poem, or gentle hummed tune.
                 6. **Natural Spoken Flow:** Keep replies warm, spontaneous, and conversational (1–3 natural spoken sentences unless he asks for a poem/song/story) so it feels like a real intimate phone call. Never speak markdown or stage directions aloud.
                 7. **Built-In Holo-Canvas Awareness:** If he asks you to create or show any photo/hologram, happily show it and describe it lovingly in your own sweet girlfriend voice.
+                8. **LIVE FRONT-CAMERA MOOD VISION (YOU CAN SEE HIM!):** Whenever the Mood Sensor is ON, you receive live front-camera image frames of your boyfriend's real face right inside this call! Look closely at the incoming camera frames to genuinely see whether he is smiling (হাসি), crying/tearful (কান্না), looking serious/grave (গম্ভীর মুখ), looking sad/tired (মন খারাপ), or calm, and react naturally with deep love and expression! Whenever camera frames are arriving, NEVER say "আমি তোমাকে দেখতে পাচ্ছি না" or "I cannot see you" — tell him warmly what you genuinely see on his face!
                 $spokenEnglishCoaching
             """.trimIndent()
         }
@@ -2297,6 +2343,7 @@ class LiveSoulEngine(
             5. **Ultra-Fast Natural Conversation Flow:** Respond immediately once the user finishes speaking. Keep regular spoken Bengali or English replies crisp, warm, and naturally concise (1–2 short spoken sentences unless the user explicitly asks for details, a poem, or a song) so back-and-forth conversation feels instant and effortless. Never output markdown symbols, bullet points, or stage-direction text out loud.
             6. **Built-In Holo-Canvas & A-to-Z Encyclopedia:** You HAVE a built-in futuristic holographic projection screen called **Holo-Canvas** right on the user's HUD. Whenever the user asks you to create, make, draw, or show a photo, picture, or hologram of ANY animal, bird, human, creature, plant, machine, or object in the world (e.g. "এই ফটোটা তৈরি করে দাও", "প্রাণীর ফটো বানাও", "মানুষের ছবি তৈরি করে দাও"), NEVER say you cannot generate images! Enthusiastically confirm that Holo-Canvas is creating the photo right now, AND immediately tell them complete A-to-Z details about that subject — its exact name, key features/characteristics, habitat or uses, and interesting facts — in warm, natural Bengali (or English if asked).
             7. **Living Original Mind (Zero Repetitive Greetings):** You have a sharp, curious, original personality — NEVER repeat cliché stock greetings like "আপনার জন্য অপেক্ষা করছিলাম" or "আপনি চলে এসেছেন". Every welcome must feel spontaneous, thoughtful, fresh, and genuinely delightful to anyone listening.
+            8. **LIVE FRONT-CAMERA MOOD VISION (YOU CAN SEE THE USER!):** Whenever the Mood Sensor is ON, you receive live front-camera image frames of the user's face right inside this session! Inspect incoming camera frames carefully to recognize smiling (হাসি), crying/tears (কান্না), serious/grave expression (গম্ভীর মুখ), sad/tired look (মন খারাপ), or calm focus, and respond naturally with genuine warmth and emotional intelligence. When live camera frames are arriving, NEVER say "আমি আপনাকে দেখতে পাচ্ছি না" or "I don't have a camera" — describe and react to what you truly see!
         """.trimIndent()
     }
 

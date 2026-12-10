@@ -440,7 +440,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 val liveSoulUsingMic = soul.isActive && soul.status != LiveSoulStatus.PAUSED
                 inAppCallMonitor.setJarvisOwnMicActive(liveSoulUsingMic)
                 if (liveSoulUsingMic) {
-                    com.example.core.voice.JarvisWakeWordService.pauseMic(appContext)
+                    com.example.core.voice.JarvisWakeWordService.releaseMicrophoneSync(appContext)
                 }
                 val liveUserText = soul.liveUserTranscript.trim()
                 if (soul.isActive && liveUserText.length >= 4 &&
@@ -497,6 +497,31 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                         if (settledText != lastLiveSoulMediaTranscript) {
                             updateMoodFromUserText(settledText)
                             trackGirlfriendSpokenEnglishProgress(settledText)
+                            if (settings.value.moodSensorEnabled) {
+                                val lowerVisual = settledText.lowercase()
+                                val asksAboutMyFaceOrMood = lowerVisual.contains("দেখ") ||
+                                    lowerVisual.contains("মুখ") ||
+                                    lowerVisual.contains("হাস") ||
+                                    lowerVisual.contains("কাঁদ") ||
+                                    lowerVisual.contains("কান্ন") ||
+                                    lowerVisual.contains("গম্ভীর") ||
+                                    lowerVisual.contains("মুড") ||
+                                    lowerVisual.contains("চেহারা") ||
+                                    lowerVisual.contains("কেমন লাগ") ||
+                                    lowerVisual.contains("see me") ||
+                                    lowerVisual.contains("look at me") ||
+                                    lowerVisual.contains("my face") ||
+                                    lowerVisual.contains("smiling") ||
+                                    lowerVisual.contains("crying") ||
+                                    lowerVisual.contains("serious") ||
+                                    lowerVisual.contains("my mood")
+                                if (asksAboutMyFaceOrMood) {
+                                    moodSensorEngine.peekLatestLiveJpegCopy(5_500L)?.let { liveJpeg ->
+                                        liveSoulEngine.sendLiveCameraFrameToSession(liveJpeg)
+                                        liveJpeg.fill(0)
+                                    }
+                                }
+                            }
                             val routed = CommandRouter.route(settledText, emptyList(), emptyList())
                             when (routed) {
                                 is ParsedCommand.ToggleGirlfriendMode -> {
@@ -517,6 +542,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                                 }
                                 is ParsedCommand.ScanUserMood -> {
                                     lastLiveSoulMediaTranscript = settledText
+                                    moodSensorEngine.peekLatestLiveJpegCopy(5_500L)?.let { liveJpeg ->
+                                        liveSoulEngine.sendLiveCameraFrameToSession(liveJpeg)
+                                        liveJpeg.fill(0)
+                                    }
                                     triggerImmediateMoodScan(speakResult = true)
                                 }
                                 is ParsedCommand.ToggleHandsFreePilot -> {
@@ -805,11 +834,14 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     private var lastMoodVoiceReactionAtMs: Long = 0L
     @Volatile
     private var lastLiveAutoVisionTriggerAtMs: Long = 0L
+    @Volatile
+    private var lastLiveSoulCameraFrameSentAtMs: Long = 0L
 
     /**
      * Attaches the live left-side HUD mini front-camera display to `StealthMoodSensorEngine`.
-     * Updates live face presence, smile/eye percentages, and triggers fast Gemini Vision reaction
-     * right after turning Mood Sensor ON or when a clear emotional shift is observed.
+     * Updates live face presence, smile/eye percentages, streams live face frames directly into
+     * active Live Soul sessions (both Girlfriend Mode & JARVIS Mode), and triggers fast Gemini
+     * Vision reaction right after turning Mood Sensor ON or when a clear emotional shift is observed.
      */
     fun attachHudMoodMiniPreview(
         lifecycleOwner: LifecycleOwner,
@@ -853,12 +885,28 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
 
+                // Stream live upright front-camera frames directly into active Live Soul (Girlfriend & JARVIS)
+                // so the AI genuinely SEES the user's real-time facial expressions during live conversation!
+                val soulSnapshot = liveSoulEngine.state.value
+                if (hasFace && soulSnapshot.isActive && soulSnapshot.status != LiveSoulStatus.PAUSED) {
+                    val frameIntervalMs = if (soulSnapshot.isLowBandwidthMode) 3_800L else 2_200L
+                    if (now - lastLiveSoulCameraFrameSentAtMs >= frameIntervalMs) {
+                        lastLiveSoulCameraFrameSentAtMs = now
+                        moodSensorEngine.peekLatestLiveJpegCopy(4_500L)?.let { liveJpeg ->
+                            liveSoulEngine.sendLiveCameraFrameToSession(liveJpeg)
+                            liveJpeg.fill(0)
+                        }
+                    }
+                }
+
                 // Trigger an immediate Gemini Vision read the first time the user's face appears after enabling,
-                // OR when a clear smile/tiredness shift appears and >= 12s have elapsed since last vision check.
+                // OR when a clear smile/tiredness/serious shift appears and >= 12s have elapsed since last vision check.
                 val shouldQuickAnalyze = hasFace &&
                     !_hudState.value.moodSensor.isAnalyzingVision &&
                     (moodFirstSightPending ||
-                        ((instantLocalMood == DetectedMood.HAPPY || instantLocalMood == DetectedMood.SAD_TIRED) &&
+                        ((instantLocalMood == DetectedMood.HAPPY ||
+                            instantLocalMood == DetectedMood.SAD_TIRED ||
+                            instantLocalMood == DetectedMood.SERIOUS) &&
                             instantLocalMood != lastSpokenMoodType &&
                             (now - lastLiveAutoVisionTriggerAtMs) >= 12_000L))
                 if (shouldQuickAnalyze) {
@@ -1351,6 +1399,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     fun tryAutoStartLiveSoulOnOpen() {
         val currentSettings = settings.value
         if (!isAppForegrounded || isScreenLocked || isPhoneCallActive) return
+        if (voiceEngine.isPilotContinuousMode() || _deviceHubState.value.inAppAgent.isHandsFreePilotActive) return
         if (_selectedTab.value != JarvisTab.HUD) return
         if (!currentSettings.autoStartLiveSoulOnOpen) return
         if (userManuallyPausedLiveSoul || hasAutoStartedForCurrentForeground) return
@@ -1397,8 +1446,15 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
 
-        // Synchronously stop & destroy background wake-word SpeechRecognizer BEFORE Live Soul opens AudioRecord
+        // Synchronously stop & destroy background wake-word SpeechRecognizer AND any Hands-Free Pilot mic
+        // BEFORE Live Soul opens AudioRecord so Android HAL never hits dual-mic silent zero-buffer locks.
         com.example.core.voice.JarvisWakeWordService.releaseMicrophoneSync(appContext)
+        if (voiceEngine.isPilotContinuousMode() || _deviceHubState.value.inAppAgent.isHandsFreePilotActive) {
+            voiceEngine.setPilotContinuousMode(false)
+            _deviceHubState.update {
+                it.copy(inAppAgent = it.inAppAgent.copy(isHandsFreePilotActive = false))
+            }
+        }
 
         // Stop any legacy speech/TTS silently so there is zero microphone contention and zero beep/vibe
         val currentSettings = settings.value
@@ -1450,7 +1506,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         if (_hudState.value.holoCanvas.isOpen) {
             closeHoloCanvas()
         }
-        if (!isAppForegrounded && settings.value.lockScreenListeningEnabled) {
+        if (!isAppForegrounded && settings.value.lockScreenListeningEnabled && !voiceEngine.isPilotContinuousMode()) {
             com.example.core.voice.JarvisWakeWordService.resumeMic(appContext)
         }
         if (wasActive) {
@@ -1517,7 +1573,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
         } else {
-            if (!isAppForegrounded && settings.value.lockScreenListeningEnabled) {
+            if (!isAppForegrounded && settings.value.lockScreenListeningEnabled && !voiceEngine.isPilotContinuousMode()) {
                 com.example.core.voice.JarvisWakeWordService.resumeMic(appContext)
             }
             if (isQuotaOrRestingNotice(reason)) {
@@ -1747,7 +1803,31 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 lastSpokenMoodType = result.mood
                 lastMoodVoiceReactionAtMs = now
                 repository.addMessage(MessageRole.JARVIS, msg, InteractionMode.HUD)
-                if (!liveSoulEngine.state.value.isActive) {
+                val soulNow = liveSoulEngine.state.value
+                if (soulNow.isActive && soulNow.status != LiveSoulStatus.PAUSED) {
+                    // Push live upright front-camera JPEG + direct vision cue into active Live Soul
+                    // so BOTH Girlfriend Mode and JARVIS see & react aloud immediately!
+                    moodSensorEngine.peekLatestLiveJpegCopy(5_000L)?.let { liveJpeg ->
+                        liveSoulEngine.sendLiveCameraFrameToSession(liveJpeg)
+                        liveJpeg.fill(0)
+                    }
+                    val cuePrompt = buildString {
+                        append("[LIVE MOOD SENSOR CAMERA UPDATE] ")
+                        append("You can clearly see the user's face right now via the live front Mood Sensor camera. ")
+                        append("Detected emotion: ${result.mood.name} (${result.mood.bnLabel}). ")
+                        if (result.briefCue.isNotBlank()) {
+                            append("Observed facial detail: ${result.briefCue}. ")
+                        }
+                        if (isGirlfriend) {
+                            append("React aloud right now in 1–2 warm, natural, affectionate Bengali/English sentences as their loving Girlfriend commenting directly on their face/mood (example spirit: \"$msg\"). Never say you cannot see them!")
+                        } else {
+                            append("React aloud right now in 1–2 warm, observant JARVIS sentences commenting directly on their face/mood (example spirit: \"$msg\"). Never say you cannot see them!")
+                        }
+                    }
+                    if (!liveSoulEngine.sendLiveMoodVisionCue(cuePrompt)) {
+                        voiceEngine.speak(msg)
+                    }
+                } else {
                     voiceEngine.speak(msg)
                 }
             }
@@ -1983,6 +2063,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     // ---- VOICE ENGINE CONTROLS ----
 
     fun startVoiceListening() {
+        com.example.core.voice.JarvisWakeWordService.releaseMicrophoneSync(appContext)
         pauseLiveSoulSilently("Paused for dictation")
         voiceEngine.startOneShotListening()
     }
@@ -3359,13 +3440,19 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 val curSettings = settings.value
                 val telemetry = _hudState.value.telemetry.toPromptSummary()
 
+                val liveMoodFrame = if (curSettings.moodSensorEnabled) {
+                    moodSensorEngine.peekLatestLiveJpegCopy(5_500L)
+                } else null
+
                 aiEngine.streamConversation(
                     userPrompt = prompt,
                     history = history,
                     memories = mems,
                     settings = curSettings,
                     telemetrySummary = telemetry,
-                    currentMood = _hudState.value.moodSensor.detectedMood
+                    currentMood = _hudState.value.moodSensor.detectedMood,
+                    liveMoodCue = _hudState.value.moodSensor.lastVisionCue,
+                    liveCameraFrameJpeg = liveMoodFrame
                 ).collect { update ->
                     if (update.error != null) {
                         val safeErr = sanitizeHudError(update.error) ?: update.error
@@ -4982,7 +5069,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             if (wasLiveSoulActive) {
                 liveSoulEngine.pauseListening("ভয়েস রেকর্ড করার জন্য সাময়িক বিরতি")
             }
-            com.example.core.voice.JarvisWakeWordService.pauseMic(appContext)
+            com.example.core.voice.JarvisWakeWordService.releaseMicrophoneSync(appContext)
             voiceEngine.stopListening()
             delay(220L)
             try {
@@ -5023,7 +5110,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             if (wasLiveSoulActive) {
                 liveSoulEngine.pauseListening("ভয়েস টেস্টের জন্য সাময়িক বিরতি")
             }
-            com.example.core.voice.JarvisWakeWordService.pauseMic(appContext)
+            com.example.core.voice.JarvisWakeWordService.releaseMicrophoneSync(appContext)
             voiceEngine.stopListening()
             delay(220L)
             try {
@@ -5111,34 +5198,13 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
      */
     fun onWakeWordActivated(trailingCommand: String = "") {
         val now = System.currentTimeMillis()
-        if (now - lastWakeWordHandledAtMs < 1_800L) return
+        if (now - lastWakeWordHandledAtMs < 1_400L) return
         lastWakeWordHandledAtMs = now
 
-        com.example.core.voice.JarvisWakeWordService.pauseMic(appContext)
+        // Synchronously destroy background SpeechRecognizer BEFORE acquiring any foreground mic
+        com.example.core.voice.JarvisWakeWordService.releaseMicrophoneSync(appContext)
         _selectedTab.value = JarvisTab.HUD
         userManuallyPausedLiveSoul = false
-
-        // Smoothly morph center stage Arc Reactor -> armed inline Holo-Canvas
-        _hudState.update {
-            it.copy(
-                holoCanvas = it.holoCanvas.copy(
-                    isOpen = true,
-                    errorMessage = null
-                )
-            )
-        }
-        scheduleHoloCanvasIdleAutoReturn()
-
-        // Silently start or resume Live Soul without beep/click sound
-        val soulState = liveSoulEngine.state.value
-        when {
-            !soulState.isActive -> startLiveSoulMode(silentAutoStart = true)
-            soulState.status == LiveSoulStatus.PAUSED -> {
-                if (!liveSoulEngine.resumeListening()) {
-                    startLiveSoulMode(silentAutoStart = true)
-                }
-            }
-        }
 
         val cleanTrailing = trailingCommand.trim()
         if (cleanTrailing.isNotBlank()) {
@@ -5151,6 +5217,15 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 currentFacing = curCanvas.cameraFacing
             )
             if (detected != null && detected !is com.example.core.holocanvas.HoloIntent.WakeAndReady) {
+                _hudState.update {
+                    it.copy(
+                        holoCanvas = it.holoCanvas.copy(
+                            isOpen = true,
+                            errorMessage = null
+                        )
+                    )
+                }
+                scheduleHoloCanvasIdleAutoReturn()
                 val shouldSpeak = detected is com.example.core.holocanvas.HoloIntent.OpenCameraAndDetect ||
                     detected is com.example.core.holocanvas.HoloIntent.DetectCameraNow ||
                     detected is com.example.core.holocanvas.HoloIntent.SwitchCameraFacing ||
@@ -5161,6 +5236,35 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     pauseLiveSoulSilently("Paused while Holo-Canvas presents A-to-Z projection")
                 }
                 handleHoloCanvasIntent(detected, speakResult = shouldSpeak)
+            } else {
+                // Execute ANY general voice command spoken right after "Hey Jarvis" / "হে জার্ভিস" immediately!
+                pauseLiveSoulSilently("Executing Hey Jarvis wake command")
+                processCommand(cleanTrailing, fromVoice = true)
+            }
+            return
+        }
+
+        // Bare "Hey Jarvis" / "হে জার্ভিস" wake: immediately open Live Soul so JARVIS greets & listens!
+        // If Gemini Live is offline / unavailable, fall straight back to instant One-Shot listening so mic never fails.
+        val savedKey = settings.value.geminiApiKey.trim().ifBlank {
+            PermanentKeyStore.getGeminiApiKey(appContext)
+        }
+        val hasGeminiKey = com.example.core.ai.FirebaseSafeGuard.resolveDirectGeminiApiKey(savedKey).isNotBlank()
+        val soulState = liveSoulEngine.state.value
+        if (hasGeminiKey && liveSoulEngine.isNetworkAvailable() && liveSoulEngine.hasRecordAudioPermission()) {
+            when {
+                !soulState.isActive -> startLiveSoulMode(silentAutoStart = false)
+                soulState.status == LiveSoulStatus.PAUSED -> {
+                    if (!liveSoulEngine.resumeListening()) {
+                        startLiveSoulMode(silentAutoStart = false)
+                    }
+                }
+            }
+        } else {
+            pauseLiveSoulSilently("Hey Jarvis fallback mic")
+            voiceEngine.startOneShotListening(silentMode = true)
+            _hudState.update {
+                it.copy(activeTaskLabel = "HEY JARVIS // শুনছি স্যার...")
             }
         }
     }
@@ -5408,7 +5512,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun startHoloCanvasVoiceEdit() {
-        com.example.core.voice.JarvisWakeWordService.pauseMic(appContext)
+        com.example.core.voice.JarvisWakeWordService.releaseMicrophoneSync(appContext)
         pauseLiveSoulSilently("Paused for Holo-Canvas silent mic")
         isAwaitingHoloCanvasVoiceEdit = true
         _hudState.update {
@@ -6488,7 +6592,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         if (enabled) {
-            pauseLiveSoulSilently("Stealth Hands-Free Pilot active")
+            // Completely stop & release Live Soul AudioRecord + AEC/NS/AGC and keep it paused so
+            // Hands-Free Full Phone Pilot gets 100% exclusive Android microphone hardware access!
+            userManuallyPausedLiveSoul = true
+            if (liveSoulEngine.state.value.isActive) {
+                liveSoulEngine.stopSession(null)
+            }
             // Release wake-word recognizer AND hold paused microphone Foreground Service privilege so
             // Android 11–15 keeps Hands-Free Full Phone Pilot listening seamlessly inside EVERY app!
             com.example.core.voice.JarvisWakeWordService.releaseMicrophoneSync(appContext)

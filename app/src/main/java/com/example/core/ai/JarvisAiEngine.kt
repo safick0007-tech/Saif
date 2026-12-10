@@ -325,7 +325,9 @@ class JarvisAiEngine {
         memories: List<MemoryEntryEntity>,
         telemetrySummary: String,
         userPrompt: String = "",
-        currentMood: DetectedMood = DetectedMood.STANDBY
+        currentMood: DetectedMood = DetectedMood.STANDBY,
+        liveMoodCue: String = "",
+        hasLiveVisionFrame: Boolean = false
     ): String {
         val langInstruction = when (settings.languageMode) {
             "BN" -> "Reply naturally in Bengali (বাংলা)."
@@ -334,11 +336,19 @@ class JarvisAiEngine {
         }
         val userName = settings.userDisplayName.ifBlank { "Sir" }
         val personality = AssistantPersonality.fromId(settings.assistantPersonality)
+        val cueSuffix = if (liveMoodCue.isNotBlank()) " ($liveMoodCue)" else ""
+        val visionNote = if (hasLiveVisionFrame) {
+            " LIVE FRONT-CAMERA IMAGE ATTACHED: You can DIRECTLY SEE the user's face right now — inspect their real facial expression (smile/crying/serious/sad/calm) in the photo and react genuinely. NEVER claim you cannot see them!"
+        } else {
+            ""
+        }
         val moodHint = when (currentMood) {
-            DetectedMood.SAD_TIRED -> "Live Mood Sensor: User currently looks sad, stressed, or tired — be extra gentle, comforting, and supportive."
-            DetectedMood.HAPPY -> "Live Mood Sensor: User is smiling and happy — match their cheerful energy warmly!"
-            DetectedMood.NEUTRAL_CALM -> "Live Mood Sensor: User is calm and focused."
-            else -> ""
+            DetectedMood.CRYING -> "Live Mood Sensor: User is visibly crying, tearful, or deeply hurt right now$cueSuffix — comfort them immediately with deep tenderness!$visionNote"
+            DetectedMood.SAD_TIRED -> "Live Mood Sensor: User currently looks sad, stressed, or tired$cueSuffix — be extra gentle, comforting, and supportive.$visionNote"
+            DetectedMood.SERIOUS -> "Live Mood Sensor: User has a serious, grave, or deeply focused face (গম্ভীর মুখ)$cueSuffix — acknowledge it warmly.$visionNote"
+            DetectedMood.HAPPY -> "Live Mood Sensor: User is smiling and happy$cueSuffix — match their cheerful energy warmly!$visionNote"
+            DetectedMood.NEUTRAL_CALM -> "Live Mood Sensor: User is clearly visible, calm, and relaxed$cueSuffix.$visionNote"
+            else -> visionNote.trim()
         }
 
         // Dedicated living human Girlfriend heart & mind (ZERO meta-talk, ZERO "Sir/স্যার", real emotions + loving Spoken English!)
@@ -464,15 +474,96 @@ class JarvisAiEngine {
         return explicitSearchKeywords.any { q.contains(it) }
     }
 
+    private fun isVisualSelfOrMoodQuestion(userPrompt: String): Boolean {
+        val q = userPrompt.lowercase()
+        val cues = listOf(
+            "দেখতে পাচ্ছ", "দেখছ", "দেখো তো", "আমার মুখ", "আমাকে দেখ", "কেমন লাগছে",
+            "হাসছি", "কাঁদছি", "গম্ভীর", "মন খারাপ", "মুড কেমন", "চোখ", "মুখটা",
+            "জামা", "শার্ট", "চুল", "কী পরেছি", "দেখতে কেমন",
+            "can you see me", "do you see me", "look at me", "my face", "how do i look",
+            "am i smiling", "am i crying", "my mood", "my expression", "what am i wearing"
+        )
+        return cues.any { q.contains(it) }
+    }
+
     fun streamConversation(
         userPrompt: String,
         history: List<ChatMessageEntity>,
         memories: List<MemoryEntryEntity>,
         settings: AssistantSettings,
         telemetrySummary: String,
-        currentMood: DetectedMood = DetectedMood.STANDBY
+        currentMood: DetectedMood = DetectedMood.STANDBY,
+        liveMoodCue: String = "",
+        liveCameraFrameJpeg: ByteArray? = null
     ): Flow<AiStreamUpdate> = flow {
-        val systemPrompt = buildSystemPrompt(settings, memories, telemetrySummary, userPrompt, currentMood)
+        val directKey = resolveDirectGeminiKey(settings)
+        val wantsLiveVision = liveCameraFrameJpeg != null &&
+            liveCameraFrameJpeg.isNotEmpty() &&
+            directKey.isNotBlank() &&
+            (isVisualSelfOrMoodQuestion(userPrompt) ||
+                (settings.moodSensorEnabled && GroqChatClient.parseApiKeys(settings.groqApiKeys.trim().ifBlank { runtimeGroqApiKeys.get().trim() }).isEmpty()))
+
+        val systemPrompt = buildSystemPrompt(
+            settings = settings,
+            memories = memories,
+            telemetrySummary = telemetrySummary,
+            userPrompt = userPrompt,
+            currentMood = currentMood,
+            liveMoodCue = liveMoodCue,
+            hasLiveVisionFrame = wantsLiveVision
+        )
+
+        // LIVE MOOD SENSOR MULTIMODAL VISION FAST-PATH:
+        // When Mood Sensor is ON and the user asks about their face/mood/smile/crying/look, send the
+        // live upright front-camera RAM JPEG directly to Gemini Vision so BOTH Girlfriend Mode and
+        // JARVIS literally SEE the user and respond with genuine emotion!
+        if (wantsLiveVision && liveCameraFrameJpeg != null) {
+            var liveBmp: Bitmap? = null
+            try {
+                liveBmp = BitmapFactory.decodeByteArray(liveCameraFrameJpeg, 0, liveCameraFrameJpeg.size)
+                if (liveBmp != null) {
+                    val recentContext = history.takeLast(4).joinToString("\n") {
+                        "${it.role}: ${it.content.take(180)}"
+                    }
+                    val visionPrompt = buildString {
+                        append(systemPrompt)
+                        append("\n\n")
+                        if (recentContext.isNotBlank()) {
+                            append("Recent conversation:\n")
+                            append(recentContext)
+                            append("\n\n")
+                        }
+                        append("User message (looking at the attached live front-camera image of the user right now): ")
+                        append(userPrompt)
+                    }
+                    _transientStatus.value = null
+                    val res = withTimeout(AI_TIMEOUT_MS) {
+                        directGeminiClient.generateContent(
+                            apiKey = directKey,
+                            model = "gemini-2.5-flash",
+                            prompt = visionPrompt,
+                            bitmaps = listOf(liveBmp),
+                            enableGoogleSearch = false,
+                            temperature = 0.65f,
+                            onStatusUpdate = { status -> _transientStatus.value = status },
+                            skipDebounce = true,
+                            fastChatMode = true
+                        )
+                    }
+                    emit(AiStreamUpdate(partialText = res.text, isFinal = true, citations = res.citations))
+                    return@flow
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Live mood camera vision chat fallback to text path: ${e.message}")
+            } finally {
+                runCatching { liveBmp?.recycle() }
+                liveCameraFrameJpeg.fill(0)
+            }
+        } else {
+            liveCameraFrameJpeg?.fill(0)
+        }
 
         // Optional custom OpenAI provider path only if explicitly configured by user in Settings
         if (settings.llmProvider == "OPENAI_CUSTOM" && settings.openAiApiKey.isNotBlank()) {
@@ -498,7 +589,6 @@ class JarvisAiEngine {
         // with a strict 6-second timeout. If Groq times out, fails, or hits rate limit, IMMEDIATELY fall back to Gemini.
         val effectiveGroqKeysRaw = settings.groqApiKeys.trim().ifBlank { runtimeGroqApiKeys.get().trim() }
         val groqKeys = GroqChatClient.parseApiKeys(effectiveGroqKeysRaw)
-        val directKey = resolveDirectGeminiKey(settings)
         var groqFailureReason: String? = null
 
         if (groqKeys.isNotEmpty()) {

@@ -41,6 +41,9 @@ private const val SAMPLE_RATE_HZ = 16_000
 private const val FFT_SIZE = 512
 private const val NUM_MEL_BANDS = 20
 private const val REQUIRED_ENROLLMENT_SAMPLES = 3
+// Gentle ~80Hz high-pass alpha: cuts wind gusts, fan rumble, and DC offset while keeping
+// 100% of male (85-160Hz) and female (165-300Hz) fundamental vocal pitch intact.
+private const val WIND_HP_ALPHA = 0.968f
 
 /**
  * Persisted biometric vocal signature of the phone's owner (100% on-device, zero cloud upload).
@@ -159,27 +162,20 @@ object OwnerVoiceprintEngine {
     }
 
     /**
-     * Detects in real time whether YouTube, Spotify, Reels, Video Player, or any other media app
+     * Detects in real time whether YouTube, Spotify, Reels, Video Player, or any other EXTERNAL media app
      * is currently playing audio out of the phone's built-in loudspeaker (which would bleed into the mic).
      *
+     * @param ownActiveMediaPlayers Number of active USAGE_MEDIA players belonging to THIS app (e.g., Live Soul
+     *   AudioTrack or Ambient Piano) so JARVIS never mistakes its own voice/music for external YouTube media!
      * Returns `false` if audio is routed to Bluetooth/wired headphones (no speaker bleed into mic!).
      */
-    fun isExternalMediaPlayingOnPhoneSpeaker(context: Context): Boolean {
+    fun isExternalMediaPlayingOnPhoneSpeaker(
+        context: Context,
+        ownActiveMediaPlayers: Int = 0
+    ): Boolean {
         return try {
             val am = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
                 ?: return false
-
-            var mediaActive = am.isMusicActive
-            if (!mediaActive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val configs = runCatching { am.activePlaybackConfigurations }.getOrDefault(emptyList())
-                mediaActive = configs.any { cfg ->
-                    val usage = cfg.audioAttributes.usage
-                    usage == AudioAttributes.USAGE_MEDIA ||
-                        usage == AudioAttributes.USAGE_GAME ||
-                        usage == AudioAttributes.USAGE_UNKNOWN
-                }
-            }
-            if (!mediaActive) return false
 
             // If user is wearing headphones / Bluetooth headset, YouTube sound is in their ears, not speaker bleed!
             val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
@@ -190,7 +186,25 @@ object OwnerVoiceprintEngine {
                     dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
                     dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET
             }
-            !headsetConnected
+            if (headsetConnected) return false
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val configs = runCatching { am.activePlaybackConfigurations }.getOrDefault(emptyList())
+                val activeMediaCount = configs.count { cfg ->
+                    val usage = cfg.audioAttributes.usage
+                    usage == AudioAttributes.USAGE_MEDIA ||
+                        usage == AudioAttributes.USAGE_GAME ||
+                        usage == AudioAttributes.USAGE_UNKNOWN
+                }
+                if (ownActiveMediaPlayers > 0) {
+                    // Only treat as external YouTube/media when MORE media players are active than our own app's!
+                    return activeMediaCount > ownActiveMediaPlayers
+                }
+                return activeMediaCount > 0 || am.isMusicActive
+            }
+
+            if (ownActiveMediaPlayers > 0) return false
+            am.isMusicActive
         } catch (_: Throwable) {
             false
         }
@@ -379,7 +393,8 @@ object OwnerVoiceprintEngine {
         pcmBytes: ByteArray,
         context: Context? = null,
         strictness: Float = 0.55f,
-        isExternalMediaPlaying: Boolean = false
+        isExternalMediaPlaying: Boolean = false,
+        alreadyHighPassFiltered: Boolean = false
     ): SpeakerVerificationResult {
         val sampleCount = pcmBytes.size / 2
         if (sampleCount < FFT_SIZE) {
@@ -406,7 +421,8 @@ object OwnerVoiceprintEngine {
             pcm16k = shorts,
             profile = profile,
             strictness = strictness,
-            isExternalMediaPlaying = isExternalMediaPlaying
+            isExternalMediaPlaying = isExternalMediaPlaying,
+            alreadyHighPassFiltered = alreadyHighPassFiltered
         )
     }
 
@@ -417,7 +433,8 @@ object OwnerVoiceprintEngine {
      */
     fun isGenuineHumanSpeechFrame(
         pcmBytes: ByteArray,
-        isExternalMediaPlaying: Boolean = false
+        isExternalMediaPlaying: Boolean = false,
+        alreadyHighPassFiltered: Boolean = false
     ): Boolean {
         val n = pcmBytes.size / 2
         if (n < FFT_SIZE) return false
@@ -429,29 +446,33 @@ object OwnerVoiceprintEngine {
             val lo = pcmBytes[i * 2].toInt() and 0xFF
             val hi = pcmBytes[i * 2 + 1].toInt()
             val x = ((hi shl 8) or lo) / 32768f
-            // 1st-order ~140Hz high-pass filter cuts wind gusts & fan rumble dramatically
-            val y = 0.945f * (prevY + x - prevX)
-            prevX = x
-            prevY = y
+            val y = if (alreadyHighPassFiltered) {
+                x
+            } else {
+                val hp = WIND_HP_ALPHA * (prevY + x - prevX)
+                prevX = x
+                prevY = hp
+                hp
+            }
             filtered[i] = y
             energySum += (y * y).toDouble()
         }
         val rms = sqrt(energySum / n).toFloat()
-        if (rms < if (isExternalMediaPlaying) 0.028f else 0.008f) return false
+        if (rms < if (isExternalMediaPlaying) 0.020f else 0.005f) return false
 
         val analysis = analyzeSingleFrame(filtered, 0)
-        // Human speech has strong periodic pitch (75-380Hz), clear harmonicity, and moderate ZCR
-        val minHarmonicity = if (isExternalMediaPlaying) 0.36f else 0.24f
-        val maxFlatness = if (isExternalMediaPlaying) 0.42f else 0.56f
+        // Human speech has clear periodic pitch (68-410Hz), harmonicity, and non-noise spectral flatness
+        val minHarmonicity = if (isExternalMediaPlaying) 0.28f else 0.16f
+        val maxFlatness = if (isExternalMediaPlaying) 0.50f else 0.66f
         return analysis.harmonicity >= minHarmonicity &&
             analysis.spectralFlatness <= maxFlatness &&
-            analysis.pitchHz in 72f..390f &&
-            analysis.zcr in 0.015f..0.34f
+            analysis.pitchHz in 68f..410f &&
+            analysis.zcr in 0.008f..0.38f
     }
 
     /**
-     * Applies a fast in-place ~135Hz wind/rumble high-pass filter to 16kHz PCM16 little-endian audio
-     * so wind, fan noise, and handling thumps are stripped before voice analysis or streaming.
+     * Applies a fast in-place ~80Hz wind/rumble high-pass filter to 16kHz PCM16 little-endian audio
+     * so wind, fan rumble, and handling thumps are stripped while preserving male & female F0 voice pitch.
      */
     fun applyWindCutHighPassInPlace(pcmBytes: ByteArray): ByteArray {
         val n = pcmBytes.size / 2
@@ -462,7 +483,7 @@ object OwnerVoiceprintEngine {
             val lo = pcmBytes[i * 2].toInt() and 0xFF
             val hi = pcmBytes[i * 2 + 1].toInt()
             val x = ((hi shl 8) or lo).toFloat()
-            val y = 0.945f * (prevY + x - prevX)
+            val y = WIND_HP_ALPHA * (prevY + x - prevX)
             prevX = x
             prevY = y
             val clamped = y.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
@@ -476,9 +497,10 @@ object OwnerVoiceprintEngine {
         pcm16k: ShortArray,
         profile: OwnerVoiceprintProfile?,
         strictness: Float = 0.55f,
-        isExternalMediaPlaying: Boolean = false
+        isExternalMediaPlaying: Boolean = false,
+        alreadyHighPassFiltered: Boolean = false
     ): SpeakerVerificationResult {
-        val extracted = extractVoiceSample(pcm16k)
+        val extracted = extractVoiceSample(pcm16k, alreadyHighPassFiltered = alreadyHighPassFiltered)
         if (extracted == null || extracted.voicedFrames < 2) {
             return SpeakerVerificationResult(
                 isOwner = false,
@@ -493,7 +515,7 @@ object OwnerVoiceprintEngine {
 
         // If no owner voiceprint is enrolled yet, fall back to human-speech + close-mic media check
         if (profile == null) {
-            val passesMediaProximity = !isExternalMediaPlaying || extracted.meanRms >= 0.042f
+            val passesMediaProximity = !isExternalMediaPlaying || extracted.meanRms >= 0.036f
             return SpeakerVerificationResult(
                 isOwner = passesMediaProximity,
                 isHumanVoice = true,
@@ -509,25 +531,49 @@ object OwnerVoiceprintEngine {
         val rawCos = cosineSimilarity(extracted.embedding, profile.melEmbedding)
         val timbreScore = ((rawCos + 1f) * 0.5f).coerceIn(0f, 1f)
 
-        // 2. Fundamental Pitch F0 compatibility (instantly separates male vs female / child / YouTube voices!)
-        val pitchDiff = abs(extracted.meanPitchHz - profile.meanPitchHz)
-        val allowedPitchSpread = max(34f, profile.pitchToleranceHz * 2.2f)
-        val pitchScore = exp(-((pitchDiff / allowedPitchSpread).toDouble().pow(2.0))).toFloat().coerceIn(0f, 1f)
-
-        // 3. Spectral Centroid closeness (vocal tract resonance brightness)
+        // 2. Spectral Centroid closeness (vocal tract resonance brightness)
         val centroidDiff = abs(extracted.meanCentroidHz - profile.meanCentroidHz)
-        val centroidScore = exp(-((centroidDiff / 780.0).pow(2.0))).toFloat().coerceIn(0f, 1f)
+        val centroidScore = exp(-((centroidDiff / 860.0).pow(2.0))).toFloat().coerceIn(0f, 1f)
+
+        // 3. Fundamental Pitch F0 compatibility (separates male vs female / child / YouTube voices)
+        val pitchDiff = abs(extracted.meanPitchHz - profile.meanPitchHz)
+        val allowedPitchSpread = max(42f, profile.pitchToleranceHz * 2.4f)
+        val directPitchScore = exp(-((pitchDiff / allowedPitchSpread).toDouble().pow(2.0))).toFloat().coerceIn(0f, 1f)
+        // Guard against legacy profiles enrolled when autocorrelation had a 2x harmonic bias:
+        // ONLY allow octave recovery when vocal timbre & spectral centroid already match strongly!
+        val pitchScore = if (directPitchScore < 0.35f && timbreScore >= 0.72f && centroidScore >= 0.62f) {
+            val halfDiff = min(
+                abs(extracted.meanPitchHz * 2f - profile.meanPitchHz),
+                abs(extracted.meanPitchHz - profile.meanPitchHz * 2f)
+            )
+            val octaveScore = (exp(-((halfDiff / (allowedPitchSpread * 1.4f)).toDouble().pow(2.0))).toFloat() * 0.72f)
+                .coerceIn(0f, 0.72f)
+            max(directPitchScore, octaveScore)
+        } else {
+            directPitchScore
+        }
 
         // Weighted biometric similarity
-        val combinedScore = (timbreScore * 0.58f + pitchScore * 0.28f + centroidScore * 0.14f).coerceIn(0f, 1f)
+        val combinedScore = (timbreScore * 0.52f + pitchScore * 0.32f + centroidScore * 0.16f).coerceIn(0f, 1f)
 
-        // Strictness threshold: 0.0 -> 0.67, 0.5 -> 0.74, 1.0 -> 0.82
-        val baseThreshold = 0.67f + (strictness.coerceIn(0f, 1f) * 0.15f)
-        // When YouTube / media is actively playing on phone speaker, enforce higher certainty + proximity check
-        val effectiveThreshold = if (isExternalMediaPlaying) (baseThreshold + 0.055f).coerceAtMost(0.89f) else baseThreshold
-        val proximityPass = !isExternalMediaPlaying || extracted.meanRms >= max(0.025f, profile.meanRms * 0.42f)
+        // Empirically calibrated strictness curve for real-time 320-480ms onset bursts:
+        // 0.25 -> 0.515, 0.55 (default) -> 0.581, 0.85 -> 0.647, 1.0 -> 0.680
+        val baseThreshold = 0.46f + (strictness.coerceIn(0f, 1f) * 0.22f)
+        // Short single-word calls ("Jarvis", "হ্যালো") have slightly higher single-vowel variance than 3s enrollment
+        val shortUtteranceGrace = if (pcm16k.size <= 7_680) 0.035f else 0f
+        // When external YouTube/media is genuinely playing out the phone speaker, raise threshold + enforce close-mic proximity
+        val mediaBoost = if (isExternalMediaPlaying) 0.075f else 0f
+        val effectiveThreshold = (baseThreshold - shortUtteranceGrace + mediaBoost).coerceIn(0.46f, 0.80f)
+        val proximityPass = !isExternalMediaPlaying || extracted.meanRms >= max(0.020f, profile.meanRms * 0.35f)
 
-        val matched = combinedScore >= effectiveThreshold && pitchScore >= 0.26f && proximityPass
+        val matched = combinedScore >= effectiveThreshold && pitchScore >= 0.16f && proximityPass
+        Log.d(
+            VP_TAG,
+            "verify: matched=$matched score=${"%.2f".format(combinedScore)} thr=${"%.2f".format(effectiveThreshold)} " +
+                "timbre=${"%.2f".format(timbreScore)} pitch=${"%.2f".format(pitchScore)} " +
+                "f0=${"%.0f".format(extracted.meanPitchHz)}/${"%.0f".format(profile.meanPitchHz)}Hz " +
+                "rms=${"%.3f".format(extracted.meanRms)} frames=${extracted.voicedFrames} extMedia=$isExternalMediaPlaying"
+        )
         return SpeakerVerificationResult(
             isOwner = matched,
             isHumanVoice = true,
@@ -538,7 +584,7 @@ object OwnerVoiceprintEngine {
             reason = when {
                 matched -> "Owner voiceprint verified"
                 !proximityPass -> "Distant / phone speaker audio ignored"
-                pitchScore < 0.26f -> "Different speaker pitch rejected"
+                pitchScore < 0.16f -> "Different speaker pitch rejected"
                 else -> "Non-owner voice rejected"
             }
         )
@@ -555,10 +601,11 @@ object OwnerVoiceprintEngine {
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(3200)
 
+        // Prefer VOICE_RECOGNITION first so enrollment matches Live Soul & Pilot hardware gain across MIUI/HyperOS/Samsung!
         val sources = intArrayOf(
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
             MediaRecorder.AudioSource.VOICE_RECOGNITION,
-            MediaRecorder.AudioSource.MIC
+            MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION
         )
         var rec: AudioRecord? = null
         for (src in sources) {
@@ -637,51 +684,71 @@ object OwnerVoiceprintEngine {
         val rms: Float
     )
 
-    private fun extractVoiceSample(pcm16k: ShortArray): ExtractedVoiceSample? {
+    private fun extractVoiceSample(
+        pcm16k: ShortArray,
+        alreadyHighPassFiltered: Boolean = false
+    ): ExtractedVoiceSample? {
         val n = pcm16k.size
         if (n < FFT_SIZE) return null
 
-        // Apply ~140Hz wind/rumble high-pass filter across entire buffer
+        // Apply gentle ~80Hz wind/rumble high-pass ONCE (never double-filter!)
         val filtered = FloatArray(n)
         var prevX = 0f
         var prevY = 0f
         for (i in 0 until n) {
             val x = pcm16k[i] / 32768f
-            val y = 0.945f * (prevY + x - prevX)
-            prevX = x
-            prevY = y
+            val y = if (alreadyHighPassFiltered) {
+                x
+            } else {
+                val hp = WIND_HP_ALPHA * (prevY + x - prevX)
+                prevX = x
+                prevY = hp
+                hp
+            }
             filtered[i] = y
         }
 
         val hop = FFT_SIZE / 2 // 256 samples = 16ms hop
-        val sumMel = FloatArray(NUM_MEL_BANDS)
-        val pitches = mutableListOf<Float>()
-        var centroidSum = 0f
-        var rmsSum = 0f
-        var voicedCount = 0
-
+        val allFrames = ArrayList<FrameFeatures>((n / hop).coerceAtLeast(4))
         var offset = 0
         while (offset + FFT_SIZE <= n) {
-            val f = analyzeSingleFrame(filtered, offset)
-            // Keep ONLY clean, genuinely voiced human speech frames (rejects silence, wind, music, hiss)
-            if (f.rms >= 0.011f &&
-                f.harmonicity >= 0.28f &&
-                f.spectralFlatness <= 0.52f &&
-                f.pitchHz in 75f..380f &&
-                f.zcr in 0.015f..0.32f
-            ) {
-                for (b in 0 until NUM_MEL_BANDS) {
-                    sumMel[b] += f.melLog[b]
-                }
-                pitches.add(f.pitchHz)
-                centroidSum += f.centroidHz
-                rmsSum += f.rms
-                voicedCount++
-            }
+            allFrames.add(analyzeSingleFrame(filtered, offset))
             offset += hop
         }
 
-        if (voicedCount < 2) return null
+        // Primary pass: clean voiced human speech frames (rejects silence, wind, broadband hiss)
+        var selected = allFrames.filter { f ->
+            f.rms >= 0.006f &&
+                f.harmonicity >= 0.18f &&
+                f.spectralFlatness <= 0.62f &&
+                f.pitchHz in 68f..410f &&
+                f.zcr in 0.008f..0.38f
+        }
+        // Soft-spoken / very short word fallback pass (e.g., quiet "Jarvis" call)
+        if (selected.size < 2) {
+            selected = allFrames.filter { f ->
+                f.rms >= 0.0045f &&
+                    f.harmonicity >= 0.14f &&
+                    f.spectralFlatness <= 0.68f &&
+                    f.pitchHz in 68f..410f &&
+                    f.zcr in 0.006f..0.42f
+            }
+        }
+        if (selected.size < 2) return null
+
+        val sumMel = FloatArray(NUM_MEL_BANDS)
+        val pitches = ArrayList<Float>(selected.size)
+        var centroidSum = 0f
+        var rmsSum = 0f
+        for (f in selected) {
+            for (b in 0 until NUM_MEL_BANDS) {
+                sumMel[b] += f.melLog[b]
+            }
+            pitches.add(f.pitchHz)
+            centroidSum += f.centroidHz
+            rmsSum += f.rms
+        }
+        val voicedCount = selected.size
 
         // Average + Cepstral Mean Normalization (makes embedding volume- & room-invariant!)
         val avgMel = FloatArray(NUM_MEL_BANDS) { sumMel[it] / voicedCount }
@@ -705,7 +772,7 @@ object OwnerVoiceprintEngine {
         val corePitches = pitches.subList(trimStart, trimEnd)
         val meanPitch = corePitches.average().toFloat()
         val pitchVar = corePitches.map { (it - meanPitch) * (it - meanPitch) }.average()
-        val pitchStd = sqrt(pitchVar).toFloat().coerceIn(14f, 65f)
+        val pitchStd = sqrt(pitchVar).toFloat().coerceIn(16f, 65f)
 
         return ExtractedVoiceSample(
             embedding = avgMel,
@@ -734,29 +801,41 @@ object OwnerVoiceprintEngine {
         val rms = sqrt(energy / FFT_SIZE).toFloat()
         val zcr = zeroCrossings.toFloat() / FFT_SIZE.toFloat()
 
-        // Autocorrelation F0 pitch & harmonicity in human vocal range (75Hz..380Hz -> lag 42..213)
-        val minLag = SAMPLE_RATE_HZ / 380 // ~42
-        val maxLag = SAMPLE_RATE_HZ / 75  // ~213
+        // Unbiased normalized autocorrelation F0 pitch & harmonicity in human vocal range (70Hz..400Hz)
+        // Uses a constant window length (winLen = FFT_SIZE - maxLag) for every lag so high-pitch
+        // harmonics NEVER get artificially inflated over male fundamental pitch!
+        val minLag = SAMPLE_RATE_HZ / 400 // 40 samples (400Hz)
+        val maxLag = SAMPLE_RATE_HZ / 70  // 228 samples (70Hz)
+        val winLen = FFT_SIZE - maxLag    // 284 samples constant across ALL lags
         var bestLag = minLag
         var bestCorr = 0f
-        var zeroLagEnergy = 0.0
-        for (i in 0 until FFT_SIZE - maxLag) {
-            val v = samples[offset + i].toDouble()
-            zeroLagEnergy += v * v
+        var energyA = 0.0
+        var idxA = 0
+        while (idxA < winLen) {
+            val v = samples[offset + idxA].toDouble()
+            energyA += v * v
+            idxA += 2
         }
-        val denom = zeroLagEnergy.coerceAtLeast(1e-7)
-        for (lag in minLag..maxLag) {
-            var corr = 0.0
-            val limit = FFT_SIZE - lag
-            var i = 0
-            while (i < limit) {
-                corr += (samples[offset + i] * samples[offset + i + lag]).toDouble()
-                i += 2 // 2x stride gives 2x speed with <1Hz pitch difference
-            }
-            val normCorr = ((corr * 2.0) / denom).toFloat()
-            if (normCorr > bestCorr) {
-                bestCorr = normCorr
-                bestLag = lag
+        if (energyA > 1e-8) {
+            for (lag in minLag..maxLag) {
+                var corr = 0.0
+                var energyB = 0.0
+                var i = 0
+                while (i < winLen) {
+                    val a = samples[offset + i].toDouble()
+                    val b = samples[offset + i + lag].toDouble()
+                    corr += a * b
+                    energyB += b * b
+                    i += 2
+                }
+                val denom = sqrt(energyA * energyB)
+                if (denom > 1e-8) {
+                    val normCorr = (corr / denom).toFloat()
+                    if (normCorr > bestCorr) {
+                        bestCorr = normCorr
+                        bestLag = lag
+                    }
+                }
             }
         }
         val pitchHz = if (bestCorr > 0.12f) SAMPLE_RATE_HZ.toFloat() / bestLag.toFloat() else 0f

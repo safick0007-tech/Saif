@@ -793,21 +793,14 @@ class LiveSoulEngine(
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(3200)
 
-        // When Media Speaker Shield or Owner Voice Lock is active, prefer VOICE_COMMUNICATION first
-        // so Android's hardware Acoustic Echo Canceler (AEC) actively cancels YouTube/phone loudspeaker bleed!
-        val audioSources = if (mediaSpeakerShieldEnabled || ownerVoiceLockEnabled) {
-            intArrayOf(
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                MediaRecorder.AudioSource.MIC
-            )
-        } else {
-            intArrayOf(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                MediaRecorder.AudioSource.MIC
-            )
-        }
+        // Prefer VOICE_RECOGNITION first: delivers crisp, full-level 16kHz PCM across Xiaomi/MIUI/HyperOS/Samsung
+        // while AudioManager stays in MODE_NORMAL for full-volume USAGE_MEDIA output, and matches OwnerVoiceprintEngine
+        // enrollment hardware calibration! Hardware AEC + NoiseSuppressor + AGC are attached below.
+        val audioSources = intArrayOf(
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION
+        )
         var record: AudioRecord? = null
         for (source in audioSources) {
             val candidate = runCatching {
@@ -947,6 +940,7 @@ class LiveSoulEngine(
         val voiceLockOnsetFrames = ArrayList<ByteArray>(5)
         var voiceLockVerifying = false
         var voiceLockRejectedUntilSilence = false
+        var voiceLockRejectedAtMs = 0L
         var rejectedSilenceFrames = 0
         _state.update { if (it.isActive) it.copy(isLowBandwidthMode = lowBandwidthMode) else it }
 
@@ -1046,15 +1040,26 @@ class LiveSoulEngine(
                         _state.update { if (it.isActive) it.copy(isLowBandwidthMode = updatedLowBw) else it }
                     }
                 }
-                // Check every ~550ms whether YouTube/music is playing out the phone's loudspeaker
+                // Check every ~550ms whether an EXTERNAL app (YouTube/Reels/Spotify) is playing out the speaker,
+                // explicitly discounting Live Soul's own AudioTrack & Ambient Piano so JARVIS NEVER self-blocks!
                 if (nowMs - lastMediaCheckMs >= 550L) {
                     lastMediaCheckMs = nowMs
+                    val ownTrackActiveOrRecent = isJarvisPlayingAudio.get() ||
+                        (playbackEndedAtMs.get() > 0L && (nowMs - playbackEndedAtMs.get()) < 3_800L) ||
+                        synchronized(audioTrackLock) {
+                            audioTrack?.playState == AudioTrack.PLAYSTATE_PLAYING
+                        }
+                    val ownMediaCount = (if (ownTrackActiveOrRecent) 1 else 0) +
+                        (if (_state.value.ambientPianoEnabled) 1 else 0)
                     externalMediaOnSpeaker = mediaSpeakerShieldEnabled &&
-                        com.example.core.voice.OwnerVoiceprintEngine.isExternalMediaPlayingOnPhoneSpeaker(context)
+                        com.example.core.voice.OwnerVoiceprintEngine.isExternalMediaPlayingOnPhoneSpeaker(
+                            context = context,
+                            ownActiveMediaPlayers = ownMediaCount
+                        )
                 }
 
                 val chunk = if (readCount == frameBytes.size) frameBytes.copyOf() else frameBytes.copyOf(readCount)
-                // Strip wind gusts & fan rumble (<135Hz) in-place before RMS & speaker verification
+                // Strip wind gusts & fan rumble (<80Hz) ONCE in-place (preserving male & female F0 pitch)
                 com.example.core.voice.OwnerVoiceprintEngine.applyWindCutHighPassInPlace(chunk)
                 val rawRms = computeRawPcm16Rms(chunk)
                 val visualRms = (rawRms * 5.0f).coerceIn(0f, 1f)
@@ -1068,6 +1073,7 @@ class LiveSoulEngine(
                     userSpeakingTurnActive = false
                     voiceLockVerifying = false
                     voiceLockRejectedUntilSilence = false
+                    voiceLockRejectedAtMs = 0L
                     rejectedSilenceFrames = 0
                     voiceLockOnsetFrames.clear()
                     consecutiveSpeechFrames = 0
@@ -1078,7 +1084,11 @@ class LiveSoulEngine(
                     // Require strong, unmistakable close human speech over speaker playback to barge in
                     val bargeThreshold = maxOf(if (externalMediaOnSpeaker) 0.28f else 0.24f, manualGate * 2.2f)
                     if (rawRms > bargeThreshold &&
-                        com.example.core.voice.OwnerVoiceprintEngine.isGenuineHumanSpeechFrame(chunk, externalMediaOnSpeaker)
+                        com.example.core.voice.OwnerVoiceprintEngine.isGenuineHumanSpeechFrame(
+                            pcmBytes = chunk,
+                            isExternalMediaPlaying = externalMediaOnSpeaker,
+                            alreadyHighPassFiltered = true
+                        )
                     ) {
                         sustainedBargeInFrames++
                         if (sustainedBargeInFrames >= 4 && bargeInFlushed.compareAndSet(false, true)) {
@@ -1113,46 +1123,61 @@ class LiveSoulEngine(
                     continue
                 }
 
+                val isOwnerVoiceLockActive = ownerVoiceLockEnabled &&
+                    com.example.core.voice.OwnerVoiceprintEngine.hasEnrolledProfile(context)
+
                 // Adaptive speech detector + YouTube/Phone Speaker Media Shield floor boost
                 val dynamicFloorThreshold = (ambientNoiseFloor * 2.0f).coerceIn(0.0065f, 0.068f)
-                val mediaStartFloor = if (externalMediaOnSpeaker) 0.052f else 0f
-                val mediaKeepFloor = if (externalMediaOnSpeaker) 0.032f else 0f
+                val mediaStartFloor = if (externalMediaOnSpeaker) 0.048f else 0f
+                val mediaKeepFloor = if (externalMediaOnSpeaker) 0.028f else 0f
                 val speechStartThreshold = maxOf(manualGate, dynamicFloorThreshold, mediaStartFloor)
-                val speechKeepThreshold = maxOf(manualGate * 0.68f, dynamicFloorThreshold * 0.62f, mediaKeepFloor, 0.005f)
+                val speechKeepThreshold = maxOf(manualGate * 0.65f, dynamicFloorThreshold * 0.60f, mediaKeepFloor, 0.0048f)
 
                 val passesRms = if (userSpeakingTurnActive || voiceLockVerifying) {
                     rawRms >= speechKeepThreshold
                 } else {
                     rawRms >= speechStartThreshold
                 }
-                // Reject wind gusts, fans, and non-vocal YouTube music before starting a turn
-                val isVoiceFrame = if (userSpeakingTurnActive) {
-                    passesRms
-                } else {
-                    passesRms && com.example.core.voice.OwnerVoiceprintEngine.isGenuineHumanSpeechFrame(
-                        pcmBytes = chunk,
-                        isExternalMediaPlaying = externalMediaOnSpeaker
-                    )
+                // During active turn or Owner Voice Lock onset collection, do NOT drop opening unvoiced consonants
+                // ("J"/"জ", "H"/"হ", "S"/"স") frame-by-frame: OwnerVoiceprintEngine runs full harmonicity + pitch + timbre
+                // verification across the full collected onset window! Enforce strict per-frame check when external YouTube is playing.
+                val isVoiceFrame = when {
+                    userSpeakingTurnActive -> passesRms
+                    externalMediaOnSpeaker -> passesRms &&
+                        com.example.core.voice.OwnerVoiceprintEngine.isGenuineHumanSpeechFrame(
+                            pcmBytes = chunk,
+                            isExternalMediaPlaying = true,
+                            alreadyHighPassFiltered = true
+                        )
+                    isOwnerVoiceLockActive -> passesRms
+                    else -> passesRms &&
+                        com.example.core.voice.OwnerVoiceprintEngine.isGenuineHumanSpeechFrame(
+                            pcmBytes = chunk,
+                            isExternalMediaPlaying = false,
+                            alreadyHighPassFiltered = true
+                        )
                 }
 
-                // If a non-owner / YouTube / TV voice was just rejected, ignore it completely until silence returns
+                // If a non-owner / YouTube / TV voice was just rejected, pause briefly until silence returns (max 900ms)
                 if (voiceLockRejectedUntilSilence) {
-                    if (!isVoiceFrame) {
+                    val expiredByTimeout = (nowMs - voiceLockRejectedAtMs) >= 900L
+                    if (!passesRms) {
                         rejectedSilenceFrames++
-                        if (rejectedSilenceFrames >= 3) {
-                            voiceLockRejectedUntilSilence = false
-                            rejectedSilenceFrames = 0
-                        }
                     } else {
                         rejectedSilenceFrames = 0
                     }
-                    _state.update {
-                        if (isMicPaused.get()) it else it.copy(
-                            inputAmplitude = 0f,
-                            isUserVoiceDetected = false
-                        )
+                    if (expiredByTimeout || rejectedSilenceFrames >= 2) {
+                        voiceLockRejectedUntilSilence = false
+                        rejectedSilenceFrames = 0
+                    } else {
+                        _state.update {
+                            if (isMicPaused.get()) it else it.copy(
+                                inputAmplitude = 0f,
+                                isUserVoiceDetected = false
+                            )
+                        }
+                        continue
                     }
-                    continue
                 }
 
                 if (isVoiceFrame) {
@@ -1162,7 +1187,7 @@ class LiveSoulEngine(
                     consecutiveSpeechFrames = 0
                     // Track ambient room noise floor ONLY during genuinely quiet non-speech frames
                     if (!userSpeakingTurnActive && !voiceLockVerifying) {
-                        ambientNoiseFloor = (ambientNoiseFloor * 0.93f + rawRms * 0.07f).coerceIn(0.0025f, 0.034f)
+                        ambientNoiseFloor = (ambientNoiseFloor * 0.93f + rawRms * 0.07f).coerceIn(0.0025f, 0.032f)
                     }
                 }
 
@@ -1172,15 +1197,12 @@ class LiveSoulEngine(
                     preRollQueue.addLast(chunk)
                 }
 
-                val isOwnerVoiceLockActive = ownerVoiceLockEnabled &&
-                    com.example.core.voice.OwnerVoiceprintEngine.hasEnrolledProfile(context)
-
-                // Onset Owner Voiceprint Verification (320ms = 4 frames) before streaming to Gemini Live
+                // Onset Owner Voiceprint Verification (~320-480ms) before streaming to Gemini Live
                 var startedSpeakingNow = false
                 var verifiedOnsetFlush: List<ByteArray>? = null
 
                 if (isOwnerVoiceLockActive && !userSpeakingTurnActive) {
-                    val instantStrongSpeech = isVoiceFrame && rawRms >= speechStartThreshold * 1.12f
+                    val instantStrongSpeech = isVoiceFrame && rawRms >= speechStartThreshold * 1.10f
                     if (!voiceLockVerifying && (instantStrongSpeech || consecutiveSpeechFrames >= 2)) {
                         voiceLockVerifying = true
                         voiceLockOnsetFrames.clear()
@@ -1188,28 +1210,39 @@ class LiveSoulEngine(
                         _state.update {
                             if (it.isActive && !isMicPaused.get()) {
                                 it.copy(
-                                    inputAmplitude = visualRms * 0.5f,
-                                    statusDetail = "ভয়েস লক যাচাই হচ্ছে..."
+                                    inputAmplitude = visualRms * 0.55f,
+                                    statusDetail = "ভয়েস যাচাই হচ্ছে..."
                                 )
                             } else it
                         }
                         continue
                     } else if (voiceLockVerifying) {
-                        if (!passesRms && voiceLockOnsetFrames.size < 3) {
-                            // Brief transient tap/click — abort silently
+                        val endedEarly = !passesRms
+                        if (endedEarly && voiceLockOnsetFrames.size < 2) {
+                            // Single 80ms tap/click — abort silently
                             voiceLockVerifying = false
                             voiceLockOnsetFrames.clear()
                             continue
                         }
-                        voiceLockOnsetFrames.add(chunk)
-                        if (voiceLockOnsetFrames.size < 4) {
+                        if (!endedEarly) {
+                            voiceLockOnsetFrames.add(chunk)
+                        }
+                        // Wait for 4 frames (~320ms) OR verify immediately if a crisp short call ("জার্ভিস"/"হ্যালো") just finished!
+                        if (!endedEarly && voiceLockOnsetFrames.size < 4) {
                             continue
                         }
-                        // Concatenate ~320ms onset frames and verify against enrolled Owner Voiceprint
-                        val totalBytes = voiceLockOnsetFrames.sumOf { it.size }
+
+                        // Include up to 2 pre-roll frames in verification so opening vowels/syllables are analyzed cleanly
+                        val preRollList = preRollQueue.toList()
+                        val verifyPreRoll = if (preRollList.size > 2) preRollList.takeLast(2) else preRollList
+                        val verifyFrames = ArrayList<ByteArray>(verifyPreRoll.size + voiceLockOnsetFrames.size)
+                        verifyFrames.addAll(verifyPreRoll)
+                        verifyFrames.addAll(voiceLockOnsetFrames)
+
+                        val totalBytes = verifyFrames.sumOf { it.size }
                         val combined = ByteArray(totalBytes)
                         var offset = 0
-                        for (f in voiceLockOnsetFrames) {
+                        for (f in verifyFrames) {
                             System.arraycopy(f, 0, combined, offset, f.size)
                             offset += f.size
                         }
@@ -1217,7 +1250,8 @@ class LiveSoulEngine(
                             pcmBytes = combined,
                             context = context,
                             strictness = ownerVoiceStrictness,
-                            isExternalMediaPlaying = externalMediaOnSpeaker
+                            isExternalMediaPlaying = externalMediaOnSpeaker,
+                            alreadyHighPassFiltered = true
                         )
                         voiceLockVerifying = false
                         if (verification.isOwner) {
@@ -1229,7 +1263,7 @@ class LiveSoulEngine(
                             queueDrainedAtMs = 0L
                             reNudgedThisTurn = false
                             startedSpeakingNow = true
-                            lastUserVoiceAtMs = nowMs
+                            lastUserVoiceAtMs = if (endedEarly) nowMs - 140L else nowMs
                             _state.update {
                                 if (it.isActive && !isMicPaused.get()) {
                                     it.copy(
@@ -1246,9 +1280,11 @@ class LiveSoulEngine(
                             }
                         } else {
                             // Blocked YouTube, TV, wind, or another person's voice!
+                            val pct = (verification.similarity * 100f).toInt().coerceIn(0, 100)
                             voiceLockOnsetFrames.clear()
                             preRollQueue.clear()
                             voiceLockRejectedUntilSilence = true
+                            voiceLockRejectedAtMs = nowMs
                             rejectedSilenceFrames = 0
                             consecutiveSpeechFrames = 0
                             _state.update {
@@ -1257,9 +1293,9 @@ class LiveSoulEngine(
                                         inputAmplitude = 0f,
                                         isUserVoiceDetected = false,
                                         statusDetail = if (externalMediaOnSpeaker) {
-                                            "মিডিয়া শিল্ড: ইউটিউব/স্পিকার আওয়াজ ব্লক হয়েছে"
+                                            "মিডিয়া শিল্ড: ইউটিউব/স্পিকার আওয়াজ ব্লক ($pct%)"
                                         } else {
-                                            "ভয়েস লক: অন্যের/ব্যাকগ্রাউন্ড আওয়াজ ব্লক হয়েছে"
+                                            "ভয়েস লক: অন্যের/ব্যাকগ্রাউন্ড আওয়াজ ব্লক ($pct%)"
                                         }
                                     )
                                 } else it
@@ -1661,33 +1697,60 @@ class LiveSoulEngine(
 
     private suspend fun runAudioPlaybackLoop(outChannel: Channel<ByteArray>) {
         if (synchronized(audioTrackLock) { audioTrack } == null) return
+        var pendingIdleTrackPause = false
         try {
             while (isRunning.get() && engineScope.isActive) {
-                val chunk = if (isJarvisPlayingAudio.get()) {
-                    // Safety watchdog: if server finishes audio without sending turnComplete,
-                    // release speaking state after 1.1s so microphone is NEVER permanently locked!
-                    val next = withTimeoutOrNull(PLAYBACK_IDLE_WATCHDOG_MS) {
-                        outChannel.receiveCatching().getOrNull()
-                    }
-                    if (next == null) {
-                        if (outChannel.isClosedForReceive) break
-                        isJarvisPlayingAudio.set(false)
-                        playbackEndedAtMs.set(System.currentTimeMillis())
-                        ambientPiano.setDucked(false)
-                        _state.update {
-                            if (it.isActive && !isMicPaused.get()) {
-                                it.copy(
-                                    status = LiveSoulStatus.LISTENING,
-                                    outputAmplitude = 0f,
-                                    statusDetail = "LIVE SOUL ACTIVE • LISTENING"
-                                )
-                            } else it
+                val chunk = when {
+                    isJarvisPlayingAudio.get() -> {
+                        // Safety watchdog: if server finishes audio without sending turnComplete,
+                        // release speaking state after 1.1s so microphone is NEVER permanently locked!
+                        val next = withTimeoutOrNull(PLAYBACK_IDLE_WATCHDOG_MS) {
+                            outChannel.receiveCatching().getOrNull()
                         }
-                        continue
+                        if (next == null) {
+                            if (outChannel.isClosedForReceive) break
+                            isJarvisPlayingAudio.set(false)
+                            playbackEndedAtMs.set(System.currentTimeMillis())
+                            pendingIdleTrackPause = true
+                            ambientPiano.setDucked(false)
+                            _state.update {
+                                if (it.isActive && !isMicPaused.get()) {
+                                    it.copy(
+                                        status = LiveSoulStatus.LISTENING,
+                                        outputAmplitude = 0f,
+                                        statusDetail = "LIVE SOUL ACTIVE • LISTENING"
+                                    )
+                                } else it
+                            }
+                            continue
+                        }
+                        next
                     }
-                    next
-                } else {
-                    outChannel.receiveCatching().getOrNull() ?: break
+                    pendingIdleTrackPause -> {
+                        // Allow the 16KB AudioTrack ring buffer (~340ms) to finish draining completely,
+                        // then pause the idle AudioTrack so AudioFlinger releases USAGE_MEDIA cleanly!
+                        val next = withTimeoutOrNull(420L) {
+                            outChannel.receiveCatching().getOrNull()
+                        }
+                        if (next == null) {
+                            if (outChannel.isClosedForReceive) break
+                            pendingIdleTrackPause = false
+                            synchronized(audioTrackLock) {
+                                val t = audioTrack
+                                if (t != null && t.state == AudioTrack.STATE_INITIALIZED &&
+                                    t.playState == AudioTrack.PLAYSTATE_PLAYING
+                                ) {
+                                    runCatching { t.pause() }
+                                }
+                            }
+                            continue
+                        }
+                        pendingIdleTrackPause = false
+                        next
+                    }
+                    else -> {
+                        outChannel.receiveCatching().getOrNull() ?: break
+                    }
                 }
 
                 if (!isRunning.get()) break
@@ -1695,6 +1758,7 @@ class LiveSoulEngine(
                 if (chunk === END_OF_TURN_MARKER) {
                     isJarvisPlayingAudio.set(false)
                     playbackEndedAtMs.set(System.currentTimeMillis())
+                    pendingIdleTrackPause = true
                     ambientPiano.setDucked(false)
                     voiceDsp.reset()
                     _state.update {
@@ -1715,6 +1779,7 @@ class LiveSoulEngine(
                 }
                 if (bargeInFlushed.get() || isMicPaused.get()) continue
 
+                pendingIdleTrackPause = false
                 isJarvisPlayingAudio.set(true)
                 ambientPiano.setDucked(true)
 

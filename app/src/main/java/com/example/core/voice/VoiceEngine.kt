@@ -336,10 +336,11 @@ class VoiceEngine(
                 AudioFormat.ENCODING_PCM_16BIT
             ).coerceAtLeast(3_200)
 
+            // Prefer VOICE_RECOGNITION first so Pilot matches OwnerVoiceprintEngine & Live Soul hardware gain
             val sources = intArrayOf(
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
                 MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                MediaRecorder.AudioSource.MIC
+                MediaRecorder.AudioSource.MIC,
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION
             )
             var recorder: AudioRecord? = null
             for (src in sources) {
@@ -419,8 +420,12 @@ class VoiceEngine(
                     val nowMs = System.currentTimeMillis()
                     if (nowMs - lastMediaCheckMs >= 600L) {
                         lastMediaCheckMs = nowMs
+                        val ownMedia = if (_voiceState.value == VoiceState.SPEAKING) 1 else 0
                         mediaOnSpeaker = currentSettings.mediaSpeakerShieldEnabled &&
-                            OwnerVoiceprintEngine.isExternalMediaPlayingOnPhoneSpeaker(context)
+                            OwnerVoiceprintEngine.isExternalMediaPlayingOnPhoneSpeaker(
+                                context = context,
+                                ownActiveMediaPlayers = ownMedia
+                            )
                     }
 
                     val chunk = if (read == frameBytes.size) frameBytes.copyOf() else frameBytes.copyOf(read)
@@ -433,18 +438,26 @@ class VoiceEngine(
                     }
 
                     val triggerFloor = if (mediaOnSpeaker) {
-                        maxOf(ambientFloor * 2.5f, 0.055f)
+                        maxOf(ambientFloor * 2.4f, 0.048f)
                     } else {
-                        maxOf(ambientFloor * 2.2f, 0.015f, currentSettings.liveSoulNoiseGateThreshold)
+                        maxOf(ambientFloor * 2.1f, 0.013f, currentSettings.liveSoulNoiseGateThreshold)
                     }
 
-                    val isHumanSpeech = rms >= triggerFloor &&
-                        OwnerVoiceprintEngine.isGenuineHumanSpeechFrame(chunk, mediaOnSpeaker)
+                    val hasEnrolled = OwnerVoiceprintEngine.hasEnrolledProfile(context)
+                    val lockActive = currentSettings.ownerVoiceLockEnabled && hasEnrolled
+                    val isHumanSpeech = if (!mediaOnSpeaker && lockActive) {
+                        rms >= triggerFloor
+                    } else {
+                        rms >= triggerFloor &&
+                            OwnerVoiceprintEngine.isGenuineHumanSpeechFrame(
+                                pcmBytes = chunk,
+                                isExternalMediaPlaying = mediaOnSpeaker,
+                                alreadyHighPassFiltered = true
+                            )
+                    }
 
                     if (isHumanSpeech) {
                         onsetFrames.add(chunk)
-                        val hasEnrolled = OwnerVoiceprintEngine.hasEnrolledProfile(context)
-                        val lockActive = currentSettings.ownerVoiceLockEnabled && hasEnrolled
                         val neededFrames = if (lockActive) 4 else 3
                         if (onsetFrames.size >= neededFrames) {
                             val totalBytes = onsetFrames.sumOf { it.size }
@@ -460,7 +473,8 @@ class VoiceEngine(
                                 pcmBytes = combined,
                                 context = context,
                                 strictness = currentSettings.ownerVoiceStrictness,
-                                isExternalMediaPlaying = mediaOnSpeaker
+                                isExternalMediaPlaying = mediaOnSpeaker,
+                                alreadyHighPassFiltered = true
                             )
 
                             val allowedToWake = if (lockActive) {

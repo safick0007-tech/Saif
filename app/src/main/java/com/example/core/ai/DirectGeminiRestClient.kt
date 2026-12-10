@@ -10,6 +10,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -17,6 +18,8 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 private const val REST_TAG = "DirectGeminiRest"
@@ -64,9 +67,11 @@ class DirectGeminiRestClient(
     baseHttpClient: OkHttpClient
 ) {
     private val httpClient: OkHttpClient = baseHttpClient.newBuilder()
-        .connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
-        .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
-        .writeTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+        .connectionPool(ConnectionPool(5, 5, TimeUnit.MINUTES))
+        .connectTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(28, TimeUnit.SECONDS)
+        .writeTimeout(25, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .build()
 
     companion object {
@@ -91,26 +96,71 @@ class DirectGeminiRestClient(
     private val failed404Models = java.util.Collections.synchronizedSet(mutableSetOf<String>())
 
     /**
-     * Single lightweight metadata call (`GET /v1beta/models/{model}`) to verify the Gemini API key
+     * Lightweight metadata verification (`GET /v1beta/models/{model}`) across all pasted Gemini API keys
      * without consuming text-generation tokens or triggering rate limits.
      */
     suspend fun verifyApiKey(
         apiKey: String,
         model: String = DEFAULT_DIRECT_GEMINI_MODEL
     ): GeminiKeyVerificationResult = withContext(Dispatchers.IO) {
-        val cleanKey = apiKey.trim()
-        if (cleanKey.isBlank()) {
-            return@withContext GeminiKeyVerificationResult.Invalid(0, "Please enter a Gemini API key first.")
+        val parsedKeys = GeminiKeyRotator.parseKeys(apiKey)
+        if (parsedKeys.isEmpty()) {
+            return@withContext GeminiKeyVerificationResult.Invalid(0, "Please enter at least one Gemini API key first.")
         }
         val normalizedModel = normalizeModelName(model)
 
-        try {
+        var validCount = 0
+        var lastErrorCode = 0
+        var lastErrorReason = ""
+
+        for (singleKey in parsedKeys) {
+            when (val res = verifySingleKey(singleKey, normalizedModel)) {
+                is GeminiKeyVerificationResult.Valid -> {
+                    validCount++
+                    GeminiKeyRotator.markKeySuccess(singleKey)
+                }
+                is GeminiKeyVerificationResult.Invalid -> {
+                    lastErrorCode = res.httpCode
+                    lastErrorReason = res.reason
+                    if (GeminiKeyRotator.isRotatableHttpCode(res.httpCode)) {
+                        GeminiKeyRotator.markKeyCooldown(singleKey, res.httpCode, res.reason)
+                    }
+                }
+            }
+        }
+
+        if (validCount > 0) {
+            val badge = when {
+                parsedKeys.size > 1 && validCount == parsedKeys.size ->
+                    "Verified — $validCount Gemini Keys Active • Auto-Rotation Ready"
+                parsedKeys.size > 1 ->
+                    "Verified — $validCount/${parsedKeys.size} Gemini Keys Active • Auto-Rotation Ready"
+                else ->
+                    "Verified — Key is valid. Fast Chat, Voice & Live Soul ready"
+            }
+            return@withContext GeminiKeyVerificationResult.Valid(
+                modelName = normalizedModel,
+                badgeText = badge
+            )
+        }
+
+        GeminiKeyVerificationResult.Invalid(
+            httpCode = lastErrorCode,
+            reason = lastErrorReason.ifBlank { "No valid Gemini API keys found." }
+        )
+    }
+
+    private fun verifySingleKey(
+        cleanKey: String,
+        normalizedModel: String
+    ): GeminiKeyVerificationResult {
+        return try {
             val modelUrl = "$GEMINI_REST_BASE/$normalizedModel?key=$cleanKey"
             val req = Request.Builder().url(modelUrl).get().build()
             httpClient.newCall(req).execute().use { resp ->
                 val raw = resp.body?.string().orEmpty()
                 if (resp.isSuccessful) {
-                    return@withContext GeminiKeyVerificationResult.Valid(modelName = normalizedModel)
+                    return GeminiKeyVerificationResult.Valid(modelName = normalizedModel)
                 }
                 if (resp.code == 400 || resp.code == 401 || resp.code == 403) {
                     val msg = extractApiErrorMessage(raw)
@@ -123,9 +173,8 @@ class DirectGeminiRestClient(
                     } else {
                         "HTTP ${resp.code}: $msg"
                     }
-                    return@withContext GeminiKeyVerificationResult.Invalid(resp.code, reason)
+                    return GeminiKeyVerificationResult.Invalid(resp.code, reason)
                 }
-                // If specific model returned 404, verify the key itself via lightweight models list
                 if (resp.code == 404) {
                     val listReq = Request.Builder()
                         .url("$GEMINI_REST_BASE?pageSize=1&key=$cleanKey")
@@ -133,7 +182,7 @@ class DirectGeminiRestClient(
                         .build()
                     httpClient.newCall(listReq).execute().use { listResp ->
                         val listRaw = listResp.body?.string().orEmpty()
-                        return@withContext if (listResp.isSuccessful) {
+                        return if (listResp.isSuccessful) {
                             GeminiKeyVerificationResult.Valid(modelName = normalizedModel)
                         } else {
                             GeminiKeyVerificationResult.Invalid(
@@ -144,7 +193,7 @@ class DirectGeminiRestClient(
                     }
                 }
                 val errMsg = extractApiErrorMessage(raw)
-                return@withContext GeminiKeyVerificationResult.Invalid(resp.code, "HTTP ${resp.code}: $errMsg")
+                GeminiKeyVerificationResult.Invalid(resp.code, "HTTP ${resp.code}: $errMsg")
             }
         } catch (e: CancellationException) {
             throw e
@@ -165,17 +214,11 @@ class DirectGeminiRestClient(
         skipDebounce: Boolean = false,
         fastChatMode: Boolean = false
     ): AiResult = withContext(Dispatchers.IO) {
-        val cleanKey = apiKey.trim()
-        require(cleanKey.isNotBlank()) { "Gemini API key is missing." }
+        require(GeminiKeyRotator.hasAnyConfiguredKeys(apiKey)) { "Gemini API key is missing." }
 
-        val keyHash = cleanKey.hashCode()
-        val requestedNormalized = normalizeModelName(model)
-        val normalizedModel = when {
-            cachedWorkingModelKeyHash == keyHash &&
-                !cachedWorkingModel.isNullOrBlank() &&
-                (fastChatMode || requestedNormalized.lowercase() in failed404Models) -> cachedWorkingModel!!
-            requestedNormalized.lowercase() in failed404Models -> DEFAULT_DIRECT_GEMINI_MODEL
-            else -> requestedNormalized
+        val candidateKeys = GeminiKeyRotator.acquireCandidateOrder(apiKey)
+        if (candidateKeys.isEmpty()) {
+            throw IllegalStateException(GeminiKeyRotator.ALL_KEYS_RESTING_MESSAGE)
         }
 
         // Only apply cooldown for background/automated calls; interactive chat ALWAYS skips debounce!
@@ -208,6 +251,71 @@ class DirectGeminiRestClient(
             }
         }
 
+        var lastException: Exception? = null
+        var hadRotatableKeyFailure = false
+
+        for ((keyIndex, currentKey) in candidateKeys.withIndex()) {
+            val hasNextKey = keyIndex < candidateKeys.lastIndex
+            try {
+                val result = generateContentWithSingleKey(
+                    cleanKey = currentKey,
+                    model = model,
+                    partsArray = partsArray,
+                    enableGoogleSearch = enableGoogleSearch,
+                    responseMimeType = responseMimeType,
+                    temperature = temperature,
+                    onStatusUpdate = onStatusUpdate,
+                    fastChatMode = fastChatMode,
+                    preferRotateOverModelFallbackOn429 = hasNextKey
+                )
+                GeminiKeyRotator.markKeySuccess(currentKey)
+                return@withContext result
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: RateLimitException) {
+                hadRotatableKeyFailure = true
+                GeminiKeyRotator.markKeyCooldown(currentKey, 429, e.message.orEmpty())
+                lastException = e
+                Log.w(REST_TAG, "HTTP 429 on key #${keyIndex + 1} — rotating silently to next Gemini key")
+            } catch (e: KeyForbiddenException) {
+                hadRotatableKeyFailure = true
+                GeminiKeyRotator.markKeyCooldown(currentKey, e.httpCode, e.message.orEmpty())
+                lastException = e
+                Log.w(REST_TAG, "HTTP ${e.httpCode} on key #${keyIndex + 1} — rotating silently to next Gemini key")
+            } catch (e: Exception) {
+                lastException = e
+                if (!hasNextKey) throw e
+                Log.w(REST_TAG, "Request error on key #${keyIndex + 1} (${e.message}) — trying next key")
+            }
+        }
+
+        if (hadRotatableKeyFailure || GeminiKeyRotator.isAllKeysExhausted(apiKey)) {
+            throw IllegalStateException(GeminiKeyRotator.ALL_KEYS_RESTING_MESSAGE)
+        }
+        throw lastException ?: IllegalStateException(GeminiKeyRotator.ALL_KEYS_RESTING_MESSAGE)
+    }
+
+    private suspend fun generateContentWithSingleKey(
+        cleanKey: String,
+        model: String,
+        partsArray: JSONArray,
+        enableGoogleSearch: Boolean,
+        responseMimeType: String?,
+        temperature: Float,
+        onStatusUpdate: ((String) -> Unit)?,
+        fastChatMode: Boolean,
+        preferRotateOverModelFallbackOn429: Boolean
+    ): AiResult {
+        val keyHash = cleanKey.hashCode()
+        val requestedNormalized = normalizeModelName(model)
+        val normalizedModel = when {
+            cachedWorkingModelKeyHash == keyHash &&
+                !cachedWorkingModel.isNullOrBlank() &&
+                (fastChatMode || requestedNormalized.lowercase() in failed404Models) -> cachedWorkingModel!!
+            requestedNormalized.lowercase() in failed404Models -> DEFAULT_DIRECT_GEMINI_MODEL
+            else -> requestedNormalized
+        }
+
         fun rememberWorkingModel(working: String) {
             cachedWorkingModelKeyHash = keyHash
             cachedWorkingModel = working
@@ -224,11 +332,12 @@ class DirectGeminiRestClient(
                 fastChatMode = fastChatMode
             )
             rememberWorkingModel(normalizedModel)
-            return@withContext res
+            return res
         } catch (e: CancellationException) {
             throw e
+        } catch (e: KeyForbiddenException) {
+            throw e
         } catch (serverErr: TransientServerException) {
-            // Instant 0ms failover to healthy fast models first so user never waits 10s
             Log.w(REST_TAG, "HTTP ${serverErr.httpCode} on $normalizedModel — failing over immediately")
             onStatusUpdate?.invoke("SWITCHING SERVER...")
 
@@ -258,20 +367,23 @@ class DirectGeminiRestClient(
                         fastChatMode = fastChatMode
                     )
                     rememberWorkingModel(candidate)
-                    return@withContext res
+                    return res
                 } catch (e: CancellationException) {
                     throw e
+                } catch (e: KeyForbiddenException) {
+                    throw e
+                } catch (e: RateLimitException) {
+                    if (preferRotateOverModelFallbackOn429) throw e
+                    Log.w(REST_TAG, "Fallback model $candidate hit HTTP 429")
                 } catch (e: ModelNotFoundOrUnsupportedException) {
                     failed404Models.add(candidate.lowercase())
                 } catch (e: TransientServerException) {
                     Log.w(REST_TAG, "Fallback model $candidate also busy (HTTP ${e.httpCode})")
-                } catch (e: RateLimitException) {
-                    Log.w(REST_TAG, "Fallback model $candidate hit HTTP 429")
                 }
             }
 
             delay(SERVER_RETRY_DELAY_MS)
-            return@withContext executeWithToolFallback(
+            return executeWithToolFallback(
                 apiKey = cleanKey,
                 modelName = normalizedModel,
                 partsArray = partsArray,
@@ -281,8 +393,13 @@ class DirectGeminiRestClient(
                 fastChatMode = fastChatMode
             )
         } catch (rateLimitErr: RateLimitException) {
-            // Immediate failover to alternate lite/flash quotas with zero multi-second stall
-            Log.w(REST_TAG, "HTTP 429 on $normalizedModel — switching model immediately")
+            // If another saved key is active, rotate IMMEDIATELY to the fresh key on the exact same model!
+            if (preferRotateOverModelFallbackOn429) {
+                throw rateLimitErr
+            }
+
+            // Only if this is the last active key, also try alternate fast lite quotas before resting the key
+            Log.w(REST_TAG, "HTTP 429 on $normalizedModel (last active key) — trying fallback models")
             onStatusUpdate?.invoke("SWITCHING SERVER...")
             lastRequestTimestampMs.set(System.currentTimeMillis())
 
@@ -312,8 +429,10 @@ class DirectGeminiRestClient(
                         fastChatMode = fastChatMode
                     )
                     rememberWorkingModel(candidate)
-                    return@withContext res
+                    return res
                 } catch (e: CancellationException) {
+                    throw e
+                } catch (e: KeyForbiddenException) {
                     throw e
                 } catch (e: ModelNotFoundOrUnsupportedException) {
                     failed404Models.add(candidate.lowercase())
@@ -324,14 +443,11 @@ class DirectGeminiRestClient(
                 }
             }
 
-            throw IllegalStateException(
-                "Gemini ফ্রি-টিয়ার লিমিট সাময়িকভাবে পূর্ণ হয়েছে (HTTP 429)। কিছুক্ষণ পরে চেষ্টা করুন অথবা Live Soul বাটনে কথা বলুন।"
-            )
+            throw rateLimitErr
         } catch (notFoundErr: ModelNotFoundOrUnsupportedException) {
             failed404Models.add(normalizedModel.lowercase())
             onStatusUpdate?.invoke("SWITCHING SERVER...")
 
-            // First try known real production fast models WITHOUT wasting an extra GET /models round-trip
             val immediateFallbacks = listOf(
                 DEFAULT_DIRECT_GEMINI_MODEL,
                 RATE_LIMIT_FALLBACK_MODEL,
@@ -358,20 +474,22 @@ class DirectGeminiRestClient(
                         fastChatMode = fastChatMode
                     )
                     rememberWorkingModel(fb)
-                    return@withContext res
+                    return res
                 } catch (e: CancellationException) {
                     throw e
+                } catch (e: KeyForbiddenException) {
+                    throw e
+                } catch (e: RateLimitException) {
+                    if (preferRotateOverModelFallbackOn429) throw e
+                    lastErr = e
                 } catch (e: ModelNotFoundOrUnsupportedException) {
                     failed404Models.add(fb.lowercase())
                     lastErr = e
                 } catch (e: TransientServerException) {
                     lastErr = e
-                } catch (e: RateLimitException) {
-                    lastErr = e
                 }
             }
 
-            // Only query GET /v1beta/models if ALL standard models failed
             val discovered = discoverWorkingFlashModels(cleanKey)
                 .filterNot { it.lowercase() in failed404Models }
                 .take(3)
@@ -387,9 +505,14 @@ class DirectGeminiRestClient(
                         fastChatMode = fastChatMode
                     )
                     rememberWorkingModel(fb)
-                    return@withContext res
+                    return res
                 } catch (e: CancellationException) {
                     throw e
+                } catch (e: KeyForbiddenException) {
+                    throw e
+                } catch (e: RateLimitException) {
+                    if (preferRotateOverModelFallbackOn429) throw e
+                    lastErr = e
                 } catch (e: Exception) {
                     lastErr = e
                 }
@@ -492,7 +615,7 @@ class DirectGeminiRestClient(
                     fastChatMode = false
                 )
             }
-            if (enableGoogleSearch && e !is ModelNotFoundOrUnsupportedException && e !is TransientServerException) {
+            if (enableGoogleSearch && e !is ModelNotFoundOrUnsupportedException && e !is TransientServerException && e !is RateLimitException && e !is KeyForbiddenException) {
                 Log.w(REST_TAG, "Grounded request failed on $modelName (${e.message}) — retrying cleanly without google_search tool")
                 executeSingleModelCall(
                     apiKey = apiKey,
@@ -536,16 +659,19 @@ class DirectGeminiRestClient(
                     put("temperature", temperature.toDouble())
                     val maxTok = when {
                         !responseMimeType.isNullOrBlank() -> 2048
-                        fastChatMode -> 512
+                        fastChatMode -> 340
                         else -> 1024
                     }
                     put("maxOutputTokens", maxTok)
                     if (!responseMimeType.isNullOrBlank()) {
                         put("responseMimeType", responseMimeType)
                     }
-                    // Disable hidden chain-of-thought thinking on Gemini 2.5 Flash models during fast chat
-                    // so casual replies ("hi", quick questions) return in ~350-700ms instead of 5-10s!
-                    if (fastChatMode && cleanModel.contains("2.5-flash", ignoreCase = true)) {
+                    // Disable hidden chain-of-thought thinking during fast chat so replies arrive
+                    // immediately (~300-650ms) even on slow mobile data!
+                    if (fastChatMode &&
+                        (cleanModel.contains("2.5-flash", ignoreCase = true) ||
+                            cleanModel.contains("3.", ignoreCase = true))
+                    ) {
                         put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
                     }
                 }
@@ -565,7 +691,15 @@ class DirectGeminiRestClient(
             .post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
 
-        httpClient.newCall(request).execute().use { response ->
+        // Single transparent retry on flaky 2G/3G mobile socket drop so slow data never kills a voice reply
+        val response = try {
+            httpClient.newCall(request).execute()
+        } catch (io: IOException) {
+            Log.w(REST_TAG, "Transient network drop on $cleanModel (${io.message}) — retrying once immediately")
+            Thread.sleep(240L)
+            httpClient.newCall(request).execute()
+        }
+        response.use { response ->
             val raw = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
                 val apiMessage = extractApiErrorMessage(raw)
@@ -589,12 +723,13 @@ class DirectGeminiRestClient(
                     raw.contains("API_KEY_INVALID", ignoreCase = true) ||
                     apiMessage.contains("API_KEY_INVALID", ignoreCase = true) ||
                     apiMessage.contains("API key not valid", ignoreCase = true)
-                val friendlyMsg = if (isKeyInvalid) {
-                    "Invalid or unauthorized Gemini API key. Check your key in Control → LLM Brain. ($apiMessage)"
-                } else {
-                    "Gemini REST error (HTTP ${response.code}): ${apiMessage.take(220)}"
+                if (isKeyInvalid) {
+                    throw KeyForbiddenException(
+                        httpCode = response.code,
+                        message = "HTTP ${response.code}: $apiMessage"
+                    )
                 }
-                throw IllegalStateException(friendlyMsg)
+                throw IllegalStateException("Gemini REST error (HTTP ${response.code}): ${apiMessage.take(220)}")
             }
 
             val root = JSONObject(raw)
@@ -675,5 +810,6 @@ class DirectGeminiRestClient(
 
     private class ModelNotFoundOrUnsupportedException(message: String) : Exception(message)
     private class RateLimitException(message: String) : Exception(message)
+    private class KeyForbiddenException(val httpCode: Int, message: String) : Exception(message)
     private class TransientServerException(val httpCode: Int, message: String) : Exception(message)
 }

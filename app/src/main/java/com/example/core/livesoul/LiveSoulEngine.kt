@@ -64,14 +64,14 @@ private const val INPUT_SAMPLE_RATE = 16_000
 private const val OUTPUT_SAMPLE_RATE = 24_000
 private const val CONNECT_ATTEMPT_TIMEOUT_MS = 20_000L
 private const val SETUP_COMPLETE_TIMEOUT_MS = 16_000L
-private const val SPEECH_END_SILENCE_FAST_MS = 460L
-private const val SPEECH_END_SILENCE_SLOW_MS = 700L
-private const val POST_PLAYBACK_ECHO_GUARD_MS = 220L
-private const val PLAYBACK_IDLE_WATCHDOG_MS = 1_250L
-private const val RESPONSE_NUDGE_WATCHDOG_FAST_MS = 2_600L
-private const val RESPONSE_NUDGE_WATCHDOG_SLOW_MS = 4_800L
+private const val SPEECH_END_SILENCE_FAST_MS = 340L
+private const val SPEECH_END_SILENCE_SLOW_MS = 420L
+private const val POST_PLAYBACK_ECHO_GUARD_MS = 160L
+private const val PLAYBACK_IDLE_WATCHDOG_MS = 1_100L
+private const val RESPONSE_NUDGE_WATCHDOG_FAST_MS = 1_600L
+private const val RESPONSE_NUDGE_WATCHDOG_SLOW_MS = 2_400L
 private const val WS_BACKPRESSURE_LIMIT_BYTES = 240_000L
-private const val WS_SLOW_LINK_TRIGGER_BYTES = 24_000L
+private const val WS_SLOW_LINK_TRIGGER_BYTES = 20_000L
 private const val MAX_AUTO_RECONNECT_ATTEMPTS = 3
 
 // Ordered Gemini Live WebSocket fallback models (native audio first for lowest latency)
@@ -150,6 +150,8 @@ class LiveSoulEngine(
     private var activeSession: LiveSession? = null
     private var activeDirectSession: DirectGeminiLiveSession? = null
     @Volatile
+    private var activeDirectApiKey: String? = null
+    @Volatile
     private var audioRecord: AudioRecord? = null
     @Volatile
     private var audioTrack: AudioTrack? = null
@@ -164,6 +166,12 @@ class LiveSoulEngine(
 
     @Volatile
     private var noiseGateThreshold: Float = 0f
+    @Volatile
+    private var ownerVoiceLockEnabled: Boolean = false
+    @Volatile
+    private var ownerVoiceStrictness: Float = 0.55f
+    @Volatile
+    private var mediaSpeakerShieldEnabled: Boolean = true
 
     private var previousAudioMode: Int? = null
     private var previousSpeakerphone: Boolean? = null
@@ -171,6 +179,16 @@ class LiveSoulEngine(
 
     fun updateNoiseGateThreshold(threshold: Float) {
         noiseGateThreshold = threshold.coerceIn(0f, 0.16f)
+    }
+
+    fun updateVoiceShieldSettings(
+        ownerVoiceLockEnabled: Boolean,
+        ownerVoiceStrictness: Float,
+        mediaSpeakerShieldEnabled: Boolean
+    ) {
+        this.ownerVoiceLockEnabled = ownerVoiceLockEnabled
+        this.ownerVoiceStrictness = ownerVoiceStrictness.coerceIn(0.25f, 0.85f)
+        this.mediaSpeakerShieldEnabled = mediaSpeakerShieldEnabled
     }
 
     fun hasRecordAudioPermission(): Boolean =
@@ -209,9 +227,9 @@ class LiveSoulEngine(
     }
 
     /**
-     * Anti-aliased 2:1 downsampler (3-tap FIR low-pass filter [0.25, 0.5, 0.25]) from 16kHz PCM16 mono
-     * to 8kHz PCM16 mono. Preserves crisp human vocal clarity (especially Bengali consonants) without
-     * aliasing distortion while cutting upload bandwidth in half (~18 KB/s only while speaking).
+     * Anti-aliased 2:1 downsampler (5-tap Hamming-windowed FIR [0.06, 0.24, 0.40, 0.24, 0.06])
+     * from 16kHz PCM16 mono to 8kHz PCM16 mono. Preserves crystal-clear 3.4kHz vocal consonants
+     * (Bengali & English) with zero aliasing mud while cutting upload bandwidth in half (~18 KB/s).
      */
     private fun downsample16kTo8k(pcm16k: ByteArray): ByteArray {
         val inSamples = pcm16k.size / 2
@@ -225,11 +243,14 @@ class LiveSoulEngine(
         val out = ByteArray(outSamples * 2)
         val outBuf = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
         for (i in 0 until outSamples) {
-            val center = i * 2
-            val prev = if (center > 0) src[center - 1].toInt() else src[center].toInt()
-            val cur = src[center].toInt()
-            val next = if (center + 1 < inSamples) src[center + 1].toInt() else cur
-            val filtered = ((prev + (cur shl 1) + next) shr 2)
+            val c = i * 2
+            val sM2 = src[(c - 2).coerceAtLeast(0)].toFloat()
+            val sM1 = src[(c - 1).coerceAtLeast(0)].toFloat()
+            val s0 = src[c].toFloat()
+            val sP1 = src[(c + 1).coerceAtMost(inSamples - 1)].toFloat()
+            val sP2 = src[(c + 2).coerceAtMost(inSamples - 1)].toFloat()
+            val filtered = (0.06f * sM2 + 0.24f * sM1 + 0.40f * s0 + 0.24f * sP1 + 0.06f * sP2)
+                .toInt()
                 .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
             outBuf.putShort(filtered.toShort())
         }
@@ -290,11 +311,15 @@ class LiveSoulEngine(
             return
         }
 
-        val savedOrPassedKey = directGeminiApiKey.replace("\\s+".toRegex(), "")
-            .ifBlank { com.example.data.PermanentKeyStore.getGeminiApiKey(context).replace("\\s+".toRegex(), "") }
-        val resolvedApiKey = FirebaseSafeGuard.resolveDirectGeminiApiKey(savedOrPassedKey).replace("\\s+".toRegex(), "")
+        val savedOrPassedRawKeys = directGeminiApiKey.trim()
+            .ifBlank { com.example.data.PermanentKeyStore.getGeminiApiKey(context).trim() }
+        val configuredKeys = com.example.core.ai.GeminiKeyRotator.syncFromRaw(
+            savedOrPassedRawKeys,
+            includeBuildFallback = true
+        )
+        val hasDirectKeys = configuredKeys.isNotEmpty()
         val canUseFirebase = FirebaseSafeGuard.isFirebaseAvailable(context)
-        if (resolvedApiKey.isBlank() && !canUseFirebase) {
+        if (!hasDirectKeys && !canUseFirebase) {
             if (!silentAutoStart) {
                 val hint = if (languageMode == "BN" || languageMode == "AUTO") {
                     "Live Soul চালু করতে Control ট্যাবে গিয়ে Direct Gemini API Key যুক্ত করুন।"
@@ -395,9 +420,9 @@ class LiveSoulEngine(
                 val directSession: DirectGeminiLiveSession?
                 val firebaseSession: LiveSession?
 
-                if (resolvedApiKey.isNotBlank()) {
+                if (hasDirectKeys) {
                     directSession = connectDirectLiveWithFallback(
-                        apiKey = resolvedApiKey,
+                        rawApiKeys = savedOrPassedRawKeys,
                         voiceName = resolvedVoice,
                         systemPrompt = systemPrompt,
                         isLowBandwidth = isSlowStart
@@ -485,10 +510,14 @@ class LiveSoulEngine(
             } catch (e: Exception) {
                 Log.e(TAG, "Live Soul session connection failed", e)
                 val rawMsg = e.localizedMessage.orEmpty()
-                val isAuthOrKeyError = (e is LiveWebSocketException && (e.code == 401 || e.code == 403 || e.code == 400)) ||
+                val isAllKeysResting = (e is LiveWebSocketException && e.rawReason == com.example.core.ai.GeminiKeyRotator.ALL_KEYS_RESTING_MESSAGE) ||
+                    rawMsg.contains("All Gemini keys resting", ignoreCase = true)
+                val isAuthOrKeyError = isAllKeysResting ||
+                    (e is LiveWebSocketException && (e.code == 401 || e.code == 403 || e.code == 400)) ||
                     rawMsg.contains("API key", ignoreCase = true) ||
                     rawMsg.contains("FirebaseApp", ignoreCase = true)
                 val userMsg = when {
+                    isAllKeysResting -> com.example.core.ai.GeminiKeyRotator.ALL_KEYS_RESTING_MESSAGE
                     e is LiveWebSocketException -> e.message ?: formatLiveErrorMessage(e.code, e.rawReason)
                     rawMsg.contains("FirebaseApp", ignoreCase = true) ->
                         "Add your Direct Gemini API Key in Control → LLM Brain to activate Live Soul Mode."
@@ -497,7 +526,7 @@ class LiveSoulEngine(
                 if (!isAuthOrKeyError && isRunning.get() && tryAutoReconnect(userMsg)) {
                     return@launch
                 }
-                // Always reset immediately out of CONNECTING and display exact Live Error code/reason on HUD
+                // Always reset immediately out of CONNECTING and notify HUD cleanly
                 stopSessionInternal(notifyUnexpected = true, reason = userMsg)
             }
         }
@@ -582,87 +611,136 @@ class LiveSoulEngine(
     }
 
     private suspend fun connectDirectLiveWithFallback(
-        apiKey: String,
+        rawApiKeys: String,
         voiceName: String,
         systemPrompt: String,
         isLowBandwidth: Boolean = false
     ): DirectGeminiLiveSession {
+        val candidateKeys = com.example.core.ai.GeminiKeyRotator.acquireCandidateOrder(rawApiKeys)
+        if (candidateKeys.isEmpty()) {
+            throw LiveWebSocketException(429, com.example.core.ai.GeminiKeyRotator.ALL_KEYS_RESTING_MESSAGE)
+        }
+
         var lastErr: Exception? = null
-        for ((index, modelPath) in DIRECT_LIVE_MODEL_CHAIN.withIndex()) {
+        var hadRotatableError = false
+
+        for ((keyIdx, currentKey) in candidateKeys.withIndex()) {
             if (!isRunning.get()) throw CancellationException("Live Soul cancelled while connecting")
-            val shortModel = modelPath.removePrefix("models/")
-            if (index > 0) {
-                _state.update {
-                    if (it.isActive) it.copy(statusDetail = "Switching Live channel ($shortModel)...") else it
-                }
-            }
-            try {
-                return DirectGeminiLiveSession.connect(
-                    apiKey = apiKey,
-                    modelName = modelPath,
-                    voiceName = voiceName,
-                    systemPrompt = systemPrompt,
-                    includeRealtimeInputConfig = true,
-                    disableThinkingBudget = true,
-                    isLowBandwidth = isLowBandwidth,
-                    connectTimeoutMs = CONNECT_ATTEMPT_TIMEOUT_MS,
-                    setupCompleteTimeoutMs = SETUP_COMPLETE_TIMEOUT_MS
-                )
-            } catch (e: CancellationException) {
-                throw e
-            } catch (err: LiveWebSocketException) {
-                lastErr = err
-                Log.w(TAG, "Direct Live ($modelPath) failed [code=${err.code}]: ${err.rawReason}")
-                // If model rejected thinkingConfig or realtimeInputConfig with WebSocket code 1007,
-                // progressively strip optional setup fields on the SAME fast model before falling back.
-                if (err.code == 1007 && isRunning.get()) {
-                    Log.w(TAG, "Retrying $modelPath without thinkingConfig after code 1007")
-                    try {
-                        return DirectGeminiLiveSession.connect(
-                            apiKey = apiKey,
-                            modelName = modelPath,
-                            voiceName = voiceName,
-                            systemPrompt = systemPrompt,
-                            includeRealtimeInputConfig = true,
-                            disableThinkingBudget = false,
-                            isLowBandwidth = isLowBandwidth,
-                            connectTimeoutMs = CONNECT_ATTEMPT_TIMEOUT_MS,
-                            setupCompleteTimeoutMs = SETUP_COMPLETE_TIMEOUT_MS
-                        )
-                    } catch (retryCancel: CancellationException) {
-                        throw retryCancel
-                    } catch (retryErr: LiveWebSocketException) {
-                        lastErr = retryErr
-                        if (retryErr.code == 1007 && isRunning.get()) {
-                            Log.w(TAG, "Retrying $modelPath with minimal setup after second 1007")
-                            try {
-                                return DirectGeminiLiveSession.connect(
-                                    apiKey = apiKey,
-                                    modelName = modelPath,
-                                    voiceName = voiceName,
-                                    systemPrompt = systemPrompt,
-                                    includeRealtimeInputConfig = false,
-                                    disableThinkingBudget = false,
-                                    isLowBandwidth = isLowBandwidth,
-                                    connectTimeoutMs = CONNECT_ATTEMPT_TIMEOUT_MS,
-                                    setupCompleteTimeoutMs = SETUP_COMPLETE_TIMEOUT_MS
-                                )
-                            } catch (minCancel: CancellationException) {
-                                throw minCancel
-                            } catch (minErr: Exception) {
-                                lastErr = minErr
-                                Log.w(TAG, "Direct Live ($modelPath minimal setup) failed: ${minErr.message}")
-                            }
-                        }
-                    } catch (retryErr: Exception) {
-                        lastErr = retryErr
-                        Log.w(TAG, "Direct Live ($modelPath without thinkingConfig) failed: ${retryErr.message}")
+            var rotateToNextKey = false
+
+            for ((index, modelPath) in DIRECT_LIVE_MODEL_CHAIN.withIndex()) {
+                if (!isRunning.get()) throw CancellationException("Live Soul cancelled while connecting")
+                val shortModel = modelPath.removePrefix("models/")
+                if (index > 0 || keyIdx > 0) {
+                    _state.update {
+                        if (it.isActive) it.copy(statusDetail = "Switching Live channel ($shortModel)...") else it
                     }
                 }
-            } catch (err: Exception) {
-                lastErr = err
-                Log.w(TAG, "Direct Live model ($modelPath) failed: ${err.message}")
+                try {
+                    val session = DirectGeminiLiveSession.connect(
+                        apiKey = currentKey,
+                        modelName = modelPath,
+                        voiceName = voiceName,
+                        systemPrompt = systemPrompt,
+                        includeRealtimeInputConfig = true,
+                        disableThinkingBudget = true,
+                        isLowBandwidth = isLowBandwidth,
+                        connectTimeoutMs = CONNECT_ATTEMPT_TIMEOUT_MS,
+                        setupCompleteTimeoutMs = SETUP_COMPLETE_TIMEOUT_MS
+                    )
+                    activeDirectApiKey = currentKey
+                    com.example.core.ai.GeminiKeyRotator.markKeySuccess(currentKey)
+                    return session
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (err: LiveWebSocketException) {
+                    lastErr = err
+                    Log.w(TAG, "Direct Live ($modelPath, key #${keyIdx + 1}) failed [code=${err.code}]: ${err.rawReason}")
+
+                    // Immediately rotate to next active key on HTTP 429 / 403 / quota / invalid key
+                    if (com.example.core.ai.GeminiKeyRotator.isRotatableErrorDetail(err.code, err.rawReason)) {
+                        hadRotatableError = true
+                        com.example.core.ai.GeminiKeyRotator.markKeyCooldown(
+                            key = currentKey,
+                            httpCode = err.code ?: 429,
+                            reason = err.rawReason
+                        )
+                        rotateToNextKey = true
+                        break
+                    }
+
+                    // If model rejected thinkingConfig or realtimeInputConfig with WebSocket code 1007,
+                    // progressively strip optional setup fields on the SAME fast model before falling back.
+                    if (err.code == 1007 && isRunning.get()) {
+                        Log.w(TAG, "Retrying $modelPath without thinkingConfig after code 1007")
+                        try {
+                            val session = DirectGeminiLiveSession.connect(
+                                apiKey = currentKey,
+                                modelName = modelPath,
+                                voiceName = voiceName,
+                                systemPrompt = systemPrompt,
+                                includeRealtimeInputConfig = true,
+                                disableThinkingBudget = false,
+                                isLowBandwidth = isLowBandwidth,
+                                connectTimeoutMs = CONNECT_ATTEMPT_TIMEOUT_MS,
+                                setupCompleteTimeoutMs = SETUP_COMPLETE_TIMEOUT_MS
+                            )
+                            activeDirectApiKey = currentKey
+                            com.example.core.ai.GeminiKeyRotator.markKeySuccess(currentKey)
+                            return session
+                        } catch (retryCancel: CancellationException) {
+                            throw retryCancel
+                        } catch (retryErr: LiveWebSocketException) {
+                            lastErr = retryErr
+                            if (com.example.core.ai.GeminiKeyRotator.isRotatableErrorDetail(retryErr.code, retryErr.rawReason)) {
+                                hadRotatableError = true
+                                com.example.core.ai.GeminiKeyRotator.markKeyCooldown(
+                                    key = currentKey,
+                                    httpCode = retryErr.code ?: 429,
+                                    reason = retryErr.rawReason
+                                )
+                                rotateToNextKey = true
+                                break
+                            }
+                            if (retryErr.code == 1007 && isRunning.get()) {
+                                Log.w(TAG, "Retrying $modelPath with minimal setup after second 1007")
+                                try {
+                                    val session = DirectGeminiLiveSession.connect(
+                                        apiKey = currentKey,
+                                        modelName = modelPath,
+                                        voiceName = voiceName,
+                                        systemPrompt = systemPrompt,
+                                        includeRealtimeInputConfig = false,
+                                        disableThinkingBudget = false,
+                                        isLowBandwidth = isLowBandwidth,
+                                        connectTimeoutMs = CONNECT_ATTEMPT_TIMEOUT_MS,
+                                        setupCompleteTimeoutMs = SETUP_COMPLETE_TIMEOUT_MS
+                                    )
+                                    activeDirectApiKey = currentKey
+                                    com.example.core.ai.GeminiKeyRotator.markKeySuccess(currentKey)
+                                    return session
+                                } catch (minCancel: CancellationException) {
+                                    throw minCancel
+                                } catch (minErr: Exception) {
+                                    lastErr = minErr
+                                    Log.w(TAG, "Direct Live ($modelPath minimal setup) failed: ${minErr.message}")
+                                }
+                            }
+                        } catch (retryErr: Exception) {
+                            lastErr = retryErr
+                            Log.w(TAG, "Direct Live ($modelPath without thinkingConfig) failed: ${retryErr.message}")
+                        }
+                    }
+                } catch (err: Exception) {
+                    lastErr = err
+                    Log.w(TAG, "Direct Live model ($modelPath) failed: ${err.message}")
+                }
             }
+            if (rotateToNextKey) continue
+        }
+
+        if (hadRotatableError || com.example.core.ai.GeminiKeyRotator.isAllKeysExhausted(rawApiKeys)) {
+            throw LiveWebSocketException(429, com.example.core.ai.GeminiKeyRotator.ALL_KEYS_RESTING_MESSAGE)
         }
         throw lastErr ?: LiveWebSocketException(null, "All Gemini Live channels failed to respond.")
     }
@@ -715,13 +793,21 @@ class LiveSoulEngine(
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(3200)
 
-        // Prefer VOICE_RECOGNITION first: delivers crisp, well-leveled 16kHz PCM across Xiaomi/MIUI/Samsung
-        // while AudioManager stays in MODE_NORMAL for full-volume USAGE_MEDIA loudspeaker output.
-        val audioSources = intArrayOf(
-            MediaRecorder.AudioSource.VOICE_RECOGNITION,
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-            MediaRecorder.AudioSource.MIC
-        )
+        // When Media Speaker Shield or Owner Voice Lock is active, prefer VOICE_COMMUNICATION first
+        // so Android's hardware Acoustic Echo Canceler (AEC) actively cancels YouTube/phone loudspeaker bleed!
+        val audioSources = if (mediaSpeakerShieldEnabled || ownerVoiceLockEnabled) {
+            intArrayOf(
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                MediaRecorder.AudioSource.MIC
+            )
+        } else {
+            intArrayOf(
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                MediaRecorder.AudioSource.MIC
+            )
+        }
         var record: AudioRecord? = null
         for (source in audioSources) {
             val candidate = runCatching {
@@ -855,6 +941,13 @@ class LiveSoulEngine(
         // Lock sample rate per spoken utterance so we NEVER switch 8kHz <-> 16kHz mid-sentence!
         var turnLowBandwidthMode = lowBandwidthMode
         var lastNetworkCheckMs = System.currentTimeMillis()
+        // Owner Voiceprint Lock & YouTube/Speaker Shield state
+        var externalMediaOnSpeaker = false
+        var lastMediaCheckMs = 0L
+        val voiceLockOnsetFrames = ArrayList<ByteArray>(5)
+        var voiceLockVerifying = false
+        var voiceLockRejectedUntilSilence = false
+        var rejectedSilenceFrames = 0
         _state.update { if (it.isActive) it.copy(isLowBandwidthMode = lowBandwidthMode) else it }
 
         suspend fun transmitRawPcm(pcm: ByteArray, use8k: Boolean, isCriticalTail: Boolean = false) {
@@ -894,8 +987,9 @@ class LiveSoulEngine(
             if (turnLowBandwidthMode && directSession != null && !isCriticalTail) {
                 coalesceBuffer.write(pcm)
                 coalescedFrames++
-                // Pack 3 x 80ms = 240ms of anti-aliased 8kHz voice per WebSocket frame (~18 KB/s total)
-                if (coalescedFrames >= 3) {
+                // Pack 2 x 80ms = 160ms of anti-aliased 8kHz voice per WebSocket frame:
+                // cuts header overhead in half while keeping end-of-speech reply latency razor-sharp!
+                if (coalescedFrames >= 2) {
                     flushCoalesced(use8k = true, isCriticalTail = false)
                 }
             } else {
@@ -910,6 +1004,10 @@ class LiveSoulEngine(
                     consecutiveSpeechFrames = 0
                     sustainedBargeInFrames = 0
                     userSpeakingTurnActive = false
+                    voiceLockVerifying = false
+                    voiceLockRejectedUntilSilence = false
+                    rejectedSilenceFrames = 0
+                    voiceLockOnsetFrames.clear()
                     lastUserVoiceAtMs = 0L
                     awaitingReplySinceMs = 0L
                     queueDrainedAtMs = 0L
@@ -948,8 +1046,16 @@ class LiveSoulEngine(
                         _state.update { if (it.isActive) it.copy(isLowBandwidthMode = updatedLowBw) else it }
                     }
                 }
+                // Check every ~550ms whether YouTube/music is playing out the phone's loudspeaker
+                if (nowMs - lastMediaCheckMs >= 550L) {
+                    lastMediaCheckMs = nowMs
+                    externalMediaOnSpeaker = mediaSpeakerShieldEnabled &&
+                        com.example.core.voice.OwnerVoiceprintEngine.isExternalMediaPlayingOnPhoneSpeaker(context)
+                }
 
                 val chunk = if (readCount == frameBytes.size) frameBytes.copyOf() else frameBytes.copyOf(readCount)
+                // Strip wind gusts & fan rumble (<135Hz) in-place before RMS & speaker verification
+                com.example.core.voice.OwnerVoiceprintEngine.applyWindCutHighPassInPlace(chunk)
                 val rawRms = computeRawPcm16Rms(chunk)
                 val visualRms = (rawRms * 5.0f).coerceIn(0f, 1f)
                 val manualGate = noiseGateThreshold
@@ -960,14 +1066,20 @@ class LiveSoulEngine(
                     queueDrainedAtMs = 0L
                     reNudgedThisTurn = false
                     userSpeakingTurnActive = false
+                    voiceLockVerifying = false
+                    voiceLockRejectedUntilSilence = false
+                    rejectedSilenceFrames = 0
+                    voiceLockOnsetFrames.clear()
                     consecutiveSpeechFrames = 0
                     preRollQueue.clear()
                     coalesceBuffer.reset()
                     coalescedFrames = 0
 
                     // Require strong, unmistakable close human speech over speaker playback to barge in
-                    val bargeThreshold = maxOf(0.24f, manualGate * 2.2f)
-                    if (rawRms > bargeThreshold) {
+                    val bargeThreshold = maxOf(if (externalMediaOnSpeaker) 0.28f else 0.24f, manualGate * 2.2f)
+                    if (rawRms > bargeThreshold &&
+                        com.example.core.voice.OwnerVoiceprintEngine.isGenuineHumanSpeechFrame(chunk, externalMediaOnSpeaker)
+                    ) {
                         sustainedBargeInFrames++
                         if (sustainedBargeInFrames >= 4 && bargeInFlushed.compareAndSet(false, true)) {
                             bargeInTriggeredAtMs.set(nowMs)
@@ -996,18 +1108,51 @@ class LiveSoulEngine(
                 val sincePlaybackEnd = nowMs - playbackEndedAtMs.get()
                 if (playbackEndedAtMs.get() > 0L && sincePlaybackEnd in 0 until POST_PLAYBACK_ECHO_GUARD_MS) {
                     preRollQueue.clear()
+                    voiceLockOnsetFrames.clear()
+                    voiceLockVerifying = false
                     continue
                 }
 
-                // Ultra-sensitive adaptive speech detector so even soft voices are heard 100% cleanly on slow networks
+                // Adaptive speech detector + YouTube/Phone Speaker Media Shield floor boost
                 val dynamicFloorThreshold = (ambientNoiseFloor * 2.0f).coerceIn(0.0065f, 0.068f)
-                val speechStartThreshold = maxOf(manualGate, dynamicFloorThreshold)
-                val speechKeepThreshold = maxOf(manualGate * 0.68f, dynamicFloorThreshold * 0.62f, 0.005f)
+                val mediaStartFloor = if (externalMediaOnSpeaker) 0.052f else 0f
+                val mediaKeepFloor = if (externalMediaOnSpeaker) 0.032f else 0f
+                val speechStartThreshold = maxOf(manualGate, dynamicFloorThreshold, mediaStartFloor)
+                val speechKeepThreshold = maxOf(manualGate * 0.68f, dynamicFloorThreshold * 0.62f, mediaKeepFloor, 0.005f)
 
-                val isVoiceFrame = if (userSpeakingTurnActive) {
+                val passesRms = if (userSpeakingTurnActive || voiceLockVerifying) {
                     rawRms >= speechKeepThreshold
                 } else {
                     rawRms >= speechStartThreshold
+                }
+                // Reject wind gusts, fans, and non-vocal YouTube music before starting a turn
+                val isVoiceFrame = if (userSpeakingTurnActive) {
+                    passesRms
+                } else {
+                    passesRms && com.example.core.voice.OwnerVoiceprintEngine.isGenuineHumanSpeechFrame(
+                        pcmBytes = chunk,
+                        isExternalMediaPlaying = externalMediaOnSpeaker
+                    )
+                }
+
+                // If a non-owner / YouTube / TV voice was just rejected, ignore it completely until silence returns
+                if (voiceLockRejectedUntilSilence) {
+                    if (!isVoiceFrame) {
+                        rejectedSilenceFrames++
+                        if (rejectedSilenceFrames >= 3) {
+                            voiceLockRejectedUntilSilence = false
+                            rejectedSilenceFrames = 0
+                        }
+                    } else {
+                        rejectedSilenceFrames = 0
+                    }
+                    _state.update {
+                        if (isMicPaused.get()) it else it.copy(
+                            inputAmplitude = 0f,
+                            isUserVoiceDetected = false
+                        )
+                    }
+                    continue
                 }
 
                 if (isVoiceFrame) {
@@ -1016,40 +1161,136 @@ class LiveSoulEngine(
                 } else {
                     consecutiveSpeechFrames = 0
                     // Track ambient room noise floor ONLY during genuinely quiet non-speech frames
-                    if (!userSpeakingTurnActive) {
+                    if (!userSpeakingTurnActive && !voiceLockVerifying) {
                         ambientNoiseFloor = (ambientNoiseFloor * 0.93f + rawRms * 0.07f).coerceIn(0.0025f, 0.034f)
                     }
                 }
 
                 // Maintain 240ms (3 frames) pre-roll buffer so the very first syllable is NEVER clipped
-                if (!userSpeakingTurnActive) {
+                if (!userSpeakingTurnActive && !voiceLockVerifying) {
                     if (preRollQueue.size >= 3) preRollQueue.removeFirst()
                     preRollQueue.addLast(chunk)
                 }
 
-                // Lock onto user speech immediately on 1st clear voice frame (or 2nd soft frame)
-                val instantStrongSpeech = isVoiceFrame && rawRms >= speechStartThreshold * 1.12f
+                val isOwnerVoiceLockActive = ownerVoiceLockEnabled &&
+                    com.example.core.voice.OwnerVoiceprintEngine.hasEnrolledProfile(context)
+
+                // Onset Owner Voiceprint Verification (320ms = 4 frames) before streaming to Gemini Live
                 var startedSpeakingNow = false
-                if (!userSpeakingTurnActive && (instantStrongSpeech || consecutiveSpeechFrames >= 2)) {
-                    turnLowBandwidthMode = lowBandwidthMode
-                    userSpeakingTurnActive = true
-                    awaitingReplySinceMs = 0L
-                    queueDrainedAtMs = 0L
-                    reNudgedThisTurn = false
-                    startedSpeakingNow = true
-                    _state.update {
-                        if (it.isActive && !isMicPaused.get()) {
-                            it.copy(
-                                status = LiveSoulStatus.LISTENING,
-                                isUserVoiceDetected = true,
-                                isAwaitingReply = false,
-                                statusDetail = if (turnLowBandwidthMode) {
-                                    "শুনছি স্যার... (LOW-NET CLEAR)"
-                                } else {
-                                    "শুনছি স্যার... (HEARING YOU)"
-                                }
-                            )
-                        } else it
+                var verifiedOnsetFlush: List<ByteArray>? = null
+
+                if (isOwnerVoiceLockActive && !userSpeakingTurnActive) {
+                    val instantStrongSpeech = isVoiceFrame && rawRms >= speechStartThreshold * 1.12f
+                    if (!voiceLockVerifying && (instantStrongSpeech || consecutiveSpeechFrames >= 2)) {
+                        voiceLockVerifying = true
+                        voiceLockOnsetFrames.clear()
+                        voiceLockOnsetFrames.add(chunk)
+                        _state.update {
+                            if (it.isActive && !isMicPaused.get()) {
+                                it.copy(
+                                    inputAmplitude = visualRms * 0.5f,
+                                    statusDetail = "ভয়েস লক যাচাই হচ্ছে..."
+                                )
+                            } else it
+                        }
+                        continue
+                    } else if (voiceLockVerifying) {
+                        if (!passesRms && voiceLockOnsetFrames.size < 3) {
+                            // Brief transient tap/click — abort silently
+                            voiceLockVerifying = false
+                            voiceLockOnsetFrames.clear()
+                            continue
+                        }
+                        voiceLockOnsetFrames.add(chunk)
+                        if (voiceLockOnsetFrames.size < 4) {
+                            continue
+                        }
+                        // Concatenate ~320ms onset frames and verify against enrolled Owner Voiceprint
+                        val totalBytes = voiceLockOnsetFrames.sumOf { it.size }
+                        val combined = ByteArray(totalBytes)
+                        var offset = 0
+                        for (f in voiceLockOnsetFrames) {
+                            System.arraycopy(f, 0, combined, offset, f.size)
+                            offset += f.size
+                        }
+                        val verification = com.example.core.voice.OwnerVoiceprintEngine.verifyPcm16Bytes(
+                            pcmBytes = combined,
+                            context = context,
+                            strictness = ownerVoiceStrictness,
+                            isExternalMediaPlaying = externalMediaOnSpeaker
+                        )
+                        voiceLockVerifying = false
+                        if (verification.isOwner) {
+                            verifiedOnsetFlush = voiceLockOnsetFrames.toList()
+                            voiceLockOnsetFrames.clear()
+                            turnLowBandwidthMode = lowBandwidthMode
+                            userSpeakingTurnActive = true
+                            awaitingReplySinceMs = 0L
+                            queueDrainedAtMs = 0L
+                            reNudgedThisTurn = false
+                            startedSpeakingNow = true
+                            lastUserVoiceAtMs = nowMs
+                            _state.update {
+                                if (it.isActive && !isMicPaused.get()) {
+                                    it.copy(
+                                        status = LiveSoulStatus.LISTENING,
+                                        isUserVoiceDetected = true,
+                                        isAwaitingReply = false,
+                                        statusDetail = if (turnLowBandwidthMode) {
+                                            "আপনার ভয়েস ম্যাচ হয়েছে • শুনছি (LOW-NET)"
+                                        } else {
+                                            "আপনার ভয়েস ম্যাচ হয়েছে • শুনছি স্যার..."
+                                        }
+                                    )
+                                } else it
+                            }
+                        } else {
+                            // Blocked YouTube, TV, wind, or another person's voice!
+                            voiceLockOnsetFrames.clear()
+                            preRollQueue.clear()
+                            voiceLockRejectedUntilSilence = true
+                            rejectedSilenceFrames = 0
+                            consecutiveSpeechFrames = 0
+                            _state.update {
+                                if (it.isActive && !isMicPaused.get()) {
+                                    it.copy(
+                                        inputAmplitude = 0f,
+                                        isUserVoiceDetected = false,
+                                        statusDetail = if (externalMediaOnSpeaker) {
+                                            "মিডিয়া শিল্ড: ইউটিউব/স্পিকার আওয়াজ ব্লক হয়েছে"
+                                        } else {
+                                            "ভয়েস লক: অন্যের/ব্যাকগ্রাউন্ড আওয়াজ ব্লক হয়েছে"
+                                        }
+                                    )
+                                } else it
+                            }
+                            continue
+                        }
+                    }
+                } else {
+                    // Standard (or Media Shield only) immediate speech lock
+                    val instantStrongSpeech = isVoiceFrame && rawRms >= speechStartThreshold * 1.12f
+                    if (!userSpeakingTurnActive && (instantStrongSpeech || consecutiveSpeechFrames >= 2)) {
+                        turnLowBandwidthMode = lowBandwidthMode
+                        userSpeakingTurnActive = true
+                        awaitingReplySinceMs = 0L
+                        queueDrainedAtMs = 0L
+                        reNudgedThisTurn = false
+                        startedSpeakingNow = true
+                        _state.update {
+                            if (it.isActive && !isMicPaused.get()) {
+                                it.copy(
+                                    status = LiveSoulStatus.LISTENING,
+                                    isUserVoiceDetected = true,
+                                    isAwaitingReply = false,
+                                    statusDetail = if (turnLowBandwidthMode) {
+                                        "শুনছি স্যার... (LOW-NET CLEAR)"
+                                    } else {
+                                        "শুনছি স্যার... (HEARING YOU)"
+                                    }
+                                )
+                            } else it
+                        }
                     }
                 }
 
@@ -1071,21 +1312,25 @@ class LiveSoulEngine(
                 try {
                     when {
                         startedSpeakingNow -> {
-                            // Flush pre-roll + current voice chunk with clear vocal normalization
+                            // Flush pre-roll + verified onset frames (or current voice chunk) with clear vocal normalization
                             while (preRollQueue.isNotEmpty()) {
                                 val pre = preRollQueue.removeFirst()
                                 sendPcmFrame(applySoftVoiceGain(pre, computeRawPcm16Rms(pre)))
                             }
-                            sendPcmFrame(applySoftVoiceGain(chunk, rawRms))
+                            if (verifiedOnsetFlush != null) {
+                                for (onsetFrame in verifiedOnsetFlush) {
+                                    sendPcmFrame(applySoftVoiceGain(onsetFrame, computeRawPcm16Rms(onsetFrame)))
+                                }
+                            } else {
+                                sendPcmFrame(applySoftVoiceGain(chunk, rawRms))
+                            }
                         }
 
                         endedSpeakingNow -> {
-                            // User finished speaking! Flush ALL remaining coalesced speech first,
-                            // then send 2 clean silence tail frames + official audioStreamEnd!
+                            // User finished speaking! Flush ALL remaining coalesced speech immediately,
+                            // send 1 crisp silence tail frame + official audioStreamEnd so Gemini starts replying right away!
                             flushCoalesced(use8k = turnLowBandwidthMode, isCriticalTail = true)
-                            repeat(2) {
-                                transmitRawPcm(silentFrame, use8k = turnLowBandwidthMode, isCriticalTail = true)
-                            }
+                            transmitRawPcm(silentFrame, use8k = turnLowBandwidthMode, isCriticalTail = true)
                             directSession?.sendAudioStreamEnd()
                             userSpeakingTurnActive = false
                             consecutiveSpeechFrames = 0
@@ -1186,24 +1431,34 @@ class LiveSoulEngine(
     }
 
     /**
-     * Gentle distortion-free software gain normalization for quieter Android microphones (e.g. MIUI/HyperOS)
-     * so Gemini Live always receives crisp, high-intelligibility 16kHz voice PCM.
+     * Studio-clarity vocal enhancer for low-bandwidth & quiet mobile microphones:
+     * 1. Mild speech-presence pre-emphasis (y[n] = x[n] - 0.34*x[n-1]) sharpens Bengali & English
+     *    consonants so words stay 100% intelligible even after 8kHz low-data compression.
+     * 2. Auto-leveling gain targeting optimal -14 dBFS loudness (up to 3.4x boost for soft voices).
+     * 3. Soft-knee saturation limiter prevents harsh digital clipping on loud syllables.
      */
     private fun applySoftVoiceGain(pcm: ByteArray, rawRms: Float): ByteArray {
-        val gain = when {
-            rawRms <= 0.002f -> 1.0f
-            rawRms < 0.035f -> 2.4f
-            rawRms < 0.08f -> 1.65f
-            rawRms < 0.14f -> 1.25f
-            else -> 1.0f
-        }
-        if (gain <= 1.01f) return pcm
+        val samples = pcm.size / 2
+        if (samples <= 1 || rawRms <= 0.0015f) return pcm
+        val targetRms = 0.19f
+        val gain = (targetRms / rawRms.coerceAtLeast(0.012f)).coerceIn(1.0f, 3.4f)
         val out = ByteArray(pcm.size)
         val inBuf = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN)
         val outBuf = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
-        val samples = pcm.size / 2
+        var prevX = 0f
         for (i in 0 until samples) {
-            val s = (inBuf.short.toFloat() * gain).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+            val x = inBuf.short.toFloat() / 32768f
+            // Gentle vocal presence lift (1.2kHz-3.8kHz consonant clarity)
+            val pre = x - 0.34f * prevX
+            prevX = x
+            val boosted = pre * gain
+            // Soft-knee limiter above +/-0.76 so speech stays rich & distortion-free
+            val limited = when {
+                boosted > 0.76f -> 0.76f + 0.24f * ((boosted - 0.76f) / (1f + (boosted - 0.76f) * 3.2f))
+                boosted < -0.76f -> -0.76f - 0.24f * ((-boosted - 0.76f) / (1f + (-boosted - 0.76f) * 3.2f))
+                else -> boosted
+            }
+            val s = (limited * 32767f).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
             outBuf.putShort(s.toShort())
         }
         return out
@@ -1275,11 +1530,27 @@ class LiveSoulEngine(
                     is LiveTransportEvent.Disconnected -> {
                         if (isRunning.get()) {
                             val errMsg = event.error ?: "Live Error: WebSocket stream closed."
-                            val isAuthErr = errMsg.contains("401") || errMsg.contains("403") || errMsg.contains("API key", ignoreCase = true)
-                            if (isAuthErr || !tryAutoReconnect(errMsg)) {
+                            val isRotatable = com.example.core.ai.GeminiKeyRotator.isRotatableErrorDetail(null, errMsg)
+                            if (isRotatable) {
+                                activeDirectApiKey?.let { badKey ->
+                                    val code = if (errMsg.contains("403")) 403 else 429
+                                    com.example.core.ai.GeminiKeyRotator.markKeyCooldown(badKey, code, errMsg)
+                                }
+                            }
+                            val hasFreshKey = com.example.core.ai.GeminiKeyRotator.getActiveKeyCount(
+                                lastLaunchParams?.directGeminiApiKey
+                            ) > 0
+                            val isFatalAuthWithoutBackup = !hasFreshKey &&
+                                (errMsg.contains("401") || errMsg.contains("403") || errMsg.contains("API key", ignoreCase = true))
+                            if (isFatalAuthWithoutBackup || !tryAutoReconnect(errMsg)) {
+                                val finalReason = if (isRotatable && !hasFreshKey) {
+                                    com.example.core.ai.GeminiKeyRotator.ALL_KEYS_RESTING_MESSAGE
+                                } else {
+                                    errMsg
+                                }
                                 stopSessionInternal(
                                     notifyUnexpected = true,
-                                    reason = errMsg
+                                    reason = finalReason
                                 )
                             }
                         }

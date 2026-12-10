@@ -65,6 +65,10 @@ class JarvisPreferences(private val context: Context) {
         val SPOKEN_ENGLISH_LEVEL = intPreferencesKey("spoken_english_level")
         val SPOKEN_ENGLISH_TURNS_IN_LEVEL = intPreferencesKey("spoken_english_turns_in_level")
         val SPOKEN_ENGLISH_MASTERED_COUNT = intPreferencesKey("spoken_english_mastered_count")
+        val OWNER_VOICE_LOCK_ENABLED = booleanPreferencesKey("owner_voice_lock_enabled")
+        val OWNER_VOICE_STRICTNESS = floatPreferencesKey("owner_voice_strictness")
+        val MEDIA_SPEAKER_SHIELD_ENABLED = booleanPreferencesKey("media_speaker_shield_enabled")
+        val PILOT_SMOOTH_WAKE_GUARD_ENABLED = booleanPreferencesKey("pilot_smooth_wake_guard_enabled")
         val EXCLUDED_ACCESSIBILITY_PACKAGES = stringSetPreferencesKey("excluded_accessibility_packages")
     }
 
@@ -129,6 +133,10 @@ class JarvisPreferences(private val context: Context) {
             spokenEnglishLevel = (prefs[Keys.SPOKEN_ENGLISH_LEVEL] ?: 1).coerceIn(1, 12),
             spokenEnglishTurnsInLevel = (prefs[Keys.SPOKEN_ENGLISH_TURNS_IN_LEVEL] ?: 0).coerceIn(0, 10),
             spokenEnglishMasteredCount = (prefs[Keys.SPOKEN_ENGLISH_MASTERED_COUNT] ?: 0).coerceAtLeast(0),
+            ownerVoiceLockEnabled = prefs[Keys.OWNER_VOICE_LOCK_ENABLED] ?: false,
+            ownerVoiceStrictness = (prefs[Keys.OWNER_VOICE_STRICTNESS] ?: 0.55f).coerceIn(0.25f, 0.85f),
+            mediaSpeakerShieldEnabled = prefs[Keys.MEDIA_SPEAKER_SHIELD_ENABLED] ?: true,
+            pilotSmoothWakeGuardEnabled = prefs[Keys.PILOT_SMOOTH_WAKE_GUARD_ENABLED] ?: true,
             excludedAccessibilityPackages = prefs[Keys.EXCLUDED_ACCESSIBILITY_PACKAGES] ?: emptySet()
         )
     }
@@ -164,7 +172,7 @@ class JarvisPreferences(private val context: Context) {
             prefs[Keys.USER_CITY] = updated.userCity.ifBlank { "Bongaon" }
             prefs[Keys.LLM_PROVIDER] = updated.llmProvider
             prefs[Keys.TTS_PROVIDER] = normalizeTtsProvider(updated.ttsProvider)
-            val cleanGeminiKey = updated.geminiApiKey.trim()
+            val cleanGeminiKey = com.example.core.ai.GeminiKeyRotator.normalizeStorageString(updated.geminiApiKey)
             val cleanGeminiModel = updated.directGeminiModel
                 .trim()
                 .removePrefix("models/")
@@ -183,6 +191,7 @@ class JarvisPreferences(private val context: Context) {
                 modelName = cleanGeminiModel,
                 verified = effectiveVerified
             )
+            com.example.core.ai.GeminiKeyRotator.syncFromRaw(cleanGeminiKey)
             prefs[Keys.GROQ_API_KEYS] = updated.groqApiKeys.trim()
             prefs[Keys.OPENAI_API_KEY] = updated.openAiApiKey.trim()
             prefs[Keys.OPENAI_MODEL] = updated.openAiModel.ifBlank { "gpt-4o-mini" }
@@ -202,6 +211,10 @@ class JarvisPreferences(private val context: Context) {
             prefs[Keys.SPOKEN_ENGLISH_LEVEL] = updated.spokenEnglishLevel.coerceIn(1, 12)
             prefs[Keys.SPOKEN_ENGLISH_TURNS_IN_LEVEL] = updated.spokenEnglishTurnsInLevel.coerceIn(0, 10)
             prefs[Keys.SPOKEN_ENGLISH_MASTERED_COUNT] = updated.spokenEnglishMasteredCount.coerceAtLeast(0)
+            prefs[Keys.OWNER_VOICE_LOCK_ENABLED] = updated.ownerVoiceLockEnabled
+            prefs[Keys.OWNER_VOICE_STRICTNESS] = updated.ownerVoiceStrictness.coerceIn(0.25f, 0.85f)
+            prefs[Keys.MEDIA_SPEAKER_SHIELD_ENABLED] = updated.mediaSpeakerShieldEnabled
+            prefs[Keys.PILOT_SMOOTH_WAKE_GUARD_ENABLED] = updated.pilotSmoothWakeGuardEnabled
             prefs[Keys.EXCLUDED_ACCESSIBILITY_PACKAGES] = updated.excludedAccessibilityPackages
                 .map { it.trim() }
                 .filter { it.isNotBlank() }

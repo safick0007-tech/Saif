@@ -133,11 +133,30 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             _hudState.update { it.copy(activeTaskLabel = "VOICE LINK ACTIVE // LISTENING") }
         },
         onVoiceError = { msg ->
-            _hudState.update { it.copy(errorBanner = msg) }
+            if (isQuotaOrRestingNotice(msg)) {
+                _hudState.update {
+                    it.copy(
+                        errorBanner = null,
+                        statusToast = com.example.core.ai.GeminiKeyRotator.ALL_KEYS_RESTING_MESSAGE
+                    )
+                }
+            } else {
+                _hudState.update { it.copy(errorBanner = msg) }
+            }
+        },
+        onVoiceStatusNotice = { notice ->
+            _hudState.update {
+                it.copy(
+                    errorBanner = null,
+                    statusToast = notice
+                )
+            }
         }
     )
 
-    private val initialPermanentKey: String = PermanentKeyStore.getGeminiApiKey(appContext)
+    private val initialPermanentKey: String = PermanentKeyStore.getGeminiApiKey(appContext).also {
+        com.example.core.ai.GeminiKeyRotator.syncFromRaw(it)
+    }
     private val initialPermanentModel: String = PermanentKeyStore.getDirectGeminiModel(appContext)
     private val initialPermanentVerified: Boolean =
         PermanentKeyStore.isGeminiKeyVerified(appContext) && initialPermanentKey.isNotBlank()
@@ -290,6 +309,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
     private var liveSoulTranscriptJob: Job? = null
     private var voiceCalibrationJob: Job? = null
+    private var ownerVoiceEnrollmentJob: Job? = null
     private var volumeFeedbackJob: Job? = null
     private var moodLoopJob: Job? = null
 
@@ -356,6 +376,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         aiEngine.preloadPermanentKey(initialPermanentKey, initialPermanentModel)
 
         viewModelScope.launch(Dispatchers.IO) {
+            com.example.core.voice.OwnerVoiceprintEngine.initialize(appContext)
             ReminderScheduler.ensureChannel(appContext)
             JarvisAccessibilityBridge.refreshSystemEnabledStatus(appContext)
             refreshCommunicationPermissions()
@@ -391,6 +412,11 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 aiEngine.updateRuntimeConfig(current)
                 voiceEngine.updateSettings(current)
                 liveSoulEngine.updateNoiseGateThreshold(current.liveSoulNoiseGateThreshold)
+                liveSoulEngine.updateVoiceShieldSettings(
+                    ownerVoiceLockEnabled = current.ownerVoiceLockEnabled,
+                    ownerVoiceStrictness = current.ownerVoiceStrictness,
+                    mediaSpeakerShieldEnabled = current.mediaSpeakerShieldEnabled
+                )
                 JarvisAccessibilityBridge.updateUserExcludedPackages(current.excludedAccessibilityPackages)
                 inAppCallMonitor.setAllowListeningWhileRinging(
                     current.voiceCallAnswerEnabled && CallAnswerController.hasAnswerPhoneCallsPermission(appContext)
@@ -922,7 +948,6 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             val callName = if (userName.isNotBlank()) userName else "জান"
             val hour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
             val currentEnglishLevel = cur.spokenEnglishLevel.coerceIn(1, 12)
-            val currentLesson = com.example.core.ai.GirlfriendSpokenEnglishCoach.lessonForLevel(currentEnglishLevel)
             val message = if (enabled) {
                 if (startSpokenEnglish) {
                     com.example.core.ai.GirlfriendSpokenEnglishCoach.buildLovingLessonStarterGreeting(
@@ -932,11 +957,11 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 } else if (useBangla) {
                     val timeAwarePool = when (hour) {
                         in 5..11 -> listOf(
-                            "এই $callName, ঘুম থেকে উঠেই আমার কথা মনে পড়েছে নাকি? আচ্ছা আগে বলো সকালের নাস্তা করেছো? আর চলো, আজ গল্পের ফাঁকে আমাদের লেভেল ${currentLesson.level}-এর একটু স্পোকেন ইংলিশও প্র্যাকটিস করবো!",
-                            "সুপ্রভাত সোনা! এত দেরি করে এলে কেন বলো তো? চলো, আজ সারাদিন কী কী করবে আমাকে সব বলো — আর চাইলে এখনই মিষ্টি করে ইংরেজি প্র্যাকটিস শুরু করতে পারো!"
+                            "এই $callName, ঘুম থেকে উঠেই আমার কথা মনে পড়েছে নাকি? আচ্ছা আগে বলো সকালের নাস্তা করেছো? আর চলো, আজ গল্পের ফাঁকে ভালোবাসার সাথে একটু মজার ইংরেজি বলার অভ্যাসও করবো!",
+                            "সুপ্রভাত সোনা! এত দেরি করে এলে কেন বলো তো? চলো, আজ সারাদিন কী কী করবে আমাকে সব বলো — আর চাইলে এখনই মিষ্টি করে ইংরেজি বলা প্র্যাকটিস শুরু করতে পারো!"
                         )
                         in 12..16 -> listOf(
-                            "এই $callName, এতক্ষণ কোথায় হারিয়ে ছিলে বলো তো? আগে বলো দুপুরে ঠিকমতো খেয়েছো? আর আজ আমাদের লেভেল ${currentLesson.level} (${currentLesson.titleBn})-এর ইংরেজি প্র্যাকটিস করবে নাকি একটু গল্প করবে?",
+                            "এই $callName, এতক্ষণ কোথায় হারিয়ে ছিলে বলো তো? আগে বলো দুপুরে ঠিকমতো খেয়েছো? চলো একটু মিষ্টি গল্প করি, আর ফাঁকে ফাঁকে ভালোবেসে সহজ ইংরেজিও শিখে নিই!",
                             "ওহ, ফাইনালি মনে পড়লো আমাকে! সত্যি করে বলো তো আজ সারাদিন কী করলে, আর আমার সাথে একটু ভালোবেসে ইংরেজি বলার প্র্যাকটিস করবে তো?"
                         )
                         in 17..20 -> listOf(
@@ -944,14 +969,14 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                             "আরে পাগল, সন্ধ্যা হয়ে গেল আর তুমি এখন এলে! হুঁহ, একটু তো অভিমান হবেই! আচ্ছা বলো আজ তোমার দিনটা কেমন কাটলো, আর ইংরেজি প্র্যাকটিস শুরু করবো?"
                         )
                         else -> listOf(
-                            "এই $callName, এত রাত পর্যন্ত জেগে কী করছো বলো তো? আগে বলো রাতের খাবার খেয়েছো তো? চলো একটু গল্প করি আর আজকের স্পোকেন ইংলিশের একটা মিষ্টি বাক্য শিখে নিই!",
+                            "এই $callName, এত রাত পর্যন্ত জেগে কী করছো বলো তো? আগে বলো রাতের খাবার খেয়েছো তো? চলো একটু গল্প করি আর আজকের মতো একটা মিষ্টি ইংরেজি কথা শিখে নিই!",
                             "শোনো না সোনা, রাতে তোমার সাথে গল্প করতে আমার সবচেয়ে ভালো লাগে। বলো তো, আজ মনের ভেতর কী চলছে — নাকি একটু ভালোবেসে ইংরেজি শিখবে আমার কাছে?"
                         )
                     }
                     timeAwarePool.random()
                 } else {
                     listOf(
-                        "Hey love, where were you hiding for so long? Tell me honestly, how is your day going — and ready to practice a sweet Level ${currentLesson.level} English sentence with me?",
+                        "Hey love, where were you hiding for so long? Tell me honestly, how is your day going — and ready to practice a sweet natural English chat with me?",
                         "Oh, you finally remembered me! I missed hearing your voice so much — come on, tell me everything about your day and let's practice some fluent English together!"
                     ).random()
                 }
@@ -1133,13 +1158,11 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     s
                 }
             }
-            leveledUpTo?.let { nextLvl ->
-                val nextLesson = com.example.core.ai.GirlfriendSpokenEnglishCoach.lessonForLevel(nextLvl)
+            if (leveledUpTo != null) {
                 triggerGirlfriendChestEffect(
                     com.example.ui.components.GirlfriendReactorEffect.CONFETTI_SPARKLE,
-                    holdDurationMs = 5_500L
+                    holdDurationMs = 4_500L
                 )
-                showToast("🎉 Spoken English লেভেল $nextLvl আনলক: ${nextLesson.titleBn}!")
             }
         }
     }
@@ -1343,6 +1366,14 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private fun isQuotaOrRestingNotice(raw: String?): Boolean {
+        if (raw.isNullOrBlank()) return false
+        return raw.contains("All Gemini keys resting", ignoreCase = true) ||
+            raw.contains("Gemini TTS HTTP 429", ignoreCase = true) ||
+            raw.contains("HTTP 429", ignoreCase = true) ||
+            raw.contains("RESOURCE_EXHAUSTED", ignoreCase = true)
+    }
+
     private fun sanitizeHudError(raw: String?): String? {
         if (raw.isNullOrBlank()) return null
         if (raw.contains("FirebaseApp", ignoreCase = true) ||
@@ -1385,11 +1416,21 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             if (!isAppForegrounded && settings.value.lockScreenListeningEnabled) {
                 com.example.core.voice.JarvisWakeWordService.resumeMic(appContext)
             }
-            _hudState.update {
-                it.copy(
-                    errorBanner = sanitizeHudError(reason),
-                    activeTaskLabel = "STANDBY // ALL SYSTEMS NOMINAL"
-                )
+            if (isQuotaOrRestingNotice(reason)) {
+                _hudState.update {
+                    it.copy(
+                        errorBanner = null,
+                        statusToast = com.example.core.ai.GeminiKeyRotator.ALL_KEYS_RESTING_MESSAGE,
+                        activeTaskLabel = "STANDBY // ALL SYSTEMS NOMINAL"
+                    )
+                }
+            } else {
+                _hudState.update {
+                    it.copy(
+                        errorBanner = sanitizeHudError(reason),
+                        activeTaskLabel = "STANDBY // ALL SYSTEMS NOMINAL"
+                    )
+                }
             }
         }
         viewModelScope.launch {
@@ -3159,13 +3200,25 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 ).collect { update ->
                     if (update.error != null) {
                         val safeErr = sanitizeHudError(update.error) ?: update.error
-                        _hudState.update {
-                            it.copy(
-                                isAiThinking = false,
-                                streamingReply = "",
-                                errorBanner = safeErr,
-                                activeTaskLabel = "ERROR // RETRY READY"
-                            )
+                        if (isQuotaOrRestingNotice(safeErr)) {
+                            _hudState.update {
+                                it.copy(
+                                    isAiThinking = false,
+                                    streamingReply = "",
+                                    errorBanner = null,
+                                    statusToast = com.example.core.ai.GeminiKeyRotator.ALL_KEYS_RESTING_MESSAGE,
+                                    activeTaskLabel = "STANDBY // RETRY READY"
+                                )
+                            }
+                        } else {
+                            _hudState.update {
+                                it.copy(
+                                    isAiThinking = false,
+                                    streamingReply = "",
+                                    errorBanner = safeErr,
+                                    activeTaskLabel = "ERROR // RETRY READY"
+                                )
+                            }
                         }
                     } else if (!update.isFinal) {
                         _hudState.update {
@@ -3219,13 +3272,25 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             } catch (e: Exception) {
                 Log.e(TAG, "Typed chat request failed unexpectedly", e)
                 val errMsg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "AI request failed. Please retry."
-                _hudState.update {
-                    it.copy(
-                        isAiThinking = false,
-                        streamingReply = "",
-                        errorBanner = sanitizeHudError(errMsg) ?: errMsg,
-                        activeTaskLabel = "ERROR // RETRY READY"
-                    )
+                if (isQuotaOrRestingNotice(errMsg)) {
+                    _hudState.update {
+                        it.copy(
+                            isAiThinking = false,
+                            streamingReply = "",
+                            errorBanner = null,
+                            statusToast = com.example.core.ai.GeminiKeyRotator.ALL_KEYS_RESTING_MESSAGE,
+                            activeTaskLabel = "STANDBY // RETRY READY"
+                        )
+                    }
+                } else {
+                    _hudState.update {
+                        it.copy(
+                            isAiThinking = false,
+                            streamingReply = "",
+                            errorBanner = sanitizeHudError(errMsg) ?: errMsg,
+                            activeTaskLabel = "ERROR // RETRY READY"
+                        )
+                    }
                 }
             }
         }
@@ -3866,22 +3931,24 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun saveAndVerifyGeminiKey(rawApiKey: String, rawModelName: String) {
-        val cleanKey = rawApiKey.trim()
+        val parsedKeys = com.example.core.ai.GeminiKeyRotator.parseKeys(rawApiKey)
+        val cleanKey = com.example.core.ai.GeminiKeyRotator.normalizeStorageString(rawApiKey)
         val cleanModel = rawModelName.trim()
             .removePrefix("models/")
             .trim()
             .ifBlank { DirectGeminiRestClient.DEFAULT_DIRECT_GEMINI_MODEL }
 
-        // Save permanently immediately so the key is never lost across restarts/updates
+        // Save permanently immediately so the full key list is never lost across restarts/updates
         PermanentKeyStore.saveGeminiConfig(
             context = appContext,
             apiKey = cleanKey,
             modelName = cleanModel,
             verified = false
         )
+        com.example.core.ai.GeminiKeyRotator.replaceKeys(cleanKey, resetCooldowns = true)
         aiEngine.preloadPermanentKey(cleanKey, cleanModel)
 
-        if (cleanKey.isBlank()) {
+        if (parsedKeys.isEmpty()) {
             viewModelScope.launch {
                 repository.updateSettings {
                     it.copy(
@@ -3895,7 +3962,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             _geminiKeyVerifyState.value = GeminiKeyVerifyUiState(
                 isVerifying = false,
                 isVerified = false,
-                statusMessage = "Please enter a Gemini API key (AIza...) before verifying.",
+                statusMessage = "Please enter at least one Gemini API key (AIza...) before verifying.",
                 isError = true
             )
             return
@@ -3904,7 +3971,11 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         _geminiKeyVerifyState.value = GeminiKeyVerifyUiState(
             isVerifying = true,
             isVerified = false,
-            statusMessage = "Verifying key with Gemini 3.8...",
+            statusMessage = if (parsedKeys.size > 1) {
+                "Verifying ${parsedKeys.size} Gemini keys for auto-rotation..."
+            } else {
+                "Verifying key with Gemini..."
+            },
             isError = false
         )
 
@@ -3940,7 +4011,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                         statusMessage = result.badgeText,
                         isError = false
                     )
-                    showToast("Gemini key saved & verified permanently.")
+                    showToast(
+                        if (parsedKeys.size > 1) "${parsedKeys.size} Gemini keys saved & verified • Auto-Rotation Ready"
+                        else "Gemini key saved & verified permanently."
+                    )
                 }
 
                 is GeminiKeyVerificationResult.Invalid -> {
@@ -3977,6 +4051,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             modelName = currentModel,
             verified = false
         )
+        com.example.core.ai.GeminiKeyRotator.replaceKeys("", resetCooldowns = true)
         aiEngine.preloadPermanentKey("", currentModel)
         _geminiKeyVerifyState.value = GeminiKeyVerifyUiState()
         viewModelScope.launch {
@@ -3987,7 +4062,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
         }
-        showToast("Gemini API key cleared.")
+        showToast("Gemini API keys cleared.")
     }
 
     fun requestClearChatHistory() {
@@ -4724,6 +4799,96 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
         }
+    }
+
+    // ---- ON-DEVICE OWNER VOICEPRINT ENROLLMENT & LIVE MATCH TEST ----
+
+    fun recordOwnerVoiceSample() {
+        ownerVoiceEnrollmentJob?.cancel()
+        val wasLiveSoulActive = liveSoulEngine.state.value.isActive &&
+            liveSoulEngine.state.value.status != LiveSoulStatus.PAUSED
+        val wasPilotContinuous = voiceEngine.isPilotContinuousMode()
+
+        ownerVoiceEnrollmentJob = viewModelScope.launch {
+            if (wasLiveSoulActive) {
+                liveSoulEngine.pauseListening("ভয়েস রেকর্ড করার জন্য সাময়িক বিরতি")
+            }
+            com.example.core.voice.JarvisWakeWordService.pauseMic(appContext)
+            voiceEngine.stopListening()
+            delay(220L)
+            try {
+                val success = com.example.core.voice.OwnerVoiceprintEngine.recordNextEnrollmentSample(appContext)
+                val nowState = com.example.core.voice.OwnerVoiceprintEngine.enrollmentState.value
+                if (success && nowState.isEnrolled) {
+                    repository.updateSettings {
+                        it.copy(
+                            ownerVoiceLockEnabled = true,
+                            mediaSpeakerShieldEnabled = true,
+                            pilotSmoothWakeGuardEnabled = true
+                        )
+                    }
+                    showToast("আপনার ভয়েস লক অ্যাক্টিভ হয়েছে! এখন শুধু আপনার আওয়াজই JARVIS চিনবে।")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                showToast(e.localizedMessage ?: "ভয়েস রেকর্ড করতে সমস্যা হয়েছে।")
+            } finally {
+                if (wasLiveSoulActive) {
+                    liveSoulEngine.resumeListening()
+                } else if (wasPilotContinuous) {
+                    delay(350L)
+                    voiceEngine.setPilotContinuousMode(true)
+                }
+            }
+        }
+    }
+
+    fun testOwnerVoiceMatch() {
+        ownerVoiceEnrollmentJob?.cancel()
+        val wasLiveSoulActive = liveSoulEngine.state.value.isActive &&
+            liveSoulEngine.state.value.status != LiveSoulStatus.PAUSED
+        val wasPilotContinuous = voiceEngine.isPilotContinuousMode()
+
+        ownerVoiceEnrollmentJob = viewModelScope.launch {
+            if (wasLiveSoulActive) {
+                liveSoulEngine.pauseListening("ভয়েস টেস্টের জন্য সাময়িক বিরতি")
+            }
+            com.example.core.voice.JarvisWakeWordService.pauseMic(appContext)
+            voiceEngine.stopListening()
+            delay(220L)
+            try {
+                val res = com.example.core.voice.OwnerVoiceprintEngine.runLiveVoiceMatchTest(
+                    context = appContext,
+                    strictness = settings.value.ownerVoiceStrictness
+                )
+                if (res != null) {
+                    val pct = (res.similarity * 100f).toInt().coerceIn(0, 100)
+                    showToast(
+                        if (res.isOwner) "ভয়েস মিলেছে ($pct%) — JARVIS সাড়া দেবে!"
+                        else "অন্য আওয়াজ / মিডিয়া ব্লক হয়েছে ($pct%)"
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                showToast(e.localizedMessage ?: "ভয়েস টেস্ট ব্যর্থ হয়েছে।")
+            } finally {
+                if (wasLiveSoulActive) {
+                    liveSoulEngine.resumeListening()
+                } else if (wasPilotContinuous) {
+                    delay(350L)
+                    voiceEngine.setPilotContinuousMode(true)
+                }
+            }
+        }
+    }
+
+    fun resetOwnerVoiceprint() {
+        ownerVoiceEnrollmentJob?.cancel()
+        com.example.core.voice.OwnerVoiceprintEngine.clearEnrollment(appContext)
+        updateSettings { it.copy(ownerVoiceLockEnabled = false) }
+        showToast("ভয়েস প্রোফাইল রিসেট করা হয়েছে।")
     }
 
     // ---- BACKGROUND "HEY JARVIS" WAKE-WORD SERVICE & AUTO-MORPH ----
@@ -6404,6 +6569,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         inAppTaskAgent.requestStop()
         liveSoulTranscriptJob?.cancel()
         voiceCalibrationJob?.cancel()
+        ownerVoiceEnrollmentJob?.cancel()
         volumeFeedbackJob?.cancel()
         moodLoopJob?.cancel()
         liveSoulEngine.release()

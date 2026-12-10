@@ -1,10 +1,19 @@
 package com.example.core.voice
 
+import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.AudioAttributes
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioRecord
 import android.media.MediaPlayer
+import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
@@ -17,6 +26,7 @@ import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
+import androidx.core.content.ContextCompat
 import com.example.core.ai.FirebaseSafeGuard
 import com.example.data.AssistantSettings
 import com.example.data.PermanentKeyStore
@@ -41,6 +51,7 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 private const val TAG = "VoiceEngine"
 
@@ -52,7 +63,8 @@ class VoiceEngine(
     private val scope: CoroutineScope,
     private val onCommandRecognized: (String) -> Unit,
     private val onWakeWordTriggered: () -> Unit,
-    private val onVoiceError: (String) -> Unit
+    private val onVoiceError: (String) -> Unit,
+    private val onVoiceStatusNotice: (String) -> Unit = {}
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val geminiTtsClient = GeminiStudioTtsClient()
@@ -69,8 +81,16 @@ class VoiceEngine(
     private var pilotContinuousMode = false
     private var pilotPausedForTask = false
     private var pilotRearmRunnable: Runnable? = null
+    private var pilotGuardJob: Job? = null
+    private var pilotConsecutiveEmptyTimeouts = 0
+    @Volatile
+    private var lastPilotVoiceVerifiedOwner = false
     private var waitingForWakeCommand = false
     private var retriedOfflineThisTurn = false
+    private var retriedCloudFallbackThisTurn = false
+    private var partialCommitRunnable: Runnable? = null
+    private var turnDeliveredThisSession = false
+    private var endOfSpeechFiredThisSession = false
     private var speakJob: Job? = null
     private var visemeJob: Job? = null
     private var mutedBeepStreams = mutableListOf<Int>()
@@ -108,6 +128,9 @@ class VoiceEngine(
 
     fun updateSettings(settings: AssistantSettings) {
         currentSettings = settings
+        com.example.core.ai.GeminiKeyRotator.syncFromRaw(
+            settings.geminiApiKey.trim().ifBlank { PermanentKeyStore.getGeminiApiKey(context) }
+        )
         tts?.setPitch(settings.ttsPitch.coerceIn(0.5f, 2.0f))
         tts?.setSpeechRate(settings.ttsSpeed.coerceIn(0.5f, 2.0f))
         if (_voiceState.value != VoiceState.SPEAKING) {
@@ -119,16 +142,16 @@ class VoiceEngine(
         val fxTag = if (settings.cinematicFilterEnabled) "HUD FX ON" else "HUD FX OFF"
         val voiceName = JarvisThemeModel.resolveEffectiveGeminiVoice(settings)
         val personality = AssistantPersonality.fromId(settings.assistantPersonality).displayName
-        val resolvedKey = FirebaseSafeGuard.resolveDirectGeminiApiKey(
-            settings.geminiApiKey.trim().ifBlank { PermanentKeyStore.getGeminiApiKey(context) }
-        )
+        val rawKeys = settings.geminiApiKey.trim().ifBlank { PermanentKeyStore.getGeminiApiKey(context) }
+        val totalKeys = com.example.core.ai.GeminiKeyRotator.getTotalKeyCount(rawKeys)
+        val activeKeys = com.example.core.ai.GeminiKeyRotator.getActiveKeyCount(rawKeys)
         return when {
-            settings.ttsProvider == "ANDROID_NATIVE" ->
-                "Android TTS (${String.format(Locale.US, "%.2fx", settings.ttsPitch)}) • $fxTag"
-            resolvedKey.isNotBlank() ->
+            totalKeys > 1 && activeKeys > 0 ->
+                "Gemini Voice • $voiceName ($personality) • $activeKeys/$totalKeys Keys • $fxTag"
+            totalKeys > 0 && activeKeys == 0 ->
+                com.example.core.ai.GeminiKeyRotator.ALL_KEYS_RESTING_MESSAGE
+            totalKeys == 1 ->
                 "Gemini Studio Voice • $voiceName ($personality) • $fxTag"
-            settings.androidTtsFallbackEnabled ->
-                "Gemini Key Needed ($voiceName) • Android Fallback ON"
             else ->
                 "Gemini Studio Voice ($voiceName) • Add Gemini Key in Control"
         }
@@ -210,17 +233,23 @@ class VoiceEngine(
         }
     }
 
+    fun isPilotContinuousMode(): Boolean = pilotContinuousMode
+
     /**
-     * Enables/disables invisible ultra-fast continuous listening for Stealth Hands-Free Pilot Mode.
-     * Automatically re-arms silently after timeouts or command execution with zero floating UI bar.
+     * Enables/disables invisible smooth continuous listening for Stealth Hands-Free Pilot Mode.
+     * Uses a single calm on-device Acoustic + Owner Voiceprint + YouTube Speaker Shield monitor
+     * so the mic NEVER bounces up/down every 150ms and only wakes SpeechRecognizer for the owner!
      */
     fun setPilotContinuousMode(enabled: Boolean) {
         pilotContinuousMode = enabled
         pilotPausedForTask = false
+        pilotConsecutiveEmptyTimeouts = 0
+        lastPilotVoiceVerifiedOwner = false
         cancelPilotRearm()
+        stopPilotAcousticGuard()
         if (enabled) {
             if (_voiceState.value != VoiceState.SPEAKING) {
-                schedulePilotRearm(100L)
+                schedulePilotRearm(180L)
             }
         } else {
             stopListening()
@@ -229,19 +258,20 @@ class VoiceEngine(
 
     /**
      * Temporarily pauses the continuous Pilot microphone while an in-app multi-step task is running,
-     * then resumes listening within 120ms as soon as the task completes.
+     * then resumes smoothly as soon as the task completes.
      */
     fun setPilotTaskBusy(busy: Boolean) {
         pilotPausedForTask = busy
         if (busy) {
             cancelPilotRearm()
+            stopPilotAcousticGuard()
             stopRecognizerOnly()
         } else if (pilotContinuousMode && _voiceState.value != VoiceState.SPEAKING) {
-            schedulePilotRearm(120L)
+            schedulePilotRearm(240L)
         }
     }
 
-    fun triggerInstantPilotRearm(delayMs: Long = 140L) {
+    fun triggerInstantPilotRearm(delayMs: Long = 220L) {
         if (pilotContinuousMode && !pilotPausedForTask && _voiceState.value != VoiceState.SPEAKING) {
             schedulePilotRearm(delayMs)
         }
@@ -250,6 +280,22 @@ class VoiceEngine(
     private fun cancelPilotRearm() {
         pilotRearmRunnable?.let { mainHandler.removeCallbacks(it) }
         pilotRearmRunnable = null
+    }
+
+    private fun stopPilotAcousticGuard() {
+        pilotGuardJob?.cancel()
+        pilotGuardJob = null
+    }
+
+    private fun shouldUsePilotAcousticGuard(): Boolean {
+        val hasMicPerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasMicPerm) return false
+        return currentSettings.pilotSmoothWakeGuardEnabled ||
+            (currentSettings.ownerVoiceLockEnabled && OwnerVoiceprintEngine.hasEnrolledProfile(context)) ||
+            currentSettings.mediaSpeakerShieldEnabled
     }
 
     private fun schedulePilotRearm(delayMs: Long) {
@@ -261,14 +307,233 @@ class VoiceEngine(
                 _voiceState.value != VoiceState.SPEAKING &&
                 _voiceState.value != VoiceState.LISTENING
             ) {
-                startRecognitionInternal(forWakeWord = false, silentMode = true)
+                if (shouldUsePilotAcousticGuard()) {
+                    startPilotAcousticGuardMonitor()
+                } else {
+                    startRecognitionInternal(forWakeWord = false, silentMode = true)
+                }
             }
         }
         pilotRearmRunnable = r
         mainHandler.postDelayed(r, delayMs)
     }
 
+    /**
+     * Smooth, single-session on-device AudioRecord guard for Hands-Free Full Pilot.
+     * Eliminates rapid SpeechRecognizer up/down flickering while blocking wind, TV,
+     * YouTube/phone speaker audio, and non-owner voices via OwnerVoiceprintEngine.
+     */
+    @SuppressLint("MissingPermission")
+    private fun startPilotAcousticGuardMonitor() {
+        if (pilotGuardJob?.isActive == true) return
+        if (!pilotContinuousMode || pilotPausedForTask || _voiceState.value == VoiceState.SPEAKING) return
+
+        pilotGuardJob = scope.launch(Dispatchers.IO) {
+            val sampleRate = 16_000
+            val minBuf = AudioRecord.getMinBufferSize(
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(3_200)
+
+            val sources = intArrayOf(
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                MediaRecorder.AudioSource.MIC
+            )
+            var recorder: AudioRecord? = null
+            for (src in sources) {
+                val cand = runCatching {
+                    AudioRecord(
+                        src,
+                        sampleRate,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        minBuf * 2
+                    )
+                }.getOrNull()
+                if (cand != null && cand.state == AudioRecord.STATE_INITIALIZED) {
+                    recorder = cand
+                    break
+                }
+                cand?.release()
+            }
+
+            if (recorder == null) {
+                // Hardware busy: gracefully fall back to calm SpeechRecognizer re-arm
+                if (pilotContinuousMode && !pilotPausedForTask && _voiceState.value != VoiceState.SPEAKING) {
+                    mainHandler.postDelayed(
+                        {
+                            if (pilotContinuousMode && !pilotPausedForTask && _voiceState.value != VoiceState.SPEAKING) {
+                                startRecognitionInternal(forWakeWord = false, silentMode = true)
+                            }
+                        },
+                        900L
+                    )
+                }
+                return@launch
+            }
+
+            var aec: AcousticEchoCanceler? = null
+            var ns: NoiseSuppressor? = null
+            var agc: AutomaticGainControl? = null
+            var triggeredSpeechRecognizer = false
+
+            try {
+                val sessionId = recorder.audioSessionId
+                runCatching {
+                    if (AcousticEchoCanceler.isAvailable()) {
+                        aec = AcousticEchoCanceler.create(sessionId)?.apply { enabled = true }
+                    }
+                }
+                runCatching {
+                    if (NoiseSuppressor.isAvailable()) {
+                        ns = NoiseSuppressor.create(sessionId)?.apply { enabled = true }
+                    }
+                }
+                runCatching {
+                    if (AutomaticGainControl.isAvailable()) {
+                        agc = AutomaticGainControl.create(sessionId)?.apply { enabled = true }
+                    }
+                }
+                recorder.startRecording()
+                _voiceState.value = VoiceState.WAKE_STANDBY
+                _audioLevel.value = 0f
+
+                val frameBytes = ByteArray(2_560) // 80ms @ 16kHz PCM16
+                val onsetFrames = ArrayList<ByteArray>(5)
+                var ambientFloor = 0.008f
+                var lastMediaCheckMs = 0L
+                var mediaOnSpeaker = false
+                var rejectedCooldownUntilMs = 0L
+
+                while (isActive && pilotContinuousMode && !pilotPausedForTask && _voiceState.value != VoiceState.SPEAKING) {
+                    val read = runCatching {
+                        recorder.read(frameBytes, 0, frameBytes.size)
+                    }.getOrDefault(-1)
+                    if (read <= 0) {
+                        delay(20L)
+                        continue
+                    }
+
+                    val nowMs = System.currentTimeMillis()
+                    if (nowMs - lastMediaCheckMs >= 600L) {
+                        lastMediaCheckMs = nowMs
+                        mediaOnSpeaker = currentSettings.mediaSpeakerShieldEnabled &&
+                            OwnerVoiceprintEngine.isExternalMediaPlayingOnPhoneSpeaker(context)
+                    }
+
+                    val chunk = if (read == frameBytes.size) frameBytes.copyOf() else frameBytes.copyOf(read)
+                    OwnerVoiceprintEngine.applyWindCutHighPassInPlace(chunk)
+                    val rms = computePcm16Rms(chunk)
+
+                    if (nowMs < rejectedCooldownUntilMs) {
+                        onsetFrames.clear()
+                        continue
+                    }
+
+                    val triggerFloor = if (mediaOnSpeaker) {
+                        maxOf(ambientFloor * 2.5f, 0.055f)
+                    } else {
+                        maxOf(ambientFloor * 2.2f, 0.015f, currentSettings.liveSoulNoiseGateThreshold)
+                    }
+
+                    val isHumanSpeech = rms >= triggerFloor &&
+                        OwnerVoiceprintEngine.isGenuineHumanSpeechFrame(chunk, mediaOnSpeaker)
+
+                    if (isHumanSpeech) {
+                        onsetFrames.add(chunk)
+                        val hasEnrolled = OwnerVoiceprintEngine.hasEnrolledProfile(context)
+                        val lockActive = currentSettings.ownerVoiceLockEnabled && hasEnrolled
+                        val neededFrames = if (lockActive) 4 else 3
+                        if (onsetFrames.size >= neededFrames) {
+                            val totalBytes = onsetFrames.sumOf { it.size }
+                            val combined = ByteArray(totalBytes)
+                            var offset = 0
+                            for (f in onsetFrames) {
+                                System.arraycopy(f, 0, combined, offset, f.size)
+                                offset += f.size
+                            }
+                            onsetFrames.clear()
+
+                            val verification = OwnerVoiceprintEngine.verifyPcm16Bytes(
+                                pcmBytes = combined,
+                                context = context,
+                                strictness = currentSettings.ownerVoiceStrictness,
+                                isExternalMediaPlaying = mediaOnSpeaker
+                            )
+
+                            val allowedToWake = if (lockActive) {
+                                verification.isOwner
+                            } else {
+                                verification.isHumanVoice && (!mediaOnSpeaker || verification.isOwner)
+                            }
+
+                            if (allowedToWake) {
+                                lastPilotVoiceVerifiedOwner = lockActive && verification.isOwner
+                                triggeredSpeechRecognizer = true
+                                break
+                            } else {
+                                // Silently reject YouTube voice, TV, wind, or another person nearby!
+                                rejectedCooldownUntilMs = nowMs + 420L
+                            }
+                        }
+                    } else {
+                        if (onsetFrames.isNotEmpty() && rms < triggerFloor * 0.65f) {
+                            onsetFrames.clear()
+                        }
+                        if (onsetFrames.isEmpty()) {
+                            ambientFloor = (ambientFloor * 0.94f + rms * 0.06f).coerceIn(0.003f, 0.036f)
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Pilot acoustic guard loop exited safely", e)
+            } finally {
+                runCatching { aec?.release() }
+                runCatching { ns?.release() }
+                runCatching { agc?.release() }
+                runCatching {
+                    if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                        recorder.stop()
+                    }
+                }
+                runCatching { recorder.release() }
+                pilotGuardJob = null
+            }
+
+            if (triggeredSpeechRecognizer && pilotContinuousMode && !pilotPausedForTask && _voiceState.value != VoiceState.SPEAKING) {
+                // Ultra-snappy 35ms HAL release gap so SpeechRecognizer catches the user's words immediately
+                delay(35L)
+                mainHandler.post {
+                    if (pilotContinuousMode && !pilotPausedForTask && _voiceState.value != VoiceState.SPEAKING) {
+                        startRecognitionInternal(forWakeWord = false, silentMode = true)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun computePcm16Rms(pcmBytes: ByteArray): Float {
+        val count = pcmBytes.size / 2
+        if (count <= 0) return 0f
+        var sumSq = 0.0
+        var i = 0
+        while (i < count) {
+            val lo = pcmBytes[i * 2].toInt() and 0xFF
+            val hi = pcmBytes[i * 2 + 1].toInt()
+            val sample = ((hi shl 8) or lo).toShort() / 32768.0
+            sumSq += sample * sample
+            i++
+        }
+        return sqrt(sumSq / count).toFloat().coerceIn(0f, 1f)
+    }
+
     private fun stopRecognizerOnly() {
+        cancelPartialCommitWatchdog()
+        stopPilotAcousticGuard()
         mainHandler.post {
             try {
                 speechRecognizer?.stopListening()
@@ -295,6 +560,8 @@ class VoiceEngine(
         handsFreeActive = false
         waitingForWakeCommand = false
         cancelPilotRearm()
+        cancelPartialCommitWatchdog()
+        stopPilotAcousticGuard()
         mainHandler.post {
             try {
                 speechRecognizer?.stopListening()
@@ -385,19 +652,53 @@ class VoiceEngine(
         return false to isSlow
     }
 
+    private fun cancelPartialCommitWatchdog() {
+        partialCommitRunnable?.let { mainHandler.removeCallbacks(it) }
+        partialCommitRunnable = null
+    }
+
+    private fun schedulePartialCommitWatchdog(delayMs: Long, forWakeWord: Boolean, silentMode: Boolean) {
+        cancelPartialCommitWatchdog()
+        val r = Runnable {
+            partialCommitRunnable = null
+            if (turnDeliveredThisSession) return@Runnable
+            val stable = _partialTranscript.value.trim()
+            if (stable.length >= 2) {
+                turnDeliveredThisSession = true
+                _partialTranscript.value = ""
+                _audioLevel.value = 0f
+                runCatching { speechRecognizer?.cancel() }
+                if (silentMode) {
+                    scheduleRestoreBeepStreams(delayMs = 280L)
+                }
+                Log.i(TAG, "Fast-committed crisp partial transcript right after speech ended: $stable")
+                handleTranscript(stable, forWakeWord)
+            }
+        }
+        partialCommitRunnable = r
+        mainHandler.postDelayed(r, delayMs)
+    }
+
     private fun startRecognitionInternal(
         forWakeWord: Boolean,
         silentMode: Boolean = true,
-        preferOffline: Boolean = false
+        preferOffline: Boolean = false,
+        forceCloud: Boolean = false
     ) {
-        if (!preferOffline) {
+        if (!preferOffline && !forceCloud) {
             retriedOfflineThisTurn = false
+            retriedCloudFallbackThisTurn = false
         }
-        val (isOffline, isSlowNet) = checkNetworkCondition()
-        val useOfflineNow = preferOffline || isOffline
+        cancelPartialCommitWatchdog()
+        turnDeliveredThisSession = false
+        endOfSpeechFiredThisSession = false
 
+        val (isOffline, isSlowNet) = checkNetworkCondition()
         val canOnDevice = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
             runCatching { SpeechRecognizer.isOnDeviceRecognitionAvailable(context) }.getOrDefault(false)
+        // On slow mobile data (2G/3G/weak 4G), prefer zero-latency on-device STT first so JARVIS
+        // hears every word clearly in ~150ms without waiting on slow speech upload!
+        val useOfflineNow = !forceCloud && (preferOffline || isOffline || (isSlowNet && canOnDevice))
 
         if (!SpeechRecognizer.isRecognitionAvailable(context) && !canOnDevice) {
             onVoiceError("Android Speech Recognition service is unavailable on this device.")
@@ -426,8 +727,6 @@ class VoiceEngine(
                         } else {
                             VoiceState.LISTENING
                         }
-                        // Unmute music stream shortly after start beep window, while keeping system/notification muted
-                        // until recognition completes so the stop-listening chime is ALSO 100% silent!
                         if (silentMode) {
                             mainHandler.postDelayed({ unmuteMusicStreamOnly() }, 240L)
                         }
@@ -445,16 +744,27 @@ class VoiceEngine(
                     override fun onBufferReceived(buffer: ByteArray?) = Unit
 
                     override fun onEndOfSpeech() {
+                        endOfSpeechFiredThisSession = true
                         _audioLevel.value = 0f
                         if (silentMode) {
-                            // Silence Google SpeechRecognizer's end-of-speech chime on MIUI/Pixel
                             muteRecognizerBeepStreams(includeMusicChime = true)
                             scheduleRestoreBeepStreams(delayMs = 420L)
+                        }
+                        // Instant-reply guarantee: if partial words are already captured and final server
+                        // packet lags on slow internet, commit within 420ms so JARVIS replies immediately!
+                        if (!turnDeliveredThisSession && _partialTranscript.value.trim().length >= 2) {
+                            schedulePartialCommitWatchdog(
+                                delayMs = if (isSlowNet) 420L else 680L,
+                                forWakeWord = forWakeWord,
+                                silentMode = silentMode
+                            )
                         }
                     }
 
                     override fun onError(error: Int) {
                         runCatching {
+                            cancelPartialCommitWatchdog()
+                            if (turnDeliveredThisSession) return@runCatching
                             _audioLevel.value = 0f
                             if (silentMode) {
                                 scheduleRestoreBeepStreams(delayMs = 360L)
@@ -464,27 +774,44 @@ class VoiceEngine(
                                 error == SpeechRecognizer.ERROR_SERVER ||
                                 (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
                                     error == SpeechRecognizer.ERROR_SERVER_DISCONNECTED)
+                            val isOnDeviceLangMissing = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                (error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
+                                    error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE)
                             val isBenign = error == SpeechRecognizer.ERROR_NO_MATCH ||
                                 error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
 
                             // LOW-NETWORK PARTIAL TRANSCRIPT RESCUE: if weak internet dropped right after
-                            // capturing the user's words in partialResults, deliver it instead of losing their voice!
+                            // capturing the user's words in partialResults, deliver it immediately!
                             val rescuedPartial = _partialTranscript.value.trim()
                             if (rescuedPartial.length >= 2 && (isNetworkOrServerErr || isBenign)) {
+                                turnDeliveredThisSession = true
                                 Log.i(TAG, "Rescued partial transcript on low-network error ($error): $rescuedPartial")
                                 _partialTranscript.value = ""
                                 handleTranscript(rescuedPartial, forWakeWord)
                                 return@runCatching
                             }
 
-                            // AUTOMATIC OFFLINE ON-DEVICE FALLBACK: on weak/dropped network, immediately
-                            // retry with EXTRA_PREFER_OFFLINE / on-device recognizer so JARVIS still hears 100%!
+                            // If on-device language pack isn't installed on this phone and we have internet,
+                            // transparently fall back to cloud recognizer once!
+                            if (useOfflineNow && !isOffline && !retriedCloudFallbackThisTurn &&
+                                (isOnDeviceLangMissing || error == SpeechRecognizer.ERROR_CLIENT)
+                            ) {
+                                retriedCloudFallbackThisTurn = true
+                                Log.w(TAG, "On-device STT unavailable for locale ($error) — falling back to cloud STT")
+                                mainHandler.postDelayed(
+                                    { startRecognitionInternal(forWakeWord, silentMode, preferOffline = false, forceCloud = true) },
+                                    120L
+                                )
+                                return@runCatching
+                            }
+
+                            // AUTOMATIC OFFLINE ON-DEVICE FALLBACK on cloud network errors
                             if (isNetworkOrServerErr && !useOfflineNow && !retriedOfflineThisTurn) {
                                 retriedOfflineThisTurn = true
                                 Log.w(TAG, "SpeechRecognizer network error ($error) — auto-retrying offline on-device STT")
                                 mainHandler.postDelayed(
-                                    { startRecognitionInternal(forWakeWord, silentMode, preferOffline = true) },
-                                    160L
+                                    { startRecognitionInternal(forWakeWord, silentMode, preferOffline = true, forceCloud = false) },
+                                    140L
                                 )
                                 return@runCatching
                             }
@@ -501,13 +828,21 @@ class VoiceEngine(
                                     pilotContinuousMode = false
                                     onVoiceError(mapSpeechError(error))
                                 } else {
-                                    val retryDelay = when {
-                                        isBenign -> 150L
-                                        error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 450L
-                                        error == SpeechRecognizer.ERROR_CLIENT -> 220L
-                                        else -> 650L
+                                    pilotConsecutiveEmptyTimeouts = if (isBenign) {
+                                        (pilotConsecutiveEmptyTimeouts + 1).coerceAtMost(4)
+                                    } else 1
+                                    val calmDelay = if (shouldUsePilotAcousticGuard()) {
+                                        if (isBenign) 280L else 600L
+                                    } else {
+                                        when {
+                                            isBenign && pilotConsecutiveEmptyTimeouts <= 1 -> 650L
+                                            isBenign && pilotConsecutiveEmptyTimeouts == 2 -> 1_300L
+                                            isBenign -> 2_200L
+                                            error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 750L
+                                            else -> 950L
+                                        }
                                     }
-                                    schedulePilotRearm(retryDelay)
+                                    schedulePilotRearm(calmDelay)
                                 }
                             } else {
                                 _voiceState.value = VoiceState.IDLE
@@ -523,6 +858,8 @@ class VoiceEngine(
 
                     override fun onResults(results: Bundle?) {
                         runCatching {
+                            cancelPartialCommitWatchdog()
+                            if (turnDeliveredThisSession) return@runCatching
                             _audioLevel.value = 0f
                             if (silentMode) {
                                 scheduleRestoreBeepStreams(delayMs = 360L)
@@ -540,13 +877,14 @@ class VoiceEngine(
                                     mainHandler.postDelayed({ startRecognitionInternal(true, true) }, 450L)
                                 } else if (pilotContinuousMode && !pilotPausedForTask) {
                                     _voiceState.value = VoiceState.IDLE
-                                    schedulePilotRearm(140L)
+                                    schedulePilotRearm(if (shouldUsePilotAcousticGuard()) 260L else 850L)
                                 } else {
                                     _voiceState.value = VoiceState.IDLE
                                 }
                                 return
                             }
 
+                            turnDeliveredThisSession = true
                             handleTranscript(spoken, forWakeWord)
                         }.onFailure { t ->
                             Log.e(TAG, "SpeechRecognizer onResults handler failed safely", t)
@@ -556,12 +894,23 @@ class VoiceEngine(
 
                     override fun onPartialResults(partialResults: Bundle?) {
                         runCatching {
+                            if (turnDeliveredThisSession) return@runCatching
                             val partial = partialResults
                                 ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                                 ?.firstOrNull()
                                 .orEmpty()
                             if (partial.isNotBlank()) {
                                 _partialTranscript.value = partial
+                                // If end-of-speech already happened or text stops changing on slow net,
+                                // commit promptly so JARVIS starts preparing the reply immediately!
+                                val commitWaitMs = when {
+                                    endOfSpeechFiredThisSession -> if (isSlowNet) 380L else 600L
+                                    isSlowNet -> 1_050L
+                                    else -> 1_450L
+                                }
+                                if (partial.trim().length >= 3) {
+                                    schedulePartialCommitWatchdog(commitWaitMs, forWakeWord, silentMode)
+                                }
                             }
                         }
                     }
@@ -582,18 +931,19 @@ class VoiceEngine(
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, localeTag)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-                if (useOfflineNow || isSlowNet) {
-                    putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, useOfflineNow)
+                if (useOfflineNow) {
+                    putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
                 }
                 if (pilotContinuousMode) {
-                    // Ultra-fast end-of-speech detection so execution begins the moment user finishes speaking
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, if (isSlowNet) 900L else 550L)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, if (isSlowNet) 650L else 400L)
+                    // Razor-sharp end-of-speech endpointing so JARVIS starts replying the instant you stop talking
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, if (isSlowNet) 520L else 440L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, if (isSlowNet) 380L else 320L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 180L)
+                } else {
+                    // Snappy endpointing for tap-to-talk too (cuts 1s+ dead wait on slow data!)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, if (isSlowNet) 700L else 600L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, if (isSlowNet) 520L else 440L)
                     putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 200L)
-                } else if (isSlowNet || useOfflineNow) {
-                    // Generous silence buffer on slow networks so sentences are never cut off early
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1_600L)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1_200L)
                 }
             }
             speechRecognizer?.startListening(intent)
@@ -614,13 +964,40 @@ class VoiceEngine(
     }
 
     private fun handleTranscript(spoken: String, forWakeWord: Boolean) {
+        pilotConsecutiveEmptyTimeouts = 0
         if (!forWakeWord || waitingForWakeCommand) {
             waitingForWakeCommand = false
+            val wasOwnerVerified = lastPilotVoiceVerifiedOwner
+            lastPilotVoiceVerifiedOwner = false
+
+            // Extra YouTube / Phone Speaker dialogue guard for Hands-Free Full Pilot:
+            // If YouTube/media is actively playing out the phone speaker and no Owner Voiceprint
+            // already verified this utterance, require the wake word so YouTube speech never triggers actions!
+            val mediaActiveNow = pilotContinuousMode &&
+                currentSettings.mediaSpeakerShieldEnabled &&
+                OwnerVoiceprintEngine.isExternalMediaPlayingOnPhoneSpeaker(context)
+            if (mediaActiveNow && !wasOwnerVerified) {
+                val wakePhrase = currentSettings.wakeWord.trim().lowercase(Locale.ROOT)
+                val lower = spoken.lowercase(Locale.ROOT)
+                val hasWake = lower.contains(wakePhrase) ||
+                    lower.contains("jarvis") ||
+                    spoken.contains("জার্ভিস") ||
+                    spoken.contains("জারভিস")
+                if (!hasWake) {
+                    Log.i(TAG, "Media Speaker Shield ignored YouTube/background speech: $spoken")
+                    _voiceState.value = VoiceState.IDLE
+                    if (pilotContinuousMode && !pilotPausedForTask) {
+                        schedulePilotRearm(320L)
+                    }
+                    return
+                }
+            }
+
             _voiceState.value = if (handsFreeActive) VoiceState.WAKE_STANDBY else VoiceState.IDLE
             onCommandRecognized(spoken)
             if (pilotContinuousMode && !pilotPausedForTask) {
-                // Re-arm quickly if command executed silently without starting TTS or a busy task
-                schedulePilotRearm(260L)
+                // Return calmly to the smooth guard if command executed silently without TTS or a busy task
+                schedulePilotRearm(340L)
             }
             return
         }
@@ -649,20 +1026,16 @@ class VoiceEngine(
     }
 
     /**
-     * Speaks asynchronously using Gemini Studio Voice (powered by the user's saved Direct Gemini API Key),
-     * playing the cached `.wav` file through Android `MediaPlayer` + real-time 3D lip-sync & Arc Reactor waveform.
+     * Speaks asynchronously using Pure Gemini Studio Voice powered by `GeminiKeyRotator`
+     * (seamless multi-key auto-rotation on HTTP 429/403), playing the cached `.wav` file through
+     * Android `MediaPlayer` + real-time 3D Face lip-sync & Arc Reactor waveform.
      *
-     * Strict Fallback Rule: Built-in Android Google TTS is OFF by default and is NEVER used silently when OFF;
-     * if Gemini TTS returns an error while fallback is OFF, the exact HTTP error banner is displayed on the HUD.
+     * Pure Gemini Policy: NEVER falls back to robotic Android TTS, and NEVER shows red HTTP 429
+     * error banners while another key is available (or when all keys are temporarily resting).
      */
     fun speak(rawText: String, forceSpeak: Boolean = false) {
         if (!currentSettings.ttsEnabled && !forceSpeak) return
-        val cleanText = rawText
-            .replace(Regex("```[\\s\\S]*?```"), " Code block ready on screen. ")
-            .replace(Regex("[#*_`>]"), " ")
-            .replace(Regex("\\s+"), " ")
-            .trim()
-            .take(650)
+        val cleanText = GeminiStudioTtsClient.sanitizeTextForTts(rawText)
         if (cleanText.isBlank()) return
 
         _currentSpokenText.value = cleanText
@@ -671,43 +1044,20 @@ class VoiceEngine(
             cancelPilotRearm()
             stopRecognizerOnly()
         }
-        if (tts == null) initTts()
         stopPlaybackResourcesOnly()
         val settingsSnapshot = currentSettings
 
         speakJob = scope.launch {
             try {
                 val voiceName = JarvisThemeModel.resolveEffectiveGeminiVoice(settingsSnapshot)
-                val useAndroidNativeOnly = settingsSnapshot.ttsProvider == "ANDROID_NATIVE"
-                val allowNativeFallback = useAndroidNativeOnly || settingsSnapshot.androidTtsFallbackEnabled
+                val rawGeminiKeys = settingsSnapshot.geminiApiKey.trim()
+                    .ifBlank { PermanentKeyStore.getGeminiApiKey(context).trim() }
 
-                if (useAndroidNativeOnly) {
-                    speakNativeAndroidTts(
-                        cleanText = cleanText,
-                        settings = settingsSnapshot,
-                        fallbackReason = null
-                    )
-                    return@launch
-                }
-
-                val resolvedGeminiKey = FirebaseSafeGuard.resolveDirectGeminiApiKey(
-                    settingsSnapshot.geminiApiKey.trim()
-                        .ifBlank { PermanentKeyStore.getGeminiApiKey(context) }
-                )
-
-                if (resolvedGeminiKey.isBlank()) {
+                if (!com.example.core.ai.GeminiKeyRotator.hasAnyConfiguredKeys(rawGeminiKeys)) {
                     val missingMsg = "Gemini Studio Voice ($voiceName) requires your Gemini API Key in Control → Direct Gemini AI."
                     _ttsEngineStatus.value = "Gemini API Key Required ($voiceName)"
-                    if (allowNativeFallback) {
-                        speakNativeAndroidTts(
-                            cleanText = cleanText,
-                            settings = settingsSnapshot,
-                            fallbackReason = "Android TTS Fallback Active"
-                        )
-                    } else {
-                        onVoiceError(missingMsg)
-                        onSpeechCompleted()
-                    }
+                    onVoiceStatusNotice(missingMsg)
+                    onSpeechCompleted()
                     return@launch
                 }
 
@@ -716,7 +1066,7 @@ class VoiceEngine(
                 when (
                     val result = geminiTtsClient.synthesizeToWavFile(
                         context = context,
-                        apiKey = resolvedGeminiKey,
+                        apiKey = rawGeminiKeys,
                         settings = settingsSnapshot,
                         text = cleanText
                     )
@@ -735,76 +1085,54 @@ class VoiceEngine(
                             wavEnvelope = envelope,
                             onPlaybackFailed = { errDetail ->
                                 scope.launch {
-                                    if (allowNativeFallback) {
-                                        speakNativeAndroidTts(
-                                            cleanText = cleanText,
-                                            settings = settingsSnapshot,
-                                            fallbackReason = "Playback fallback — Android TTS active"
-                                        )
-                                    } else {
-                                        val err = "Gemini Voice playback failed: $errDetail"
-                                        _ttsEngineStatus.value = err
-                                        onVoiceError(err)
-                                        onSpeechCompleted()
-                                    }
+                                    val err = "Gemini Voice playback interrupted: $errDetail"
+                                    _ttsEngineStatus.value = err
+                                    onVoiceStatusNotice(err)
+                                    onSpeechCompleted()
                                 }
                             }
                         )
                         if (started) return@launch
-                        if (allowNativeFallback) {
-                            speakNativeAndroidTts(
-                                cleanText = cleanText,
-                                settings = settingsSnapshot,
-                                fallbackReason = "MediaPlayer fallback — Android TTS active"
-                            )
-                        } else {
-                            val err = "Gemini Studio Voice could not initialize MediaPlayer."
-                            _ttsEngineStatus.value = err
-                            onVoiceError(err)
-                            onSpeechCompleted()
-                        }
+                        val err = "Gemini Studio Voice could not initialize audio output."
+                        _ttsEngineStatus.value = err
+                        onVoiceStatusNotice(err)
+                        onSpeechCompleted()
+                    }
+
+                    is GeminiTtsSynthesisResult.AllKeysExhausted -> {
+                        // Calm, non-intrusive status notice — NEVER a red HTTP 429 error popup!
+                        _ttsEngineStatus.value = result.reason
+                        onVoiceStatusNotice(result.reason)
+                        onSpeechCompleted()
                     }
 
                     is GeminiTtsSynthesisResult.HttpError -> {
-                        _ttsEngineStatus.value = result.reason
-                        onVoiceError(result.reason)
-                        if (allowNativeFallback) {
-                            speakNativeAndroidTts(
-                                cleanText = cleanText,
-                                settings = settingsSnapshot,
-                                fallbackReason = result.reason
-                            )
+                        if (com.example.core.ai.GeminiKeyRotator.isRotatableHttpCode(result.httpCode) ||
+                            result.reason.contains("429", ignoreCase = true)
+                        ) {
+                            val restingMsg = com.example.core.ai.GeminiKeyRotator.ALL_KEYS_RESTING_MESSAGE
+                            _ttsEngineStatus.value = restingMsg
+                            onVoiceStatusNotice(restingMsg)
                         } else {
-                            onSpeechCompleted()
+                            _ttsEngineStatus.value = result.reason
+                            onVoiceStatusNotice(result.reason)
                         }
+                        onSpeechCompleted()
                     }
 
                     is GeminiTtsSynthesisResult.Failure -> {
                         _ttsEngineStatus.value = result.reason
-                        onVoiceError(result.reason)
-                        if (allowNativeFallback) {
-                            speakNativeAndroidTts(
-                                cleanText = cleanText,
-                                settings = settingsSnapshot,
-                                fallbackReason = result.reason
-                            )
-                        } else {
-                            onSpeechCompleted()
-                        }
+                        onVoiceStatusNotice(result.reason)
+                        onSpeechCompleted()
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (settingsSnapshot.androidTtsFallbackEnabled || settingsSnapshot.ttsProvider == "ANDROID_NATIVE") {
-                    Log.w(TAG, "Speech pipeline recovered via direct native TTS fallback", e)
-                    speakNativeDirect(cleanText, settingsSnapshot, "Recovered via Android TTS")
-                } else {
-                    val errText = "Gemini Voice error: ${e.localizedMessage ?: "Audio link interrupted"}"
-                    _ttsEngineStatus.value = errText
-                    onVoiceError(errText)
-                    onSpeechCompleted()
-                }
+                val errText = "Gemini Voice link interrupted: ${e.localizedMessage ?: "Retrying soon"}"
+                _ttsEngineStatus.value = errText
+                onVoiceStatusNotice(errText)
+                onSpeechCompleted()
             }
         }
     }

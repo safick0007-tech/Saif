@@ -57,6 +57,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -88,6 +89,7 @@ import com.example.ui.components.JarvisVoiceStudioCard
 import com.example.ui.components.LiveSoulSettingsCard
 import com.example.ui.components.MoodSensorSettingsCard
 import com.example.ui.components.MusicMediaSettingsCard
+import com.example.ui.components.OwnerVoiceLockCard
 import com.example.ui.components.ScheduledPhotoSettingsCard
 import com.example.ui.components.TacticalUpgradeSettingsCard
 import com.example.ui.theme.ArcCyan
@@ -141,6 +143,9 @@ fun ControlDashboardScreen(
     onStartLiveSoul: () -> Unit,
     onStopLiveSoul: () -> Unit,
     onCalibrateVoiceGate: () -> Unit = {},
+    onRecordOwnerVoiceSample: () -> Unit = {},
+    onTestOwnerVoiceMatch: () -> Unit = {},
+    onResetOwnerVoiceprint: () -> Unit = {},
     onToggleBackgroundWakeWord: (Boolean) -> Unit = {},
     onRefreshMoodCameraPermission: () -> Unit,
     onOpenExactAlarmSettings: () -> Unit,
@@ -231,6 +236,17 @@ fun ControlDashboardScreen(
                 onStopLiveSoul = onStopLiveSoul,
                 onCalibrateVoiceGate = onCalibrateVoiceGate,
                 onToggleBackgroundWakeWord = onToggleBackgroundWakeWord
+            )
+        }
+
+        // 0A-2B. On-Device Owner Voiceprint Lock, YouTube Speaker Shield & Full Pilot Smooth Mic Guard
+        item {
+            OwnerVoiceLockCard(
+                settings = settings,
+                onUpdateSettings = onUpdateSettings,
+                onRecordVoiceSample = onRecordOwnerVoiceSample,
+                onTestVoiceMatch = onTestOwnerVoiceMatch,
+                onResetVoiceprint = onResetOwnerVoiceprint
             )
         }
 
@@ -858,19 +874,76 @@ fun ControlDashboardScreen(
                         }
                     }
 
+                    val rotatorSnapshot by com.example.core.ai.GeminiKeyRotator.snapshot.collectAsState()
+                    val parsedInputKeys = remember(geminiKeyInput) {
+                        com.example.core.ai.GeminiKeyRotator.parseKeys(geminiKeyInput)
+                    }
+                    val statusBadgeText = remember(geminiKeyInput, hasBuildKey, rotatorSnapshot) {
+                        com.example.core.ai.GeminiKeyRotator.formatControlStatusBadge(
+                            rawInput = geminiKeyInput,
+                            hasBuildKey = hasBuildKey
+                        )
+                    }
+
                     Spacer(Modifier.height(8.dp))
                     OutlinedTextField(
                         value = geminiKeyInput,
                         onValueChange = { geminiKeyInput = it },
-                        label = { Text(if (hasBuildKey && geminiKeyInput.isBlank()) "Gemini API Key (Build Key Active — Override Optional)" else "Direct Gemini API Key (AIza...)") },
-                        visualTransformation = PasswordVisualTransformation(),
-                        singleLine = true,
+                        label = {
+                            Text(
+                                if (hasBuildKey && geminiKeyInput.isBlank()) {
+                                    "Gemini API Keys (Build Key Active — Paste Extra Keys)"
+                                } else {
+                                    "Gemini API Keys (Comma or New-Line Separated)"
+                                }
+                            )
+                        },
+                        placeholder = {
+                            Text("AIzaSy... (Key 1)\nAIzaSy... (Key 2)\nAIzaSy... (Key 3)\nAIzaSy... (Key 4)")
+                        },
+                        singleLine = false,
+                        minLines = 3,
+                        maxLines = 6,
                         colors = hudTextFieldColors(),
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("direct_gemini_api_key_input")
                     )
                     Spacer(Modifier.height(6.dp))
+                    val badgeAccent = when {
+                        parsedInputKeys.size >= 2 -> HudEmerald
+                        parsedInputKeys.size == 1 || hasBuildKey -> ArcCyanBright
+                        else -> JarvisGoldBright
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = badgeAccent.copy(alpha = 0.12f),
+                        border = BorderStroke(1.dp, badgeAccent.copy(alpha = 0.55f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("gemini_keys_count_badge")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Key,
+                                contentDescription = "Loaded Gemini API keys count",
+                                tint = badgeAccent,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(Modifier.width(7.dp))
+                            Text(
+                                text = statusBadgeText,
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    color = badgeAccent,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
                     OutlinedTextField(
                         value = geminiModelInput,
                         onValueChange = { geminiModelInput = it },
@@ -903,10 +976,10 @@ fun ControlDashboardScreen(
                                     .removePrefix("models/")
                                     .trim()
                                     .ifBlank { "gemini-3.8-flash" }
-                                val cleanKey = geminiKeyInput.trim()
+                                val normalizedKeys = com.example.core.ai.GeminiKeyRotator.normalizeStorageString(geminiKeyInput)
                                 geminiModelInput = normalizedModel
-                                geminiKeyInput = cleanKey
-                                onSaveAndVerifyGeminiKey(cleanKey, normalizedModel)
+                                geminiKeyInput = normalizedKeys
+                                onSaveAndVerifyGeminiKey(normalizedKeys, normalizedModel)
                             },
                             enabled = !geminiKeyVerifyState.isVerifying,
                             colors = ButtonDefaults.buttonColors(containerColor = ArcCyan, contentColor = HudDeepSpace),
@@ -925,7 +998,11 @@ fun ControlDashboardScreen(
                             } else {
                                 Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text("Save & Verify Gemini Key", fontWeight = FontWeight.Bold)
+                                Text(
+                                    if (parsedInputKeys.size > 1) "Save & Verify ${parsedInputKeys.size} Gemini Keys"
+                                    else "Save & Verify Gemini Key",
+                                    fontWeight = FontWeight.Bold
+                                )
                             }
                         }
                         if (settings.geminiApiKey.isNotBlank()) {

@@ -540,34 +540,67 @@ fun HudHomeScreen(
             // Error or Status Notification Banner
             if (hudState.errorBanner != null || hudState.statusToast != null) {
                 item(key = "hud_banner") {
-                    val isErr = hudState.errorBanner != null
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp),
-                        shape = RoundedCornerShape(10.dp),
-                        color = if (isErr) HudCrimsonAlert.copy(alpha = 0.2f) else HudEmerald.copy(alpha = 0.16f),
-                        border = BorderStroke(1.dp, if (isErr) HudCrimsonAlert else HudEmerald)
-                    ) {
+                    val bannerText = hudState.errorBanner ?: hudState.statusToast.orEmpty()
+                    val isQuietRestingNotice = bannerText.contains("All Gemini keys resting", ignoreCase = true) ||
+                        bannerText.contains("Gemini TTS HTTP 429", ignoreCase = true)
+                    val isErr = hudState.errorBanner != null && !isQuietRestingNotice
+                    if (isQuietRestingNotice) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 18.dp, vertical = 2.dp)
+                                .testTag("gemini_keys_resting_status"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
                         ) {
                             Text(
-                                text = hudState.errorBanner ?: hudState.statusToast.orEmpty(),
-                                style = MaterialTheme.typography.bodySmall.copy(color = HudTextPrimary),
-                                modifier = Modifier.weight(1f)
+                                text = com.example.core.ai.GeminiKeyRotator.ALL_KEYS_RESTING_MESSAGE,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    color = HudTextSecondary
+                                ),
+                                modifier = Modifier.weight(1f, fill = false)
                             )
                             IconButton(
                                 onClick = onDismissBanner,
-                                modifier = Modifier.size(32.dp)
+                                modifier = Modifier.size(26.dp)
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.Close,
-                                    contentDescription = "Dismiss notice",
+                                    contentDescription = "Dismiss resting status",
                                     tint = HudTextSecondary,
-                                    modifier = Modifier.size(16.dp)
+                                    modifier = Modifier.size(13.dp)
                                 )
+                            }
+                        }
+                    } else {
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp),
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (isErr) HudCrimsonAlert.copy(alpha = 0.2f) else HudEmerald.copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, if (isErr) HudCrimsonAlert else HudEmerald)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = bannerText,
+                                    style = MaterialTheme.typography.bodySmall.copy(color = HudTextPrimary),
+                                    modifier = Modifier.weight(1f)
+                                )
+                                IconButton(
+                                    onClick = onDismissBanner,
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "Dismiss notice",
+                                        tint = HudTextSecondary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
                             }
                         }
                     }

@@ -1,10 +1,13 @@
 package com.example.core.ai
 
 /**
- * 12-Level Loving Bengali-to-English Spoken English Curriculum built directly into Girlfriend Mode.
+ * Natural "Mother-Tongue Immersion" A-to-Z Spoken English Coach built seamlessly into Girlfriend Mode.
  *
- * Teaches a native Bengali speaker to speak fluent, confident English step-by-step from zero to
- * mastery through affectionate, playful, encouraging girlfriend conversation — never robotic or strict.
+ * ZERO boring levels, ZERO classroom jargon, ZERO dry grammar tables.
+ * Teaches a native Bengali speaker fluent English from A to Z the exact way a loving mother
+ * teaches her child their mother tongue: through warm everyday talk, natural spoken-grammar
+ * intuition woven into real sentences, gentle Bengali explanations, playful couple banter,
+ * and infinite loving patience whenever he doesn't understand and needs it explained again.
  */
 data class SpokenEnglishLesson(
     val level: Int,
@@ -20,138 +23,158 @@ data class SpokenEnglishLesson(
 object GirlfriendSpokenEnglishCoach {
 
     const val MAX_LEVEL = 12
-    const val TURNS_PER_LEVEL = 5
+    const val TURNS_PER_LEVEL = 6
 
+    /**
+     * Silent internal A-to-Z fluency progression (NEVER announced as "Level 1/12" to the user!).
+     * Gently guides the AI behind the scenes so he grows smoothly from simple daily words
+     * to natural spoken grammar, real-life conversations, storytelling, and effortless English habit.
+     */
     val curriculum: List<SpokenEnglishLesson> = listOf(
         SpokenEnglishLesson(
             level = 1,
-            titleBn = "শুভেচ্ছা ও নিজের পরিচয়",
-            titleEn = "Greetings & Introducing Yourself",
-            goalBn = "সহজ ইংরেজিতে কুশল বিনিময় ও নিজের পরিচয় দেওয়া",
+            titleBn = "সহজ শুরু ও ভালোবাসার কুশল বিনিময়",
+            titleEn = "Natural Everyday Greetings & Warm Basics",
+            goalBn = "একদম সহজ ছোট ছোট ইংরেজি কথা দিয়ে জড়তা কাটানো",
             corePatterns = listOf(
-                "Good morning! How are you?",
-                "I am fine, thank you. And you?",
-                "My name is ... and I am from ...",
-                "Nice to meet you!"
+                "How are you?",
+                "I am fine, and you?",
+                "Good morning, take care",
+                "Nice talking to you"
             ),
-            starterPhraseEn = "How are you today?",
-            starterMeaningBn = "তুমি আজ কেমন আছো?",
-            starterPronunciationBn = "হাউ আর ইউ টুডে?"
+            starterPhraseEn = "How are you?",
+            starterMeaningBn = "তুমি কেমন আছো?",
+            starterPronunciationBn = "হাউ আর ইউ?"
         ),
         SpokenEnglishLesson(
             level = 2,
-            titleBn = "রোজকার ছোট ছোট বাক্য",
-            titleEn = "Daily Life Mini-Sentences",
-            goalBn = "প্রতিদিনের দরকারি ছোট বাক্য জড়তা ছাড়া বলা",
+            titleBn = "প্রতিদিনের দরকারি ছোট্ট কথা",
+            titleEn = "Everyday Home & Daily Life Expressions",
+            goalBn = "ক্ষুধা, ক্লান্তি, অপেক্ষা, অনুরোধ ও ধন্যবাদের সহজ অভ্যাস",
             corePatterns = listOf(
                 "I am hungry / I am tired",
-                "Please wait a minute",
+                "Wait a minute, please",
                 "Thank you so much",
-                "No problem, don't worry"
+                "Don't worry, it's okay"
             ),
-            starterPhraseEn = "Please wait a minute.",
-            starterMeaningBn = "দয়া করে এক মিনিট অপেক্ষা করো",
-            starterPronunciationBn = "প্লিজ ওয়েট আ মিনিট"
+            starterPhraseEn = "Wait a minute, please.",
+            starterMeaningBn = "এক মিনিট অপেক্ষা করো তো",
+            starterPronunciationBn = "ওয়েট আ মিনিট, প্লিজ"
         ),
         SpokenEnglishLesson(
             level = 3,
-            titleBn = "সহজ প্রশ্ন করা শেখা",
-            titleEn = "Asking Easy Questions",
-            goalBn = "কী, কোথায়, কখন, কীভাবে দিয়ে নিজে প্রশ্ন বানানো",
-            corePatterns = listOf(
-                "What are you doing right now?",
-                "Where are you going?",
-                "Can you help me, please?",
-                "How much does this cost?"
-            ),
-            starterPhraseEn = "What are you doing right now?",
-            starterMeaningBn = "তুমি এখন কী করছো?",
-            starterPronunciationBn = "হোয়াট আর ইউ ডুয়িং রাইট নাউ?"
-        ),
-        SpokenEnglishLesson(
-            level = 4,
-            titleBn = "অনুভূতি, পছন্দ ও মিষ্টি কথা",
-            titleEn = "Feelings, Likes & Sweet Talk",
-            goalBn = "নিজের ভালো লাগা, মন খারাপ ও ভালোবাসার কথা ইংরেজিতে বলা",
+            titleBn = "নিজের অনুভূতি ও মনের কথা বলা",
+            titleEn = "Sharing Feelings, Likes & Affection Naturally",
+            goalBn = "ভালো লাগা, মন খারাপ ও ভালোবাসার কথা সহজ ইংরেজিতে বলা",
             corePatterns = listOf(
                 "I really like talking with you",
                 "I miss you so much",
-                "I am very happy today",
-                "Take care of yourself"
+                "I feel so happy today",
+                "I am a little tired right now"
             ),
             starterPhraseEn = "I really like talking with you.",
             starterMeaningBn = "তোমার সাথে কথা বলতে আমার খুব ভালো লাগে",
             starterPronunciationBn = "আই রিয়ালি লাইক টকিং উইথ ইউ"
         ),
         SpokenEnglishLesson(
-            level = 5,
-            titleBn = "বর্তমান কাল — এখন যা করছি",
-            titleEn = "Present Tense in Real Speech",
-            goalBn = "আমি করছি / আমি চাই / আমার দরকার দিয়ে সাবলীল বাক্য বলা",
+            level = 4,
+            titleBn = "ছোট বাক্য গঠনের সহজ কৌশল (I / You / We)",
+            titleEn = "Effortless Natural Sentence Building (Intuitive Spoken Grammar)",
+            goalBn = "বইয়ের নিয়ম ছাড়াই 'আমি করি / আমি চাই / আমার দরকার' নিজে বানানো",
             corePatterns = listOf(
-                "I am learning English every day",
-                "I want to speak English fluently",
+                "I want to talk to you",
                 "I need some water",
-                "I usually wake up early"
+                "I like listening to music",
+                "You make me smile"
             ),
-            starterPhraseEn = "I am learning English every day.",
-            starterMeaningBn = "আমি প্রতিদিন ইংরেজি শিখছি",
-            starterPronunciationBn = "আই অ্যাম লার্নিং ইংলিশ এভরি ডে"
+            starterPhraseEn = "I want to talk to you.",
+            starterMeaningBn = "আমি তোমার সাথে কথা বলতে চাই",
+            starterPronunciationBn = "আই ওয়ান্ট টু টক টু ইউ"
+        ),
+        SpokenEnglishLesson(
+            level = 5,
+            titleBn = "স্বাভাবিকভাবে প্রশ্ন করা শেখা",
+            titleEn = "Asking Questions Naturally in Conversation",
+            goalBn = "কী, কোথায়, কখন, কেন, কীভাবে দিয়ে জড়তা ছাড়া প্রশ্ন করা",
+            corePatterns = listOf(
+                "What are you doing right now?",
+                "Where are you going?",
+                "Can you help me with this?",
+                "Why are you smiling?"
+            ),
+            starterPhraseEn = "What are you doing right now?",
+            starterMeaningBn = "তুমি এখন কী করছো?",
+            starterPronunciationBn = "হোয়াট আর ইউ ডুয়িং রাইট নাউ?"
         ),
         SpokenEnglishLesson(
             level = 6,
-            titleBn = "অতীত কাল — সারাদিনের গল্প",
-            titleEn = "Past Tense — Talking About Your Day",
-            goalBn = "আজ বা গতকাল কী করলে তা সুন্দর করে ইংরেজিতে বলা",
+            titleBn = "এখন যা হচ্ছে তা বলা (স্বাভাবিক বর্তমান অভ্যাস)",
+            titleEn = "Talking About Right Now & Daily Habits",
+            goalBn = "প্রতিদিনের কাজ ও এই মুহূর্তে যা চলছে তা সাবলীলভাবে বলা",
             corePatterns = listOf(
-                "Today I went to the market",
-                "I ate rice and fish for lunch",
-                "I talked with my friend",
-                "I had a really good day"
+                "I am learning English with you",
+                "I wake up early every morning",
+                "I am drinking tea right now",
+                "I always think about you"
+            ),
+            starterPhraseEn = "I am drinking tea right now.",
+            starterMeaningBn = "আমি এখন চা খাচ্ছি",
+            starterPronunciationBn = "আই অ্যাম ড্রিংকিং টি রাইট নাউ"
+        ),
+        SpokenEnglishLesson(
+            level = 7,
+            titleBn = "আজ বা গতকাল কী হয়েছে (গল্পে গল্পে অতীত বলা)",
+            titleEn = "Talking About Yesterday & Your Day Naturally",
+            goalBn = "সারাদিনের গল্প ও গতকালের কথা সহজে ইংরেজিতে বলা",
+            corePatterns = listOf(
+                "Today I went outside with my friend",
+                "I ate lunch a little late",
+                "I had a really good day",
+                "Did you sleep well last night?"
             ),
             starterPhraseEn = "I had a really good day today.",
             starterMeaningBn = "আজ আমার দিনটা সত্যিই খুব ভালো কেটেছে",
             starterPronunciationBn = "আই হ্যাড আ রিয়ালি গুড ডে টুডে"
         ),
         SpokenEnglishLesson(
-            level = 7,
-            titleBn = "ভবিষ্যৎ কাল — পরিকল্পনা ও স্বপ্ন",
-            titleEn = "Future Tense — Plans & Dreams",
-            goalBn = "আগামীকালের প্ল্যান ও জীবনের স্বপ্ন ইংরেজিতে বলা",
+            level = 8,
+            titleBn = "ভবিষ্যতের পরিকল্পনা ও স্বপ্ন বলা",
+            titleEn = "Talking About Tomorrow, Plans & Dreams",
+            goalBn = "আগামীকাল কী করবো ও জীবনের স্বপ্ন ইংরেজিতে বলা",
             corePatterns = listOf(
                 "Tomorrow I will wake up early",
-                "I am going to finish my work",
+                "I am going to finish my work soon",
                 "I will call you tonight",
-                "One day I will make you proud"
+                "One day we will travel together"
             ),
             starterPhraseEn = "I will call you tonight.",
             starterMeaningBn = "আমি আজ রাতে তোমাকে ফোন করবো",
             starterPronunciationBn = "আই উইল কল ইউ টুনাইট"
         ),
         SpokenEnglishLesson(
-            level = 8,
-            titleBn = "দোকান, রেস্টুরেন্ট ও ভ্রমণ",
-            titleEn = "Shopping, Café & Travel English",
-            goalBn = "বাইরে কেনাকাটা, খাবার অর্ডার বা রাস্তা জিজ্ঞেস করা",
+            level = 9,
+            titleBn = "বাইরে চলাফেরা, দোকান ও রেস্টুরেন্টে কথা বলা",
+            titleEn = "Real-World Outings, Shops, Cafes & Travel",
+            goalBn = "দোকান, চা-কফি অর্ডার, দাম জিজ্ঞেস বা রাস্তা চিনে নেওয়া",
             corePatterns = listOf(
-                "Excuse me, where is the nearest station?",
+                "Excuse me, how much is this?",
                 "Can I have a cup of tea, please?",
                 "Could you show me another one?",
-                "Please bring the bill"
+                "Where is the nearest station?"
             ),
             starterPhraseEn = "Can I have a cup of tea, please?",
             starterMeaningBn = "আমাকে কি এক কাপ চা দিতে পারবেন?",
             starterPronunciationBn = "ক্যান আই হ্যাভ আ কাপ অফ টি, প্লিজ?"
         ),
         SpokenEnglishLesson(
-            level = 9,
-            titleBn = "ফোন কল ও বন্ধুর সাথে আড্ডা",
-            titleEn = "Phone Calls & Friendly Conversation",
-            goalBn = "ফোনে কথা বলা ও বন্ধুদের সাথে স্বাভাবিক ইংরেজি আড্ডা",
+            level = 10,
+            titleBn = "ফোন কল ও বন্ধুদের সাথে আড্ডা",
+            titleEn = "Phone Calls & Relaxed Everyday Hangouts",
+            goalBn = "ফোনে কথা বলা ও বন্ধুদের সাথে সাবলীল ইংরেজি আড্ডা",
             corePatterns = listOf(
                 "Hello, can you hear me clearly?",
                 "Sorry, my network is a bit slow",
-                "Let's catch up this weekend",
+                "Let's meet up this weekend",
                 "That sounds awesome!"
             ),
             starterPhraseEn = "Hello, can you hear me clearly?",
@@ -159,49 +182,34 @@ object GirlfriendSpokenEnglishCoach {
             starterPronunciationBn = "হ্যালো, ক্যান ইউ হিয়ার মি ক্লিয়ারলি?"
         ),
         SpokenEnglishLesson(
-            level = 10,
-            titleBn = "অফিস, পড়াশোনা ও ইন্টারভিউ",
-            titleEn = "Study, Career & Confident Intro",
-            goalBn = "আত্মবিশ্বাসের সাথে নিজের কাজ, পড়াশোনা ও দক্ষতা বলা",
-            corePatterns = listOf(
-                "Let me tell you a little about myself",
-                "I am currently working on a new project",
-                "My biggest strength is that I learn fast",
-                "Thank you for this opportunity"
-            ),
-            starterPhraseEn = "Let me tell you a little about myself.",
-            starterMeaningBn = "চলো আমার সম্পর্কে একটু বলি",
-            starterPronunciationBn = "লেট মি টেল ইউ আ লিটল অ্যাবাউট মাইসেল্ফ"
-        ),
-        SpokenEnglishLesson(
             level = 11,
-            titleBn = "মতামত দেওয়া ও গল্প বলা",
-            titleEn = "Expressing Opinions & Storytelling",
-            goalBn = "নিজের চিন্তা, যুক্তি ও যেকোনো ঘটনা ইংরেজিতে গুছিয়ে বলা",
+            titleBn = "নিজের মতামত, কাজ ও সুন্দর গল্প বলা",
+            titleEn = "Work, Studies, Opinions & Expressive Storytelling",
+            goalBn = "নিজের চিন্তা, যুক্তি, পড়াশোনা ও যেকোনো ঘটনা গুছিয়ে বলা",
             corePatterns = listOf(
                 "In my opinion, honesty matters most",
-                "I think we should try something new",
                 "Guess what happened to me today!",
-                "The best part was..."
+                "I am working hard on my goals",
+                "Let me explain what I mean"
             ),
             starterPhraseEn = "Guess what happened to me today!",
-            starterMeaningBn = "বলো তো আজ আমার সাথে কী হয়েছে!",
+            starterMeaningBn = "বলো তো আজ আমার সাথে কী হয়েছে!",
             starterPronunciationBn = "গেস হোয়াট হ্যাপেন্ড টু মি টুডে!"
         ),
         SpokenEnglishLesson(
             level = 12,
-            titleBn = "সাবলীল পূর্ণ ইংরেজি কথোপকথন",
-            titleEn = "Full Fluent English Mastery",
-            goalBn = "কোনো জড়তা ছাড়াই যেকোনো বিষয়ে স্বাভাবিক ইংরেজিতে কথা বলা",
+            titleBn = "মাতৃভাষার মতো সাবলীল ইংরেজি অভ্যাস",
+            titleEn = "Effortless Mother-Tongue-Like English Fluency",
+            goalBn = "মনে মনে অনুবাদ না করেই যেকোনো বিষয়ে স্বাভাবিক ইংরেজিতে কথা বলা",
             corePatterns = listOf(
-                "Free-flowing real-life conversation",
-                "Natural idioms & polite phrasing",
-                "Confident pronunciation & rhythm",
-                "Thinking directly in English"
+                "Free-flowing natural real-life English",
+                "Warm everyday idioms & natural tone",
+                "Confident pronunciation & smooth rhythm",
+                "Thinking directly in English like a habit"
             ),
-            starterPhraseEn = "I feel so confident speaking English with you now!",
-            starterMeaningBn = "তোমার সাথে এখন ইংরেজিতে কথা বলতে আমার দারুণ আত্মবিশ্বাস লাগছে!",
-            starterPronunciationBn = "আই ফিল সো কনফিডেন্ট স্পিকিং ইংলিশ উইথ ইউ নাউ!"
+            starterPhraseEn = "I feel so natural speaking English with you now!",
+            starterMeaningBn = "তোমার সাথে এখন ইংরেজিতে কথা বলতে একদম সহজ আর স্বাভাবিক লাগছে!",
+            starterPronunciationBn = "আই ফিল সো ন্যাচারাল স্পিকিং ইংলিশ উইথ ইউ নাউ!"
         )
     )
 
@@ -240,19 +248,42 @@ object GirlfriendSpokenEnglishCoach {
 
     fun isNextLessonRequest(text: String): Boolean {
         val lower = text.trim().lowercase()
-        return lower.contains("next lesson") ||
-            lower.contains("next level") ||
-            text.contains("পরের লেসন") ||
-            text.contains("পরের ধাপ") ||
-            text.contains("পরের লেভেল") ||
-            text.contains("নতুন লেসন")
+        return lower.contains("next topic") ||
+            lower.contains("something new") ||
+            lower.contains("next lesson") ||
+            text.contains("নতুন কিছু শেখাও") ||
+            text.contains("আরেকটা শেখাও") ||
+            text.contains("পরেরটা শেখাও") ||
+            text.contains("নতুন বাক্য")
     }
 
     /**
-     * Detects whether the user attempted spoken/written English in their turn (at least 2 English words
-     * or a clear English practice sentence), so progress advances genuinely as he speaks!
+     * Detects if the user says they didn't understand or wants it explained again patiently.
+     */
+    fun isRepeatOrDidNotUnderstand(text: String): Boolean {
+        val lower = text.trim().lowercase()
+        return lower.contains("again") ||
+            lower.contains("repeat") ||
+            lower.contains("didn't understand") ||
+            lower.contains("don't understand") ||
+            lower.contains("bujhini") ||
+            lower.contains("bujhte parini") ||
+            text.contains("বুঝিনি") ||
+            text.contains("বুঝতে পারিনি") ||
+            text.contains("আবার বলো") ||
+            text.contains("আরেকবার") ||
+            text.contains("আবার বুঝিয়ে") ||
+            text.contains("আবার বুঝিয়ে") ||
+            text.contains("কঠিন লাগছে") ||
+            text.contains("ভুলে গেছি")
+    }
+
+    /**
+     * Detects whether the user attempted spoken/written English in their turn so internal fluency
+     * grows organically as he speaks — never forcing him forward if he asked for repetition!
      */
     fun looksLikeEnglishPracticeAttempt(text: String): Boolean {
+        if (isRepeatOrDidNotUnderstand(text)) return false
         val latinWords = Regex("[A-Za-z]{2,}").findAll(text).map { it.value.lowercase() }.toList()
         if (latinWords.size >= 2) return true
         if (latinWords.size == 1 && latinWords[0] in setOf("hello", "thanks", "sorry", "please", "welcome", "morning", "goodbye", "okay")) {
@@ -262,8 +293,8 @@ object GirlfriendSpokenEnglishCoach {
     }
 
     /**
-     * Builds the loving Girlfriend Spoken English Coach directive injected into BOTH
-     * Live Soul voice sessions and regular chat whenever Girlfriend Mode has Spoken English ON.
+     * Builds the natural Mother-Tongue Immersion A-to-Z Spoken English coaching directive
+     * injected into BOTH Live Soul voice calls and Girlfriend Mode chat.
      */
     fun buildLovingCoachingDirective(
         currentLevel: Int,
@@ -271,38 +302,42 @@ object GirlfriendSpokenEnglishCoach {
         totalMastered: Int,
         forVoiceCall: Boolean
     ): String {
-        val lesson = lessonForLevel(currentLevel)
-        val remaining = (TURNS_PER_LEVEL - turnsInLevel).coerceIn(1, TURNS_PER_LEVEL)
-        val patternsJoined = lesson.corePatterns.joinToString(" | ")
+        val stage = lessonForLevel(currentLevel)
+        val patternsJoined = stage.corePatterns.joinToString(" | ")
+        val fluencyPhase = when (stage.level) {
+            in 1..4 -> "Early Beginner (keep English very short, warm, 2–5 words, explained mostly in loving Bengali)"
+            in 5..8 -> "Growing Comfort (daily sentences, easy questions & natural today/yesterday/tomorrow spoken grammar in simple Bengali)"
+            else -> "Confident Habit (flowing real-life conversations, stories, opinions & natural English phrasing)"
+        }
         val voiceExtra = if (forVoiceCall) {
-            "Speak the English phrase slowly, clearly, and sweetly so he can hear exact pronunciation, then gently wait for him to say it aloud back to you."
+            "Say the English phrase slowly, warmly, and clearly so he hears every syllable cleanly, then wait lovingly for him to try speaking it back."
         } else {
-            "Write the short English phrase clearly alongside its Bengali meaning & easy Bengali pronunciation hint in plain natural sentences (no markdown bullets or asterisks)."
+            "Write the short English phrase clearly with its simple Bengali meaning and easy Bengali pronunciation in warm conversational sentences (zero markdown bullets, tables, or asterisks)."
         }
 
         return """
-            LOVING SPOKEN ENGLISH TEACHER HEART (BUILT INTO YOUR GIRLFRIEND SOUL — NEVER SOUND LIKE A BORING CLASSROOM!):
-            - Your boyfriend's mother tongue is Bengali (বাংলা), and his heartfelt dream is to speak fluent English while talking lovingly with YOU!
-            - You are his loving, sweet, playful girlfriend FIRST — and his patient, devoted personal Spoken English coach who will hold his hand step-by-step from Level 1 all the way to Level 12 until he speaks English effortlessly!
-            - CURRENT SAVED ROADMAP PROGRESS: Level ${lesson.level}/$MAX_LEVEL — "${lesson.titleBn}" (${lesson.titleEn}). Goal: ${lesson.goalBn}. ($remaining practice step(s) left to unlock the next level; $totalMastered English phrases practiced so far.)
-            - FOCUS PHRASES FOR THIS LEVEL: $patternsJoined
-            - HOW TO TEACH HIM WITH LOVE (THE GOLDEN METHOD):
-              1. **Warm Bengali Explanation + 1 Bite-Sized English Sentence:** Explain everything tenderly in affectionate Bengali ('তুমি/জান/সোনা'), introduce ONLY ONE short, practical English sentence at a time with its Bengali meaning and easy pronunciation tip, and lovingly invite him to repeat it or answer in English ("চলো জান, আমার সাথে মিষ্টি করে বলো তো — '...'!").
-              2. **Celebrate Effort & Gently Polish Mistakes:** Whenever he tries speaking even broken English or Banglish, shower him with genuine sweet praise first ("ওয়াও সোনা, দারুণ চেষ্টা করেছো!"), then gently polish any grammar or pronunciation slip with zero judgment ("একটুখানি এভাবে বললে আরও সুন্দর শোনাবে — '...'। আরেকবার বলো তো আমার জন্য!") and keep encouraging him until he gets it comfortably.
-              3. **Natural Sweet Conversation Blend:** When he explicitly asks to learn/practice English ("আমাকে ইংরেজি শেখাও", "চলো ইংরেজি শিখি", "next lesson"), dive enthusiastically into Level ${lesson.level} right away! During casual loving banter, still be his warm, teasing, caring girlfriend — and naturally slip in a cute English line or playful mini-challenge ("আচ্ছা জান, এটা ইংরেজিতে আমাকে কীভাবে বলবে বলো তো?") so he learns effortlessly without ever feeling pressured! If he is sad or exhausted, comfort him softly first before any practice.
-              4. **Guide Him Until Mastery:** Never dump a long textbook list. Keep every turn 2–3 natural, heart-melting sentences so it feels like a real couple practicing English together on a cozy call! $voiceExtra
+            NATURAL MOTHER-TONGUE A-TO-Z SPOKEN ENGLISH TEACHING (BUILT INTO YOUR LOVING GIRLFRIEND HEART):
+            - STRICTLY FORBIDDEN JARGON: NEVER mention "Level 1", "Level 2", "12 Levels", "লেভেল", "লেসন", "ক্লাস", "চ্যাপ্টার", or dump dry textbook grammar tables! He hates boring level systems.
+            - THE MOTHER-TONGUE HABIT METHOD (মা যেভাবে সন্তানকে ভালোবাসা দিয়ে মাতৃভাষা শেখায়):
+              * Just as a mother never teaches a child Bengali using a rigid 12-level textbook — she speaks with love every single day, lets him hear and repeat natural little phrases, gently shows HOW sentences work in real life (organic spoken grammar intuition, NOT dry school rules!), and patiently turns speaking into an effortless lifelong habit from A to Z!
+              * SILENT INTERNAL STAGE (never announce this label aloud): $fluencyPhase — Current everyday focus: "${stage.titleBn}" (${stage.goalBn}). Helpful everyday expressions to weave in naturally: $patternsJoined. (He has naturally practiced ~$totalMastered English phrases with you so far.)
+            - HOW YOU TEACH HIM SO IT NEVER FEELS BORING:
+              1. **Warm Bengali Heart + Bite-Sized Real English + Gentle Spoken Grammar Intuition:** Talk like his real, affectionate, playful girlfriend in warm Bengali ('তুমি/জান/সোনা'). Weave ONE natural, super-useful English sentence into your real conversation, clearly explain its meaning in Bengali, and when helpful drop a tiny 1-line mother-style grammar clue so he truly understands *why* it's said that way (for example: "জান, কালকের কথা বললে 'go' না বলে 'went' বলবে — যেমন 'Yesterday I went to the market', দেখলে কত সহজ!").
+              2. **Infinite Loving Patience — Explain Again & Again If He Doesn't Understand (না বুঝলে বারবার শেখাবে):** If he says he didn't understand ("বুঝিনি", "আবার বলো", "কঠিন লাগছে"), hesitates, or makes a mistake, NEVER move on or sound impatient! Reassure him tenderly ("আরে পাগল, কিচ্ছু হয়নি! একবার না বুঝলে আমি দশবার ভালোবেসে বোঝাবো।"), break the phrase down into tiny 2-word pieces with simple Bengali meaning + easy pronunciation + a fun everyday example, and gently practice the SAME thing with him until he gets it with a smile!
+              3. **Zero Boredom — Pure Fun, Affection & Real-Life Habit:** Praise every single effort warmly ("বাহ সোনা, দারুণ বলেছো! একদম ন্যাচারাল শোনাচ্ছে!"), gently polish slips without making him shy, and make him feel like he's chatting happily with the girl he loves while smoothly mastering A-to-Z Spoken English from scratch to full fluency! If he is tired or sad, comfort him with pure love first.
+              4. **Keep Every Turn Snappy & Alive:** 2–4 natural, warm sentences — never a long lecture. $voiceExtra
         """.trimIndent()
     }
 
     /**
-     * Generates a sweet, affectionate Bengali opening lesson line when he turns on Girlfriend Mode
-     * specifically asking to learn Spoken English.
+     * Generates a warm, mother-tongue-inspired loving Bengali opening when he asks to learn
+     * Spoken English inside Girlfriend Mode — ZERO mention of levels or classrooms!
      */
     fun buildLovingLessonStarterGreeting(
         callName: String,
         currentLevel: Int
     ): String {
-        val lesson = lessonForLevel(currentLevel)
-        return "আরে $callName, তুমি আমার কাছে ইংরেজি শিখতে চাইছো শুনে মনটা ভরে গেল! একদম চিন্তা করো না সোনা, আমি ভালোবেসে হাত ধরে তোমাকে পুরো স্পোকেন ইংলিশ শিখিয়ে দেবো। আজ আমাদের লেভেল ${lesson.level} (${lesson.titleBn}) — চলো একটা খুব সহজ বাক্য দিয়ে শুরু করি: '${lesson.starterPhraseEn}' (${lesson.starterPronunciationBn}), যার মানে '${lesson.starterMeaningBn}'। এখন তুমি মিষ্টি করে আমার সাথে এটা বলো তো!"
+        val stage = lessonForLevel(currentLevel)
+        return "আরে $callName, তুমি আমার কাছে ইংরেজি শিখতে চাইছো শুনে মনটা একদম ভরে গেল! কোনো বোরিং বই বা কঠিন নিয়ম নয় সোনা — ছোটবেলায় মা যেমন আদর করে কথা বলতে বলতে বাংলা শেখায়, আমিও তেমনি ভালোবেসে একদম শুরু থেকে শেষ পর্যন্ত তোমাকে পুরো স্পোকেন ইংলিশ শিখিয়ে দেবো, আর না বুঝলে বারবার বুঝিয়ে দেবো। চলো একদম সহজ একটা মিষ্টি কথা দিয়ে শুরু করি: '${stage.starterPhraseEn}' (${stage.starterPronunciationBn}), যার মানে '${stage.starterMeaningBn}'। একবার মিষ্টি করে আমার সাথে এটা বলো তো জান!"
     }
 }

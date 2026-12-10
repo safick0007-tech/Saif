@@ -33,7 +33,7 @@ object PermanentKeyStore {
         modelName: String,
         verified: Boolean
     ) {
-        val cleanKey = apiKey.trim()
+        val cleanKey = com.example.core.ai.GeminiKeyRotator.normalizeStorageString(apiKey)
         val rawCleanModel = modelName.trim().removePrefix("models/").trim()
         val cleanModel = if (rawCleanModel.isBlank() || com.example.core.ai.DirectGeminiRestClient.isDeprecatedModel(rawCleanModel)) {
             DEFAULT_MODEL

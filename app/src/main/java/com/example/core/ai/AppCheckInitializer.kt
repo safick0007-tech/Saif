@@ -76,28 +76,27 @@ object FirebaseSafeGuard {
     }
 
     /**
-     * Resolves a direct Gemini REST/Live API key without touching Firebase:
-     * 1) User-saved key from in-app Control settings (highest priority)
-     * 2) Optional build-time BuildConfig.GEMINI_API_KEY (from Secrets / Codemagic env)
+     * Resolves all configured direct Gemini API keys (user-saved multi-key list or build-time fallback)
+     * and keeps the centralized GeminiKeyRotator pool synchronized.
+     */
+    fun resolveDirectGeminiApiKeys(userSavedKeys: String? = null): List<String> {
+        return GeminiKeyRotator.syncFromRaw(userSavedKeys, includeBuildFallback = true)
+    }
+
+    /**
+     * Resolves a SINGLE active direct Gemini API key (never a comma/newline-joined blob):
+     * 1) Syncs user-saved key(s) from in-app Control settings into GeminiKeyRotator (highest priority)
+     * 2) Falls back to optional build-time BuildConfig.GEMINI_API_KEY (from Secrets / Codemagic env)
      */
     fun resolveDirectGeminiApiKey(userSavedKey: String? = null): String {
-        val fromUser = userSavedKey?.trim().orEmpty()
-        if (fromUser.isNotBlank() && fromUser != GEMINI_KEY_PLACEHOLDER) {
-            return fromUser
-        }
-        val fromBuild = runCatching { BuildConfig.GEMINI_API_KEY.trim() }.getOrDefault("")
-        if (fromBuild.isNotBlank() && fromBuild != GEMINI_KEY_PLACEHOLDER) {
-            return fromBuild
-        }
-        return ""
+        return GeminiKeyRotator.peekActiveKey(userSavedKey, includeBuildFallback = true)
     }
 
     /**
      * Returns true if a build-time GEMINI_API_KEY was injected via Secrets or CI.
      */
     fun hasBuildConfigGeminiKey(): Boolean {
-        val fromBuild = runCatching { BuildConfig.GEMINI_API_KEY.trim() }.getOrDefault("")
-        return fromBuild.isNotBlank() && fromBuild != GEMINI_KEY_PLACEHOLDER
+        return GeminiKeyRotator.parseBuildConfigKeys().isNotEmpty()
     }
 }
 

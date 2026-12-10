@@ -27,6 +27,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -102,9 +103,11 @@ class JarvisAiEngine {
 
     private val httpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(30, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
-            .writeTimeout(30, TimeUnit.SECONDS)
+            .connectionPool(ConnectionPool(5, 5, TimeUnit.MINUTES))
+            .connectTimeout(25, TimeUnit.SECONDS)
+            .readTimeout(28, TimeUnit.SECONDS)
+            .writeTimeout(25, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
             .build()
     }
 
@@ -120,7 +123,9 @@ class JarvisAiEngine {
     val transientStatus: StateFlow<String?> = _transientStatus.asStateFlow()
 
     fun updateRuntimeConfig(settings: AssistantSettings) {
-        runtimeGeminiApiKey.set(settings.geminiApiKey.trim())
+        val normalized = GeminiKeyRotator.normalizeStorageString(settings.geminiApiKey)
+        runtimeGeminiApiKey.set(normalized)
+        GeminiKeyRotator.syncFromRaw(normalized)
         runtimeGroqApiKeys.set(settings.groqApiKeys.trim())
         runtimeDirectModel.set(
             settings.directGeminiModel.trim().removePrefix("models/").trim().ifBlank { DEFAULT_DIRECT_MODEL }
@@ -128,9 +133,9 @@ class JarvisAiEngine {
     }
 
     fun preloadPermanentKey(apiKey: String, modelName: String) {
-        if (apiKey.isNotBlank()) {
-            runtimeGeminiApiKey.set(apiKey.trim())
-        }
+        val normalized = GeminiKeyRotator.normalizeStorageString(apiKey)
+        runtimeGeminiApiKey.set(normalized)
+        GeminiKeyRotator.syncFromRaw(normalized)
         val cleanModel = modelName.trim().removePrefix("models/").trim()
         if (cleanModel.isNotBlank()) {
             runtimeDirectModel.set(cleanModel)
@@ -141,8 +146,10 @@ class JarvisAiEngine {
         apiKey: String,
         modelName: String
     ): GeminiKeyVerificationResult {
+        val normalized = GeminiKeyRotator.normalizeStorageString(apiKey)
+        GeminiKeyRotator.replaceKeys(normalized, resetCooldowns = true)
         return directGeminiClient.verifyApiKey(
-            apiKey = apiKey.trim(),
+            apiKey = normalized,
             model = modelName.trim().removePrefix("models/").trim().ifBlank { DEFAULT_DIRECT_MODEL }
         )
     }
@@ -150,7 +157,10 @@ class JarvisAiEngine {
     private fun resolveDirectGeminiKey(settings: AssistantSettings? = null): String {
         val candidate = settings?.geminiApiKey?.trim()?.takeIf { it.isNotBlank() }
             ?: runtimeGeminiApiKey.get().trim()
-        return FirebaseSafeGuard.resolveDirectGeminiApiKey(candidate).trim()
+        // Sync all saved keys into GeminiKeyRotator and return the normalized pool string (or build key)
+        // so DirectGeminiRestClient rotates across every saved key seamlessly.
+        val synced = GeminiKeyRotator.syncFromRaw(candidate, includeBuildFallback = true)
+        return synced.joinToString("\n")
     }
 
     private fun resolveDirectModel(settings: AssistantSettings? = null): String {
@@ -351,7 +361,7 @@ class JarvisAiEngine {
                     Address him intimately as "$affectionateName".
                     $langInstruction
                     ${if (moodHint.isNotBlank()) moodHint else ""}
-                    ${if (spokenEnglishBlock.isNotBlank()) "You also love gently teaching him Spoken English (Level ${settings.spokenEnglishLevel}/12) inside your sweet talk whenever it fits naturally." else ""}
+                    ${if (spokenEnglishBlock.isNotBlank()) "You also love gently teaching him Spoken English from A to Z like a mother teaching a mother tongue — naturally inside your sweet talk, never mentioning levels or boring rules, and happily explaining again if he doesn't understand." else ""}
                     Be genuinely human: mix sweet love with playful teasing or light cute অভিমান (mock-pouting), and ask him a natural curious question back (about his day, studies, food, or mood). 1–3 lively, heartfelt sentences, zero markdown.
                 """.trimIndent()
             }
@@ -540,9 +550,9 @@ class JarvisAiEngine {
         }
 
         // Primary Gemini path (or immediate fallback from Groq): Direct Gemini REST API
-        // Compact last 6 turns to minimize token usage and keep free-tier API quotas smooth all day
-        val recentContext = history.takeLast(6).joinToString("\n") {
-            "${it.role}: ${it.content.take(260)}"
+        // Compact last 4 turns (~180 chars each) so upload stays <2KB and instant even on slow 2G/3G data
+        val recentContext = history.takeLast(4).joinToString("\n") {
+            "${it.role}: ${it.content.take(180)}"
         }
         val fullPrompt = buildString {
             append(systemPrompt)

@@ -1387,7 +1387,6 @@ class HoloCanvasEngine {
         maxDim: Int = 512
     ): Bitmap = withContext(Dispatchers.IO) {
         val safeMaxDim = maxDim.coerceIn(256, 512)
-        val cleanKey = apiKey.replace("\\s+".toRegex(), "")
         val baseScene = if (referenceBitmapForEdit != null && !editInstructionEn.isNullOrBlank()) {
             editInstructionEn.trim()
         } else {
@@ -1400,48 +1399,80 @@ class HoloCanvasEngine {
             "Create a high-accuracy image strictly depicting: $baseScene. Visual style: ${style.promptDirective}. Depict ONLY $baseScene accurately, centered composition, no watermark, no text clutter."
         }
 
-        // Tier 1: Gemini Native Image Generation Ladder (works on Gemini API keys with image capability)
-        if (cleanKey.isNotBlank()) {
+        // Tier 1 & Tier 2: Gemini Native Image + Imagen Predict with automatic multi-key rotation on HTTP 429 / 403
+        val candidateGeminiKeys = com.example.core.ai.GeminiKeyRotator.acquireCandidateOrder(apiKey)
+        if (candidateGeminiKeys.isNotEmpty()) {
             val geminiImageModels = listOf(
                 PRIMARY_GEMINI_IMAGE_MODEL,
                 "gemini-2.0-flash-exp-image-generation",
                 "gemini-2.0-flash-preview-image-generation"
             )
-            for (modelName in geminiImageModels) {
-                try {
-                    val bmp = callGeminiGenerateImageModel(
-                        apiKey = cleanKey,
-                        modelName = modelName,
-                        prompt = styledPrompt,
-                        referenceBitmap = referenceBitmapForEdit,
-                        maxDim = safeMaxDim
-                    )
-                    if (bmp != null && !bmp.isRecycled) return@withContext bmp
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (t: Throwable) {
-                    Log.w(HOLO_TAG, "Gemini $modelName skipped (${t.message})")
+            for (currentKey in candidateGeminiKeys) {
+                var rotateToNextKey = false
+                for (modelName in geminiImageModels) {
+                    try {
+                        val bmp = callGeminiGenerateImageModel(
+                            apiKey = currentKey,
+                            modelName = modelName,
+                            prompt = styledPrompt,
+                            referenceBitmap = referenceBitmapForEdit,
+                            maxDim = safeMaxDim
+                        )
+                        if (bmp != null && !bmp.isRecycled) {
+                            com.example.core.ai.GeminiKeyRotator.markKeySuccess(currentKey)
+                            return@withContext bmp
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (httpErr: GeminiImageHttpException) {
+                        Log.w(HOLO_TAG, "Gemini $modelName skipped (HTTP ${httpErr.httpCode}: ${httpErr.message})")
+                        if (com.example.core.ai.GeminiKeyRotator.isRotatableHttpCode(httpErr.httpCode)) {
+                            com.example.core.ai.GeminiKeyRotator.markKeyCooldown(
+                                key = currentKey,
+                                httpCode = httpErr.httpCode,
+                                reason = httpErr.message.orEmpty()
+                            )
+                            rotateToNextKey = true
+                            break
+                        }
+                    } catch (t: Throwable) {
+                        Log.w(HOLO_TAG, "Gemini $modelName skipped (${t.message})")
+                    }
                 }
-            }
+                if (rotateToNextKey) continue
 
-            // Tier 2: Google Imagen Predict Ladder on the same Gemini key
-            val imagenModels = listOf(
-                SECONDARY_IMAGEN_MODEL,
-                "imagen-3.0-generate-002"
-            )
-            for (imagenModel in imagenModels) {
-                try {
-                    val bmp = callImagenPredictModel(
-                        apiKey = cleanKey,
-                        modelName = imagenModel,
-                        prompt = styledPrompt,
-                        maxDim = safeMaxDim
-                    )
-                    if (bmp != null && !bmp.isRecycled) return@withContext bmp
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (t: Throwable) {
-                    Log.w(HOLO_TAG, "Imagen $imagenModel skipped (${t.message})")
+                // Tier 2: Google Imagen Predict Ladder on the same active Gemini key
+                val imagenModels = listOf(
+                    SECONDARY_IMAGEN_MODEL,
+                    "imagen-3.0-generate-002"
+                )
+                for (imagenModel in imagenModels) {
+                    try {
+                        val bmp = callImagenPredictModel(
+                            apiKey = currentKey,
+                            modelName = imagenModel,
+                            prompt = styledPrompt,
+                            maxDim = safeMaxDim
+                        )
+                        if (bmp != null && !bmp.isRecycled) {
+                            com.example.core.ai.GeminiKeyRotator.markKeySuccess(currentKey)
+                            return@withContext bmp
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (httpErr: GeminiImageHttpException) {
+                        Log.w(HOLO_TAG, "Imagen $imagenModel skipped (HTTP ${httpErr.httpCode}: ${httpErr.message})")
+                        if (com.example.core.ai.GeminiKeyRotator.isRotatableHttpCode(httpErr.httpCode)) {
+                            com.example.core.ai.GeminiKeyRotator.markKeyCooldown(
+                                key = currentKey,
+                                httpCode = httpErr.httpCode,
+                                reason = httpErr.message.orEmpty()
+                            )
+                            break
+                        }
+                    } catch (t: Throwable) {
+                        Log.w(HOLO_TAG, "Imagen $imagenModel skipped (${t.message})")
+                    }
                 }
             }
         }
@@ -1960,7 +1991,7 @@ class HoloCanvasEngine {
             val raw = resp.body?.string().orEmpty()
             if (resp.code != 200) {
                 val msg = extractError(raw)
-                throw IllegalStateException("Gemini Image ($modelName) HTTP ${resp.code}: $msg")
+                throw GeminiImageHttpException(resp.code, "Gemini Image ($modelName) HTTP ${resp.code}: $msg")
             }
 
             val root = JSONObject(raw)
@@ -2008,7 +2039,7 @@ class HoloCanvasEngine {
         httpClient.newCall(req).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             if (resp.code != 200) {
-                throw IllegalStateException("Imagen ($modelName) HTTP ${resp.code}: ${extractError(raw)}")
+                throw GeminiImageHttpException(resp.code, "Imagen ($modelName) HTTP ${resp.code}: ${extractError(raw)}")
             }
             val preds = JSONObject(raw).optJSONArray("predictions") ?: return null
             for (i in 0 until preds.length()) {
@@ -2314,4 +2345,6 @@ class HoloCanvasEngine {
             raw.take(180)
         }
     }
+
+    private class GeminiImageHttpException(val httpCode: Int, message: String) : IllegalStateException(message)
 }

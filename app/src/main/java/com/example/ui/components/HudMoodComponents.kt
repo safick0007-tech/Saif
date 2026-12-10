@@ -729,9 +729,6 @@ fun GirlfriendModeSettingsCard(
 ) {
     val isActive = settings.assistantPersonality == "GIRLFRIEND"
     val accent = if (isActive) JarvisGoldBright else ArcCyanBright
-    val lesson = com.example.core.ai.GirlfriendSpokenEnglishCoach.lessonForLevel(settings.spokenEnglishLevel)
-    val levelProgress = (settings.spokenEnglishTurnsInLevel.toFloat() /
-        com.example.core.ai.GirlfriendSpokenEnglishCoach.TURNS_PER_LEVEL.toFloat()).coerceIn(0f, 1f)
 
     HudGlassCard(accentGold = isActive) {
         Row(
@@ -760,7 +757,7 @@ fun GirlfriendModeSettingsCard(
                         )
                     )
                     Text(
-                        text = if (isActive) "সক্রিয় • মিষ্টি গল্প + ভালোবেসে স্পোকেন ইংলিশ টিচার (Leda)"
+                        text = if (isActive) "সক্রিয় • মিষ্টি গল্প + ভালোবাসায় সহজ স্পোকেন ইংলিশ (Leda)"
                         else "বন্ধ আছে • চালু করলেই মিষ্টি কথা ও ভালোবেসে ইংরেজি শেখাবে",
                         style = MaterialTheme.typography.labelSmall.copy(
                             color = if (isActive) HudTextPrimary else HudTextSecondary
@@ -784,7 +781,7 @@ fun GirlfriendModeSettingsCard(
 
         Spacer(Modifier.height(8.dp))
 
-        // Built-in Loving Bengali-to-English Spoken English Coach inside Girlfriend Mode (zero separate screen!)
+        // Natural Mother-Tongue A-to-Z Spoken English Coaching inside Girlfriend Mode (zero boring levels!)
         Surface(
             shape = RoundedCornerShape(10.dp),
             color = HudDeepSpace,
@@ -805,14 +802,14 @@ fun GirlfriendModeSettingsCard(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "ভালোবেসে Spoken English শেখা (লেভেল ${lesson.level}/${com.example.core.ai.GirlfriendSpokenEnglishCoach.MAX_LEVEL})",
+                            text = "ভালোবেসে Spoken English শেখানো (A to Z)",
                             style = MaterialTheme.typography.labelMedium.copy(
                                 color = JarvisGoldBright,
                                 fontWeight = FontWeight.Bold
                             )
                         )
                         Text(
-                            text = "${lesson.titleBn} • প্র্যাকটিস: ${settings.spokenEnglishMasteredCount} টি বাক্য",
+                            text = "কোনো লেভেল বা বোরিং নিয়ম ছাড়া — মাতৃভাষা শেখার মতো সহজ অভ্যাস",
                             style = MaterialTheme.typography.labelSmall.copy(color = HudTextPrimary)
                         )
                     }
@@ -832,48 +829,14 @@ fun GirlfriendModeSettingsCard(
                 }
 
                 if (settings.girlfriendSpokenEnglishEnabled) {
-                    LinearProgressIndicator(
-                        progress = { levelProgress.coerceAtLeast(0.08f) },
-                        color = JarvisGoldBright,
-                        trackColor = ArcCyan.copy(alpha = 0.18f),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(5.dp)
-                            .clip(RoundedCornerShape(4.dp))
-                    )
                     Text(
-                        text = "• বাংলায় ভালোবাসার সাথে বুঝিয়ে ধাপে ধাপে শূন্য থেকে সাবলীল ইংরেজি বলা শেখাবে।\n• ভুল হলে মিষ্টি করে শুধরে দেবে এবং প্রতিটি লেভেল শেষ না হওয়া পর্যন্ত গাইড করবে।",
+                        text = "• ছোটবেলায় মায়ের কাছে বাংলা শেখার মতো গল্পে গল্পে সহজ স্পোকেন গ্রামার ও ইংরেজি বলা অভ্যাসে পরিণত করবে।\n• কোনো কিছু না বুঝলে বিরক্ত না হয়ে বারবার ভালোবেসে সহজ করে বুঝিয়ে দেবে।",
                         style = MaterialTheme.typography.bodySmall.copy(color = HudTextPrimary)
                     )
-                    if (settings.spokenEnglishLevel > 1 || settings.spokenEnglishTurnsInLevel > 0) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.End
-                        ) {
-                            Text(
-                                text = "লেভেল ১ থেকে আবার শুরু",
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    color = ArcCyanBright,
-                                    fontWeight = FontWeight.SemiBold
-                                ),
-                                modifier = Modifier
-                                    .testTag("spoken_english_reset_button")
-                                    .clickable {
-                                        onUpdateSettings {
-                                            it.copy(
-                                                spokenEnglishLevel = 1,
-                                                spokenEnglishTurnsInLevel = 0
-                                            )
-                                        }
-                                    }
-                                    .padding(horizontal = 6.dp, vertical = 4.dp)
-                            )
-                        }
-                    }
                 }
 
                 Text(
-                    text = "ভয়েস কমান্ড: \"গার্লফ্রেন্ড মোড ওপেন করো\" / \"আমাকে ইংরেজি শেখাও\" / \"পরের লেসন\"",
+                    text = "ভয়েস কমান্ড: \"গার্লফ্রেন্ড মোড ওপেন করো\" / \"আমাকে ইংরেজি শেখাও\" / \"আবার বুঝিয়ে দাও\"",
                     style = MaterialTheme.typography.labelSmall.copy(
                         color = ArcCyanBright,
                         fontWeight = FontWeight.SemiBold

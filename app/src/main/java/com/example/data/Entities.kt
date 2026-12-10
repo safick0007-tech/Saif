@@ -271,5 +271,9 @@ data class AssistantSettings(
     val spokenEnglishLevel: Int = 1, // Current mastery level (1..12)
     val spokenEnglishTurnsInLevel: Int = 0, // Completed practice turns in current level (0..4)
     val spokenEnglishMasteredCount: Int = 0, // Total English speaking turns practiced
+    val ownerVoiceLockEnabled: Boolean = false, // Only respond to enrolled owner's biometric voiceprint
+    val ownerVoiceStrictness: Float = 0.55f, // 0f = Normal, 0.55f = Balanced, 1f = Strict
+    val mediaSpeakerShieldEnabled: Boolean = true, // Block YouTube / songs / phone speaker audio from triggering mic
+    val pilotSmoothWakeGuardEnabled: Boolean = true, // Smooth acoustic voice-gate + optional wake guard so Full Pilot mic never flickers on/off
     val excludedAccessibilityPackages: Set<String> = emptySet()
 )

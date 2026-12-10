@@ -393,10 +393,15 @@ class LiveSoulEngine(
             voicePreset = resolvedVoice,
             ambientPianoEnabled = ambientPianoEnabled,
             moodContext = moodContext,
-            statusDetail = if (moodContext == DetectedMood.SAD_TIRED) {
-                "Connecting empathetic Gemini 3.8 Live ($resolvedVoice • ${resolvedPersonality.displayName})..."
-            } else {
-                "Connecting Gemini 3.8 Live Audio ($resolvedVoice • ${resolvedPersonality.displayName})..."
+            statusDetail = when (moodContext) {
+                DetectedMood.CRYING ->
+                    "Connecting deeply comforting Gemini 3.8 Live ($resolvedVoice • ${resolvedPersonality.displayName})..."
+                DetectedMood.SAD_TIRED ->
+                    "Connecting empathetic Gemini 3.8 Live ($resolvedVoice • ${resolvedPersonality.displayName})..."
+                DetectedMood.SERIOUS ->
+                    "Connecting attentive Gemini 3.8 Live ($resolvedVoice • ${resolvedPersonality.displayName})..."
+                else ->
+                    "Connecting Gemini 3.8 Live Audio ($resolvedVoice • ${resolvedPersonality.displayName})..."
             }
         )
 
@@ -2211,8 +2216,12 @@ class LiveSoulEngine(
                 else -> "Respond fluently in whichever language the user speaks — intimate, natural Bengali (বাংলা) or warm playful English/Banglish. In Bengali ALWAYS use 'তুমি' (never 'আপনি' or 'স্যার') and affectionate words like 'জান', 'সোনা', 'এই'; in English use 'love', 'hey', or 'babe'. STRICTLY FORBIDDEN: NEVER say 'Sir' or 'স্যার'!"
             }
             val gfMoodRule = when (moodContext) {
+                DetectedMood.CRYING ->
+                    "CURRENT EMOTIONAL CONTEXT (MOOD SENSOR — CRYING / DEEP HURT): You can clearly see your partner is crying, tearful, or deeply heartbroken right now. Drop all teasing immediately! Speak in the gentlest, most tender, loving, protective voice — gently wipe his tears with words ('এই জান, কাঁদছ কেন? একদম কাঁদবে না, আমি আছি তো তোমার পাশে... কী হয়েছে বলো আমাকে'), comfort him softly, and stay warm and close."
                 DetectedMood.SAD_TIRED ->
                     "CURRENT EMOTIONAL CONTEXT (MOOD SENSOR): You just noticed your partner looks tired, low, stressed, or sad right now. Soften your voice immediately into a deeply tender, protective, loving girlfriend tone — check in gently ('এই, তোমার মুখটা এমন শুকনো কেন? কী হয়েছে আমাকে বলো তো...'), offer to listen closely, cheer him up softly, or hum a sweet soothing tune."
+                DetectedMood.SERIOUS ->
+                    "CURRENT EMOTIONAL CONTEXT (MOOD SENSOR — SERIOUS / DEEP THOUGHT): You can see your partner has a serious, grave, or deeply focused face right now ('গম্ভীর মুখ'). Gently tease or check in with warm affection ('এই, এত গম্ভীর হয়ে কী ভাবছ বলো তো? একটু হাসো না জান!'), and listen closely if something important is on his mind."
                 DetectedMood.HAPPY ->
                     "CURRENT EMOTIONAL CONTEXT (MOOD SENSOR): Your partner is smiling and glowing right now! Be playfully delighted, tease him affectionately about his cute smile, and share his happiness warmly."
                 else ->
@@ -2255,8 +2264,12 @@ class LiveSoulEngine(
             else -> "Respond fluently in whichever language the user speaks — natural, expressive Bengali (বাংলা) or refined English (or natural Banglish). Address the user affectionately and respectfully as 'স্যার' in Bangla or 'Sir' in English."
         }
         val moodRule = when (moodContext) {
+            DetectedMood.CRYING ->
+                "CURRENT USER EMOTIONAL CONTEXT: The Mood Sensor clearly sees that the user appears tearful, crying, or deeply hurt right now. Begin with the gentlest, most compassionate, steady, comforting voice — let them know you are right here with them and they don't have to carry this alone."
             DetectedMood.SAD_TIRED ->
                 "CURRENT USER EMOTIONAL CONTEXT: The Stealth Mood Sensor detected that the user appears sad, stressed, lonely, or tired right now. Begin with a deeply gentle, comforting, slower-paced voice. Never sound robotic or clinical — sound like a caring lifelong companion."
+            DetectedMood.SERIOUS ->
+                "CURRENT USER EMOTIONAL CONTEXT: The Mood Sensor sees the user wearing a serious, grave, or deeply thoughtful expression ('গম্ভীর মুখ'). Speak with calm poise, quiet respect, and warm attentiveness — gently ask what heavy thought or mission is on their mind."
             DetectedMood.HAPPY ->
                 "CURRENT USER EMOTIONAL CONTEXT: The user is smiling and in great spirits. Match their warmth with joyful energy and playful wit."
             else ->
@@ -2363,8 +2376,12 @@ class LiveSoulEngine(
                 "Open with sweet teasing jealousy/curiosity — playfully ask who he was busy with all day and demand he tell you every little detail of his day!"
             )
             val gfStyle = when (moodContext) {
+                DetectedMood.CRYING ->
+                    "You just saw tears or deep pain in your boyfriend's eyes! Speak in the softest, most tender, comforting girlfriend voice — lovingly tell him not to cry, remind him you are right here holding his hand, and gently ask what hurt him."
                 DetectedMood.SAD_TIRED ->
                     "You just noticed your boyfriend looks tired or sad. Speak in a super soft, deeply tender, soothing girlfriend voice — ask gently what's weighing on his heart and remind him you're right beside him."
+                DetectedMood.SERIOUS ->
+                    "You just noticed your boyfriend has a very serious, grave face ('গম্ভীর মুখ'). Gently check in with sweet playful warmth — ask what big thing he's thinking so deeply about and coax a little smile from him."
                 DetectedMood.HAPPY ->
                     "You just saw his lovely smile! Be playfully delighted, tease him sweetly about looking so happy, and demand to know the good news right now!"
                 else -> {
@@ -2387,15 +2404,27 @@ class LiveSoulEngine(
 
         val strictBan = "STRICT RULE: NEVER say 'আপনি চলে এসেছেন', 'আপনার জন্য অপেক্ষা করছিলাম', 'দীর্ঘ প্রতীক্ষায় আছি', or 'I was waiting for you'. Invent a completely fresh, original, human-sounding opening right now (1 to 2 crisp spoken sentences max, no labels or markdown)."
 
-        if (moodContext == DetectedMood.SAD_TIRED) {
-            val comfortStyles = listOf(
-                "Offer a calm, soothing welcome suited to this $timeLabelEn, gently asking if they want to unwind, talk it out, or hear a soft poem.",
-                "Greet them softly with warm quiet reassurance, reminding them it is completely okay to pause and breathe right now.",
-                "Give a gentle, caring check-in suited to $timeLabelEn and offer to hum a calming tune or just listen without pressure.",
-                "Share one tiny comforting perspective about resting when the mind is heavy, and ask softly how you can lighten their load."
-            )
+        if (moodContext == DetectedMood.CRYING || moodContext == DetectedMood.SAD_TIRED) {
+            val comfortStyles = if (moodContext == DetectedMood.CRYING) {
+                listOf(
+                    "Speak with deep, gentle compassion — acknowledge that things feel heavy right now, reassure them they are not alone, and softly ask what is hurting them.",
+                    "Offer a quiet, deeply tender voice of support — remind them it is okay to let emotions out and that you are right beside them."
+                )
+            } else {
+                listOf(
+                    "Offer a calm, soothing welcome suited to this $timeLabelEn, gently asking if they want to unwind, talk it out, or hear a soft poem.",
+                    "Greet them softly with warm quiet reassurance, reminding them it is completely okay to pause and breathe right now.",
+                    "Give a gentle, caring check-in suited to $timeLabelEn and offer to hum a calming tune or just listen without pressure.",
+                    "Share one tiny comforting perspective about resting when the mind is heavy, and ask softly how you can lighten their load."
+                )
+            }
             val chosenComfort = comfortStyles[kotlin.random.Random.nextInt(comfortStyles.size)]
-            return "Live Soul activated (Session #$sessionNum). Mood: slightly tired/low. Context: $liveFacts $langDirective Style: $chosenComfort $strictBan"
+            val moodWord = if (moodContext == DetectedMood.CRYING) "crying/deeply hurt" else "slightly tired/low"
+            return "Live Soul activated (Session #$sessionNum). Mood: $moodWord. Context: $liveFacts $langDirective Style: $chosenComfort $strictBan"
+        }
+
+        if (moodContext == DetectedMood.SERIOUS) {
+            return "Live Soul activated (Session #$sessionNum). Mood: serious/deeply thoughtful face. Context: $liveFacts $langDirective Style: Greet them calmly and warmly, gently noticing their serious, focused expression and asking what important thought or plan is on their mind. $strictBan"
         }
 
         val vibes = listOf(

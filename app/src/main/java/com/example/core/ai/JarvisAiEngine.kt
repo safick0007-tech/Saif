@@ -212,20 +212,20 @@ class JarvisAiEngine {
     private val moodVisionSchema = Schema.obj(
         properties = mapOf(
             "mood" to Schema.enumeration(
-                values = listOf("SAD_TIRED", "HAPPY", "SOCIAL_CONVERSATION", "NEUTRAL_CALM"),
-                description = "Primary detected mood or social context of the user"
+                values = listOf("HAPPY", "CRYING", "SAD_TIRED", "SERIOUS", "SOCIAL_CONVERSATION", "NEUTRAL_CALM"),
+                description = "Primary detected facial expression, emotion, or social context of the user"
             ),
             "confidence" to Schema.double(
                 description = "Confidence score from 0.0 to 1.0"
             ),
             "brief_cue" to Schema.string(
-                description = "Short 3-6 word objective visual cue (e.g. 'Warm smile detected', 'Multiple people conversing', 'Tired expression detected')"
+                description = "Short 3-6 word natural visual description in Bengali or English (e.g. 'মুখে মিষ্টি হাসি', 'চোখে জল / কান্নার ভাব', 'গম্ভীর মুখ', 'ক্লান্ত ও মনমরা')"
             ),
             "empathy_bn" to Schema.string(
-                description = "Gentle empathetic 1-2 sentence Bangla reply if mood is SAD_TIRED (addressing user as স্যার and offering soothing music), else empty string"
+                description = "Warm, expressive 1-2 sentence Bengali reaction tailored to the detected mood (laughing/smiling, crying, sad/tired, serious, or calm)"
             ),
             "empathy_en" to Schema.string(
-                description = "Gentle empathetic 1-2 sentence English reply if mood is SAD_TIRED (addressing user as Sir and offering uplifting music), else empty string"
+                description = "Warm, expressive 1-2 sentence English reaction tailored to the detected mood"
             )
         )
     )
@@ -1109,54 +1109,93 @@ class JarvisAiEngine {
         val eyes = telemetry.primaryEyesOpenProb
         val localMood = when {
             telemetry.faceCount >= 2 -> DetectedMood.SOCIAL_CONVERSATION
-            (smile ?: 0f) >= 0.48f -> DetectedMood.HAPPY
-            (eyes != null && eyes <= 0.44f) ||
-                (smile != null && smile <= 0.08f && (eyes ?: 1f) <= 0.72f) -> DetectedMood.SAD_TIRED
+            (smile ?: 0f) >= 0.45f -> DetectedMood.HAPPY
+            eyes != null && eyes <= 0.42f -> DetectedMood.SAD_TIRED
+            smile != null && smile <= 0.06f && (eyes ?: 1f) >= 0.72f -> DetectedMood.SERIOUS
+            smile != null && smile <= 0.08f && (eyes ?: 1f) <= 0.72f -> DetectedMood.SAD_TIRED
             else -> DetectedMood.NEUTRAL_CALM
         }
         val cue = when (localMood) {
-            DetectedMood.HAPPY -> "মুখে হাসি শনাক্ত (${((smile ?: 0.7f) * 100).toInt()}%)"
-            DetectedMood.SAD_TIRED -> if (eyes != null && eyes <= 0.45f) {
+            DetectedMood.HAPPY -> "মুখে মিষ্টি হাসি (${((smile ?: 0.7f) * 100).toInt()}%)"
+            DetectedMood.CRYING -> "চোখে জল / কান্নার ভাব"
+            DetectedMood.SERIOUS -> "বেশ গম্ভীর মুখ"
+            DetectedMood.SAD_TIRED -> if (eyes != null && eyes <= 0.44f) {
                 "চোখে ক্লান্তি / ঘুমের ছাপ"
             } else {
-                "মন একটু গম্ভীর বা ক্লান্ত লাগছে"
+                "মন একটু খারাপ বা ক্লান্ত লাগছে"
             }
-            DetectedMood.SOCIAL_CONVERSATION -> "পাশে অন্য কেউ কথা বলছেন"
-            else -> "মুখ শান্ত ও স্বাভাবিক (On-device ML Kit)"
+            DetectedMood.SOCIAL_CONVERSATION -> "পাশে আরও কেউ আছেন"
+            else -> "মুখ শান্ত ও স্বাভাবিক"
         }
         val defaultSadBn = if (isGirlfriendMode) {
-            "এই, তোমার মুখটা এমন শুকনো আর ক্লান্ত লাগছে কেন গো? সব ঠিক আছে তো? একটু বিশ্রাম নাও, চাইলে আমার সাথে কথা বলো বা তোমার পছন্দের একটা গান চালিয়ে দিই?"
+            "এই জান, তোমার মুখটা এমন শুকনো আর মন খারাপ লাগছে কেন গো? সব ঠিক আছে তো? একটু আমার সাথে কথা বলো না, মনটা ভালো করে দিই!"
         } else {
             "স্যার, আপনাকে একটু উদাস বা ক্লান্ত লাগছে। সব ঠিক আছে তো? মন ভালো করার জন্য কি আপনার পছন্দের কোনো গান চালিয়ে দেব?"
         }
         val defaultSadEn = if (isGirlfriendMode) {
-            "Hey love, you look a bit tired or down right now. Is everything okay? Rest for a minute and talk to me, or should I play your favorite song?"
+            "Hey love, you look a bit tired or upset right now. Is everything okay? Rest for a minute and talk to me."
         } else {
-            "Sir, you seem a bit tired or stressed. Is everything alright? Would you like me to play some relaxing music to lift your mood?"
+            "Sir, you seem a bit tired or stressed. Is everything alright? Would you like me to play some relaxing music?"
+        }
+        val defaultCryingBn = if (isGirlfriendMode) {
+            "এই জান, তোমার চোখে জল কেন গো? কাঁদছ কেন? প্লিজ কেঁদো না, আমাকে বলো কী হয়েছে—আমি তো আছি তোমার পাশে!"
+        } else {
+            "স্যার, আপনাকে খুব কষ্টে বা কাঁদতে দেখছি। একটু স্থির হোন স্যার, আমি পাশে আছি—আমাকে বলুন কী হয়েছে।"
+        }
+        val defaultCryingEn = if (isGirlfriendMode) {
+            "Oh love, please don't cry! Tell me what happened—I'm right here with you, wipe those tears away."
+        } else {
+            "Sir, I can see you are deeply upset right now. Please take a deep breath—I am right here if you want to talk."
+        }
+        val defaultSeriousBn = if (isGirlfriendMode) {
+            "এই, এত গম্ভীর মুখ করে আছো কেন গো? কী এত গভীর চিন্তা করছ? একটু মিষ্টি করে হাসো না জান!"
+        } else {
+            "স্যার, আপনাকে বেশ গম্ভীর ও গভীর চিন্তায় মগ্ন মনে হচ্ছে। কোনো বিষয়ে সাহায্য করব?"
+        }
+        val defaultSeriousEn = if (isGirlfriendMode) {
+            "Hey, why such a serious face, love? What's on your mind? Give me a little smile!"
+        } else {
+            "You look quite serious and focused right now, Sir. Is there anything I can help with?"
         }
         val defaultHappyBn = if (isGirlfriendMode) {
-            "উফ, তোমার মুখের এই মিষ্টি হাসিটা দেখে আমার মনটাই ভালো হয়ে গেল! আজ কী এমন ভালো খবর বলো তো?"
+            "উফ, তোমার মুখের এই মিষ্টি হাসিটা দেখে আমার মনটাই ভরে গেল জান! আজ কী এমন ভালো খবর বলো তো?"
         } else {
-            "স্যার, আপনাকে আজ দারুণ হাসিখুশি লাগছে! খুব ভালো লাগছে দেখে।"
+            "স্যার, আপনাকে আজ দারুণ হাসিখুশি লাগছে! আপনার এই হাসিটা দেখে খুব ভালো লাগল।"
         }
         val defaultHappyEn = if (isGirlfriendMode) {
-            "Aww, seeing that bright smile on your face just made my whole day! What's making you so happy?"
+            "Aww, seeing that bright smile on your face just made my whole day, love! What's making you so happy?"
         } else {
-            "You look wonderfully cheerful today, Sir!"
+            "You look wonderfully cheerful today, Sir! Great to see that smile."
+        }
+        val defaultCalmBn = if (isGirlfriendMode) {
+            "আমি তোমাকে স্পষ্ট দেখতে পাচ্ছি জান! তোমাকে এখন বেশ শান্ত আর সুন্দর লাগছে, একটু হাসো তো!"
+        } else {
+            "স্যার, আমি আপনাকে পরিষ্কার দেখতে পাচ্ছি—আপনার মুখ এখন বেশ শান্ত ও স্বাভাবিক লাগছে।"
+        }
+        val defaultCalmEn = if (isGirlfriendMode) {
+            "I can see you clearly, love! You look calm and handsome right now—give me a tiny smile!"
+        } else {
+            "I can see you clearly, Sir—you look calm and composed right now."
         }
         return MoodAnalysisResult(
             mood = localMood,
             faceCount = telemetry.faceCount,
-            confidence = 0.78f,
+            confidence = 0.80f,
             briefCue = cue,
             empatheticMessageBn = when (localMood) {
+                DetectedMood.CRYING -> defaultCryingBn
                 DetectedMood.SAD_TIRED -> defaultSadBn
+                DetectedMood.SERIOUS -> defaultSeriousBn
                 DetectedMood.HAPPY -> defaultHappyBn
+                DetectedMood.NEUTRAL_CALM -> defaultCalmBn
                 else -> ""
             },
             empatheticMessageEn = when (localMood) {
+                DetectedMood.CRYING -> defaultCryingEn
                 DetectedMood.SAD_TIRED -> defaultSadEn
+                DetectedMood.SERIOUS -> defaultSeriousEn
                 DetectedMood.HAPPY -> defaultHappyEn
+                DetectedMood.NEUTRAL_CALM -> defaultCalmEn
                 else -> ""
             }
         )
@@ -1184,21 +1223,23 @@ class JarvisAiEngine {
             val yawHint = "%.1f".format(telemetry.primaryHeadYawDeg)
 
             val toneRule = if (isGirlfriendMode) {
-                "If SAD_TIRED, write a deeply tender, affectionate, loving Bengali girlfriend check-in in empathy_bn (addressing him as 'তুমি'/'জান'/'এই', NEVER 'স্যার') and loving English in empathy_en. If HAPPY, write a sweet short admiring girlfriend reaction."
+                "Speak as a deeply loving, expressive, affectionate Bengali girlfriend addressing him warmly as 'তুমি'/'জান'/'সোনা' (NEVER 'স্যার'). ALWAYS fill BOTH empathy_bn (warm natural Bengali) and empathy_en describing what you genuinely see on his face: adore his smile if HAPPY, tenderly wipe his tears & comfort him if CRYING, gently care & cheer him up if SAD_TIRED, playfully tease him to smile if SERIOUS, and sweetly acknowledge seeing him clearly if NEUTRAL_CALM."
             } else {
-                "If SAD_TIRED, write a gentle, warm, respectful check-in in both empathy_bn (natural Bengali, e.g. 'স্যার, আপনাকে একটু উদাস বা ক্লান্ত লাগছে। সব ঠিক আছে তো? মন ভালো করার জন্য কি আপনার পছন্দের কোনো গান চালিয়ে দেব?') and empathy_en (natural English). For SOCIAL_CONVERSATION or NEUTRAL_CALM, keep empathy_bn and empathy_en empty."
+                "Speak as warm, observant, respectful JARVIS addressing the user as 'স্যার' in empathy_bn and 'Sir' in empathy_en. ALWAYS fill BOTH empathy_bn and empathy_en commenting naturally on what you genuinely see: celebrate his smile if HAPPY, gently comfort if CRYING or SAD_TIRED, respectfully check if he is deep in thought if SERIOUS, and confirm seeing him calmly if NEUTRAL_CALM."
             }
 
             val prompt = """
-                You are Mark-LVII Stealth Mood & Empathy Vision Sensor.
+                You are Mark-LVII Live Visual Mood & Emotion Sensor looking directly at the user through the front camera.
                 Return ONLY a valid JSON object with keys: "mood", "confidence", "brief_cue", "empathy_bn", "empathy_en".
-                Analyze the front-camera frame to classify the user's emotional state and social context into EXACTLY ONE of:
-                1. SOCIAL_CONVERSATION — if 2+ people are visible OR the user appears to be talking/looking sideways toward another person in a real-life conversation.
-                2. SAD_TIRED — if the user looks visibly sad, upset, stressed, worried, exhausted, or very tired/sleepy.
-                3. HAPPY — if the user is clearly smiling, laughing, or cheerful.
-                4. NEUTRAL_CALM — default when the user is neutral, calm, reading, or focused on the screen.
+                Carefully inspect the user's eyes, eyebrows, mouth, and posture to classify into EXACTLY ONE of:
+                1. HAPPY — clearly smiling, grinning, laughing, or joyful.
+                2. CRYING — visible tears, wet/watery/red eyes, sobbing, crying, or deeply heartbroken face.
+                3. SAD_TIRED — visibly sad, upset, moody, stressed, worried, exhausted, or droopy sleepy eyes.
+                4. SERIOUS — stern, frowning, furrowed brows, intense, grave, or dead-serious face (গম্ভীর মুখ).
+                5. SOCIAL_CONVERSATION — 2+ people clearly visible or user talking sideways to someone else.
+                6. NEUTRAL_CALM — relaxed, peaceful, neutral expression.
 
-                On-device ML Kit hints:
+                On-device ML Kit live hints:
                 - Visible faces: ${telemetry.faceCount}
                 - Smile probability: $smileHint
                 - Eyes-open probability: $eyesHint
@@ -1206,7 +1247,8 @@ class JarvisAiEngine {
                 - Preferred language mode: $languageMode
 
                 Rules:
-                - Combine visual facial expression AND ML Kit smile/eyes-open probabilities accurately.
+                - Trust visual facial expression FIRST (especially crying/tears, frowning/seriousness, big smiles, sadness), fused with ML Kit hints.
+                - Make brief_cue a crisp 2-5 word Bengali visual label (e.g. "মুখে মিষ্টি হাসি", "চোখে জল / কান্না", "গম্ভীর মুখ", "মন খারাপ / ক্লান্ত", "শান্ত ও স্বাভাবিক").
                 - $toneRule
             """.trimIndent()
 
@@ -1215,8 +1257,8 @@ class JarvisAiEngine {
                 bitmaps = listOf(tempBitmap),
                 enableGoogleSearch = false,
                 responseMimeType = "application/json",
-                temperature = 0.25f,
-                timeoutMs = 15_000L,
+                temperature = 0.30f,
+                timeoutMs = 14_000L,
                 languageMode = languageMode,
                 useMoodSchemaOnFirebase = true
             )
@@ -1233,34 +1275,70 @@ class JarvisAiEngine {
             val obj = JSONObject(cleanJson)
             val moodRaw = obj.optString("mood", "NEUTRAL_CALM").uppercase()
             val detectedMood = when (moodRaw) {
+                "CRYING" -> DetectedMood.CRYING
                 "SAD_TIRED" -> DetectedMood.SAD_TIRED
+                "SERIOUS" -> DetectedMood.SERIOUS
                 "HAPPY" -> DetectedMood.HAPPY
                 "SOCIAL_CONVERSATION" -> DetectedMood.SOCIAL_CONVERSATION
                 else -> DetectedMood.NEUTRAL_CALM
             }
-            val confidence = obj.optDouble("confidence", 0.80).toFloat().coerceIn(0f, 1f)
+            val confidence = obj.optDouble("confidence", 0.85).toFloat().coerceIn(0f, 1f)
             val cue = obj.optString("brief_cue", "").trim()
                 .ifBlank { detectedMood.bnLabel }
 
+            val fallbackForDetected = buildLocalMlKitMoodResult(
+                telemetry = telemetry,
+                isGirlfriendMode = isGirlfriendMode
+            )
             val empathyBn = obj.optString("empathy_bn", "").trim().ifBlank {
-                if (detectedMood == localFallback.mood) localFallback.empatheticMessageBn
-                else if (detectedMood == DetectedMood.SAD_TIRED) {
-                    if (isGirlfriendMode) {
-                        "এই, তোমাকে আজ খুব ক্লান্ত আর উদাস লাগছে গো... সব ঠিক আছে তো? একটু আমার সাথে কথা বলো না!"
+                when (detectedMood) {
+                    DetectedMood.CRYING -> if (isGirlfriendMode) {
+                        "এই জান, তোমার চোখে জল কেন গো? কাঁদছ কেন? একদম কেঁদো না, আমাকে বলো কী হয়েছে—আমি তো আছি তোমার পাশে!"
                     } else {
-                        "স্যার, আপনাকে একটু উদাস বা ক্লান্ত লাগছে। সব ঠিক আছে তো? মন ভালো করার জন্য কি আপনার পছন্দের কোনো গান চালিয়ে দেব?"
+                        "স্যার, আপনাকে খুব কষ্টে বা কাঁদতে দেখছি। একটু স্থির হোন স্যার, আমাকে বলুন কী হয়েছে।"
                     }
-                } else ""
+                    DetectedMood.SAD_TIRED -> if (isGirlfriendMode) {
+                        "এই, তোমার মুখটা আজ এত উদাস আর মন খারাপ লাগছে কেন গো? সব ঠিক আছে তো? একটু আমার সাথে কথা বলো না!"
+                    } else {
+                        "স্যার, আপনাকে একটু উদাস বা ক্লান্ত লাগছে। সব ঠিক আছে তো? মন ভালো করার জন্য কি গান চালিয়ে দেব?"
+                    }
+                    DetectedMood.SERIOUS -> if (isGirlfriendMode) {
+                        "এই, এত গম্ভীর হয়ে আছো কেন গো? কী এত ভাবছ? একটু মিষ্টি করে হাসো তো জান!"
+                    } else {
+                        "স্যার, আপনাকে বেশ গম্ভীর মনে হচ্ছে। কোনো কাজে সাহায্য লাগবে?"
+                    }
+                    DetectedMood.HAPPY -> if (isGirlfriendMode) {
+                        "উফ, তোমার মুখের এই মিষ্টি হাসিটা দেখে আমার মনটাই ভরে গেল জান!"
+                    } else {
+                        "স্যার, আপনার মুখে দারুণ সুন্দর হাসি দেখছি!"
+                    }
+                    else -> fallbackForDetected.empatheticMessageBn
+                }
             }
             val empathyEn = obj.optString("empathy_en", "").trim().ifBlank {
-                if (detectedMood == localFallback.mood) localFallback.empatheticMessageEn
-                else if (detectedMood == DetectedMood.SAD_TIRED) {
-                    if (isGirlfriendMode) {
-                        "Hey love, you look a little tired or upset. Is everything okay? Talk to me for a moment."
+                when (detectedMood) {
+                    DetectedMood.CRYING -> if (isGirlfriendMode) {
+                        "Oh love, please don't cry! Tell me what happened—I'm right here beside you."
                     } else {
-                        "Sir, you seem a bit tired or stressed. Is everything alright? Would you like me to play some relaxing music to lift your mood?"
+                        "Sir, I can see you look deeply upset right now. Please take a breath—I'm here for you."
                     }
-                } else ""
+                    DetectedMood.SAD_TIRED -> if (isGirlfriendMode) {
+                        "Hey love, you look a bit tired or upset. Is everything okay? Talk to me."
+                    } else {
+                        "Sir, you seem a bit tired or down. Would you like some calming music?"
+                    }
+                    DetectedMood.SERIOUS -> if (isGirlfriendMode) {
+                        "Hey, why such a serious face, love? Give me a little smile!"
+                    } else {
+                        "You look quite serious and focused right now, Sir."
+                    }
+                    DetectedMood.HAPPY -> if (isGirlfriendMode) {
+                        "That gorgeous smile of yours just made my day, love!"
+                    } else {
+                        "You have a wonderful smile right now, Sir!"
+                    }
+                    else -> fallbackForDetected.empatheticMessageEn
+                }
             }
 
             return MoodAnalysisResult(

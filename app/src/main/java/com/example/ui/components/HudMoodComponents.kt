@@ -3,12 +3,20 @@ package com.example.ui.components
 import android.Manifest
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.Preview
+import androidx.camera.view.PreviewView
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -45,15 +53,25 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.core.mood.DetectedMood
 import com.example.core.mood.EmpatheticCheckInCard
 import com.example.core.mood.MoodSensorUiState
@@ -85,14 +103,16 @@ fun MoodTelemetryBadge(
     val accent = when {
         state.isPausedBySafety -> JarvisGold
         state.detectedMood == DetectedMood.HAPPY -> JarvisGoldBright
+        state.detectedMood == DetectedMood.CRYING -> Color(0xFF4FC3F7)
         state.detectedMood == DetectedMood.SAD_TIRED -> ArcCyanBright
+        state.detectedMood == DetectedMood.SERIOUS -> JarvisGold
         state.detectedMood == DetectedMood.SOCIAL_CONVERSATION -> JarvisGold
         state.detectedMood == DetectedMood.NEUTRAL_CALM -> HudEmerald
         else -> HudTextSecondary
     }
     val icon = when (state.detectedMood) {
         DetectedMood.HAPPY -> Icons.Default.SentimentSatisfied
-        DetectedMood.SAD_TIRED -> Icons.Default.SentimentVeryDissatisfied
+        DetectedMood.CRYING, DetectedMood.SAD_TIRED -> Icons.Default.SentimentVeryDissatisfied
         DetectedMood.SOCIAL_CONVERSATION -> Icons.Default.RecordVoiceOver
         DetectedMood.NO_FACE -> Icons.Default.VisibilityOff
         else -> Icons.Default.Psychology
@@ -156,6 +176,218 @@ fun MoodTelemetryBadge(
                         fontSize = 9.sp,
                         fontWeight = FontWeight.SemiBold
                     )
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Compact, Iron-Man HUD style Live Mood Sensor mini-display docked on the LEFT flank of the Home HUD.
+ * Appears smoothly ONLY when Mood Sensor is ON so the user can see their face framed clearly while
+ * JARVIS / Girlfriend Mode reads smiling, crying, serious, or sad expressions in real time.
+ * Tapping the mini-display triggers an instant voice reaction ("এখনই আমার মুড বলো").
+ */
+@Composable
+fun HudLeftMoodSensorMiniDisplay(
+    state: MoodSensorUiState,
+    isGirlfriendMode: Boolean,
+    isBangla: Boolean,
+    onAttachPreview: (LifecycleOwner, Preview.SurfaceProvider) -> Unit,
+    onDetachPreview: () -> Unit,
+    onTapScanNow: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val pulseTransition = rememberInfiniteTransition(label = "mood_mini_pulse")
+    val scanPulse by pulseTransition.animateFloat(
+        initialValue = 0.45f,
+        targetValue = 1.0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1_100),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "mood_dot_alpha"
+    )
+
+    val accent = when {
+        state.isPausedBySafety -> JarvisGold
+        state.detectedMood == DetectedMood.HAPPY -> JarvisGoldBright
+        state.detectedMood == DetectedMood.CRYING -> Color(0xFF4FC3F7)
+        state.detectedMood == DetectedMood.SAD_TIRED -> ArcCyanBright
+        state.detectedMood == DetectedMood.SERIOUS -> JarvisGold
+        state.detectedMood == DetectedMood.NEUTRAL_CALM -> HudEmerald
+        state.detectedMood == DetectedMood.SOCIAL_CONVERSATION -> JarvisGold
+        else -> if (isGirlfriendMode) JarvisGoldBright else ArcCyanBright
+    }
+
+    val emotionPillText = when {
+        state.isPausedBySafety -> if (isBangla) "বিরতি" else "PAUSED"
+        state.isAnalyzingVision -> if (isBangla) "বিশ্লেষণ..." else "READING..."
+        state.detectedMood == DetectedMood.HAPPY -> if (isBangla) "😊 হাসি" else "😊 HAPPY"
+        state.detectedMood == DetectedMood.CRYING -> if (isBangla) "😢 কান্না" else "😢 CRYING"
+        state.detectedMood == DetectedMood.SAD_TIRED -> if (isBangla) "😔 মন খারাপ" else "😔 LOW"
+        state.detectedMood == DetectedMood.SERIOUS -> if (isBangla) "😐 গম্ভীর" else "😐 SERIOUS"
+        state.detectedMood == DetectedMood.NEUTRAL_CALM -> if (isBangla) "😌 শান্ত" else "😌 CALM"
+        state.detectedMood == DetectedMood.SOCIAL_CONVERSATION -> if (isBangla) "👥 কথা" else "👥 SOCIAL"
+        state.lastFaceCount > 0 -> if (isBangla) "👁️ দেখছি" else "👁️ LOCKED"
+        else -> if (isBangla) "👀 খুঁজছি" else "👀 SCAN"
+    }
+
+    val previewView = remember(context) {
+        PreviewView(context).apply {
+            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+            scaleType = PreviewView.ScaleType.FILL_CENTER
+        }
+    }
+
+    val canStreamCamera = state.isEnabled && state.hasCameraPermission && !state.isPausedBySafety
+    DisposableEffect(lifecycleOwner, canStreamCamera) {
+        if (canStreamCamera) {
+            onAttachPreview(lifecycleOwner, previewView.surfaceProvider)
+        } else {
+            onDetachPreview()
+        }
+        onDispose {
+            onDetachPreview()
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = HudDeepSpace.copy(alpha = 0.90f),
+        border = BorderStroke(1.25.dp, accent.copy(alpha = 0.85f)),
+        shadowElevation = 6.dp,
+        modifier = modifier
+            .width(86.dp)
+            .height(114.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClickLabel = "Scan mood now", onClick = onTapScanNow)
+            .testTag("hud_left_mood_mini_display")
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .drawWithContent {
+                    drawContent()
+                    // Futuristic Iron-Man HUD corner reticles
+                    val corner = 11.dp.toPx()
+                    val stroke = 2.dp.toPx()
+                    val c = accent.copy(alpha = 0.92f)
+                    // Top-left
+                    drawLine(c, Offset(3f, 3f), Offset(3f + corner, 3f), stroke)
+                    drawLine(c, Offset(3f, 3f), Offset(3f, 3f + corner), stroke)
+                    // Top-right
+                    drawLine(c, Offset(size.width - 3f, 3f), Offset(size.width - 3f - corner, 3f), stroke)
+                    drawLine(c, Offset(size.width - 3f, 3f), Offset(size.width - 3f, 3f + corner), stroke)
+                    // Bottom-left
+                    drawLine(c, Offset(3f, size.height - 3f), Offset(3f + corner, size.height - 3f), stroke)
+                    drawLine(c, Offset(3f, size.height - 3f), Offset(3f, size.height - 3f - corner), stroke)
+                    // Bottom-right
+                    drawLine(c, Offset(size.width - 3f, size.height - 3f), Offset(size.width - 3f - corner, size.height - 3f), stroke)
+                    drawLine(c, Offset(size.width - 3f, size.height - 3f), Offset(size.width - 3f, size.height - 3f - corner), stroke)
+                }
+        ) {
+            if (canStreamCamera) {
+                AndroidView(
+                    factory = { previewView },
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(HudPanelDark),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.CameraFront,
+                        contentDescription = "Mood camera standby",
+                        tint = accent.copy(alpha = 0.7f),
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+            }
+
+            // Subtle dark vignette at top & bottom for crisp holographic legibility
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            0.0f to Color.Black.copy(alpha = 0.52f),
+                            0.28f to Color.Transparent,
+                            0.68f to Color.Transparent,
+                            1.0f to Color.Black.copy(alpha = 0.78f)
+                        )
+                    )
+            )
+
+            // Top micro telemetry bar: LIVE dot + MOOD CAM
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .fillMaxWidth()
+                    .padding(horizontal = 6.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (state.lastFaceCount > 0) HudEmerald.copy(alpha = scanPulse)
+                                else accent.copy(alpha = scanPulse)
+                            )
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = if (state.lastFaceCount > 0) "LIVE" else "MOOD",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = OrbitronFamily,
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 8.sp
+                        ),
+                        maxLines = 1
+                    )
+                }
+                if (state.lastFaceCount > 0 && state.liveSmilePercent >= 45) {
+                    Text(
+                        text = "${state.liveSmilePercent}%",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            color = JarvisGoldBright,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 8.sp
+                        ),
+                        maxLines = 1
+                    )
+                }
+            }
+
+            // Bottom live detected mood label pill
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = HudDeepSpace.copy(alpha = 0.84f),
+                border = BorderStroke(0.8.dp, accent.copy(alpha = 0.75f)),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp, vertical = 4.dp)
+            ) {
+                Text(
+                    text = emotionPillText,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        color = accent,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 9.sp
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
                 )
             }
         }

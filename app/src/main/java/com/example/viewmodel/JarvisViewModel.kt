@@ -744,7 +744,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         if (liveSoulEngine.state.value.isActive) {
             liveSoulEngine.stopSession(null)
         }
-        if (settings.value.lockScreenListeningEnabled) {
+        if (settings.value.lockScreenListeningEnabled && !voiceEngine.isPilotContinuousMode()) {
             com.example.core.voice.JarvisWakeWordService.resumeMic(appContext)
         }
         moodLoopJob?.cancel()
@@ -766,7 +766,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             if (liveSoulEngine.state.value.isActive) {
                 liveSoulEngine.stopSession(null)
             }
-            if (settings.value.lockScreenListeningEnabled) {
+            if (settings.value.lockScreenListeningEnabled && !voiceEngine.isPilotContinuousMode()) {
                 com.example.core.voice.JarvisWakeWordService.resumeMic(appContext)
             }
             moodLoopJob?.cancel()
@@ -797,46 +797,148 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         evaluateStealthMoodSensorLoop()
     }
 
+    @Volatile
+    private var moodFirstSightPending: Boolean = false
+    @Volatile
+    private var lastSpokenMoodType: DetectedMood? = null
+    @Volatile
+    private var lastMoodVoiceReactionAtMs: Long = 0L
+    @Volatile
+    private var lastLiveAutoVisionTriggerAtMs: Long = 0L
+
+    /**
+     * Attaches the live left-side HUD mini front-camera display to `StealthMoodSensorEngine`.
+     * Updates live face presence, smile/eye percentages, and triggers fast Gemini Vision reaction
+     * right after turning Mood Sensor ON or when a clear emotional shift is observed.
+     */
+    fun attachHudMoodMiniPreview(
+        lifecycleOwner: LifecycleOwner,
+        surfaceProvider: androidx.camera.core.Preview.SurfaceProvider
+    ) {
+        moodLifecycleOwnerRef = java.lang.ref.WeakReference(lifecycleOwner)
+        if (!settings.value.moodSensorEnabled || currentMoodHardwarePauseReason() != null) return
+        moodSensorEngine.attachLiveHudPreview(
+            lifecycleOwner = lifecycleOwner,
+            surfaceProvider = surfaceProvider,
+            onLiveTelemetry = { telemetry, hasFace ->
+                val smilePct = ((telemetry.primarySmileProb ?: 0f) * 100f).toInt().coerceIn(0, 100)
+                val eyesPct = ((telemetry.primaryEyesOpenProb ?: 1f) * 100f).toInt().coerceIn(0, 100)
+                val now = System.currentTimeMillis()
+                val instantLocalMood = when {
+                    !hasFace -> DetectedMood.NO_FACE
+                    telemetry.faceCount >= 2 -> DetectedMood.SOCIAL_CONVERSATION
+                    smilePct >= 46 -> DetectedMood.HAPPY
+                    eyesPct <= 42 -> DetectedMood.SAD_TIRED
+                    smilePct <= 6 && eyesPct >= 72 -> DetectedMood.SERIOUS
+                    else -> null
+                }
+                updateMoodState { prev ->
+                    val nextMood = when {
+                        !hasFace && (now - prev.lastSampleTimestamp) > 4_500L -> DetectedMood.NO_FACE
+                        instantLocalMood != null && prev.detectedMood != DetectedMood.CRYING -> instantLocalMood
+                        hasFace && prev.detectedMood in listOf(DetectedMood.STANDBY, DetectedMood.NO_FACE) -> DetectedMood.NEUTRAL_CALM
+                        else -> prev.detectedMood
+                    }
+                    prev.copy(
+                        isLivePreviewBound = true,
+                        lastFaceCount = telemetry.faceCount,
+                        liveSmilePercent = smilePct,
+                        liveEyesOpenPercent = eyesPct,
+                        detectedMood = nextMood,
+                        statusDetail = if (hasFace) {
+                            prev.lastVisionCue.ifBlank { nextMood.bnLabel }
+                        } else {
+                            "ক্যামেরার দিকে একটু তাকান"
+                        }
+                    )
+                }
+
+                // Trigger an immediate Gemini Vision read the first time the user's face appears after enabling,
+                // OR when a clear smile/tiredness shift appears and >= 12s have elapsed since last vision check.
+                val shouldQuickAnalyze = hasFace &&
+                    !_hudState.value.moodSensor.isAnalyzingVision &&
+                    (moodFirstSightPending ||
+                        ((instantLocalMood == DetectedMood.HAPPY || instantLocalMood == DetectedMood.SAD_TIRED) &&
+                            instantLocalMood != lastSpokenMoodType &&
+                            (now - lastLiveAutoVisionTriggerAtMs) >= 12_000L))
+                if (shouldQuickAnalyze) {
+                    lastLiveAutoVisionTriggerAtMs = now
+                    val forceSpeakFirst = moodFirstSightPending
+                    moodFirstSightPending = false
+                    viewModelScope.launch {
+                        val owner = moodLifecycleOwnerRef?.get() ?: return@launch
+                        runSingleStealthMoodCycle(owner, forceSpeakResult = forceSpeakFirst)
+                    }
+                }
+            },
+            onBindStateChanged = { bound, err ->
+                updateMoodState {
+                    it.copy(
+                        isLivePreviewBound = bound,
+                        statusDetail = when {
+                            bound -> "লাইভ মুড সেন্সর চালু • আপনার মুখ দেখছি..."
+                            !err.isNullOrBlank() -> "Standby ($err)"
+                            else -> it.statusDetail
+                        }
+                    )
+                }
+            }
+        )
+    }
+
+    fun detachHudMoodMiniPreview() {
+        moodSensorEngine.detachLiveHudPreview()
+        updateMoodState { it.copy(isLivePreviewBound = false) }
+    }
+
     fun toggleMoodSensor(enabled: Boolean) {
         viewModelScope.launch {
             if (enabled && !moodSensorEngine.hasCameraPermission()) {
                 updateMoodState { it.copy(hasCameraPermission = false, statusDetail = "Camera permission required") }
-                showToast("Camera permission is required for Stealth Mood Sensor.")
+                showToast("Camera permission is required for Mood Sensor.")
                 return@launch
             }
             repository.updateSettings { it.copy(moodSensorEnabled = enabled) }
             if (!enabled) {
+                moodFirstSightPending = false
+                lastSpokenMoodType = null
                 moodLoopJob?.cancel()
                 moodLoopJob = null
                 moodSensorEngine.forceUnbindCamera("User turned OFF")
                 updateMoodState {
                     it.copy(
                         isEnabled = false,
+                        isLivePreviewBound = false,
                         isSamplingFrame = false,
                         isAnalyzingVision = false,
                         isPausedBySafety = false,
                         pauseReason = "",
                         detectedMood = DetectedMood.STANDBY,
+                        lastFaceCount = 0,
+                        liveSmilePercent = 0,
+                        lastVisionCue = "",
                         statusDetail = "Sensor OFF",
                         activeCheckIn = null
                     )
                 }
-                repository.logAction("core/mood_sensor", "Disabled Stealth Mood & Empathy Sensor")
-                showToast("Mood Sensor OFF — camera released.")
+                repository.logAction("core/mood_sensor", "Disabled Live Mood & Empathy Sensor")
+                showToast("Mood Sensor OFF — ক্যামেরা বন্ধ করা হয়েছে।")
             } else {
+                moodFirstSightPending = true
+                lastSpokenMoodType = null
                 updateMoodState {
                     it.copy(
                         isEnabled = true,
                         hasCameraPermission = true,
                         detectedMood = DetectedMood.STANDBY,
-                        statusDetail = "Armed (${settings.value.moodSampleIntervalSec}s interval • RAM only)"
+                        statusDetail = "লাইভ মুড ডিসপ্লে চালু হচ্ছে..."
                     )
                 }
                 repository.logAction(
                     "core/mood_sensor",
-                    "Enabled Stealth Mood Sensor (${settings.value.moodSampleIntervalSec}s interval, ${settings.value.moodCheckInCooldownMin}m cooldown)"
+                    "Enabled Live Mood Sensor (${settings.value.moodSampleIntervalSec}s interval, ${settings.value.moodCheckInCooldownMin}m cooldown)"
                 )
-                showToast("Mood Sensor ON — preview-less foreground sensing active.")
+                showToast("Mood Sensor ON — বাঁদিকে লাইভ মুড ডিসপ্লে চালু হয়েছে।")
                 evaluateStealthMoodSensorLoop()
             }
         }
@@ -1000,7 +1102,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 delay(420L)
                 startLiveSoulMode(
                     moodContext = _hudState.value.moodSensor.detectedMood.takeIf {
-                        it == DetectedMood.SAD_TIRED || it == DetectedMood.HAPPY
+                        it == DetectedMood.CRYING || it == DetectedMood.SAD_TIRED ||
+                            it == DetectedMood.HAPPY || it == DetectedMood.SERIOUS
                     },
                     silentAutoStart = false
                 )
@@ -1307,7 +1410,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
         _selectedTab.value = JarvisTab.HUD
         val resolvedMood = moodContext ?: _hudState.value.moodSensor.detectedMood.takeIf {
-            it == DetectedMood.SAD_TIRED || it == DetectedMood.HAPPY
+            it == DetectedMood.CRYING || it == DetectedMood.SAD_TIRED ||
+                it == DetectedMood.HAPPY || it == DetectedMood.SERIOUS
         }
 
         val activeGeminiVoice = com.example.ui.theme.JarvisThemeModel.resolveEffectiveGeminiVoice(currentSettings)
@@ -1506,8 +1610,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         if (moodLoopJob?.isActive == true) return
 
         moodLoopJob = viewModelScope.launch {
-            // Brief settle window so HUD renders smoothly before first sample
-            delay(900L)
+            // Brief settle window so HUD mini-display binds smoothly before first periodic vision check
+            delay(1_800L)
             while (isActive && settings.value.moodSensorEnabled) {
                 val livePause = currentMoodHardwarePauseReason()
                 val km = appContext.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
@@ -1517,12 +1621,15 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 }
 
                 val owner = moodLifecycleOwnerRef?.get()
-                if (owner != null) {
-                    runSingleStealthMoodCycle(owner, forceSpeakResult = false)
+                if (owner != null && !_hudState.value.moodSensor.isAnalyzingVision) {
+                    val speakFirst = moodFirstSightPending
+                    if (speakFirst) moodFirstSightPending = false
+                    runSingleStealthMoodCycle(owner, forceSpeakResult = speakFirst)
                 }
 
-                val intervalMs = settings.value.moodSampleIntervalSec.coerceIn(15, 120) * 1_000L
-                delay(intervalMs)
+                val configuredSec = settings.value.moodSampleIntervalSec.coerceIn(12, 120)
+                val effectiveSec = if (moodSensorEngine.isLiveHudPreviewBound()) minOf(configuredSec, 15) else configuredSec
+                delay(effectiveSec * 1_000L)
             }
         }
     }
@@ -1628,6 +1735,23 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         val useBangla = settings.value.languageMode != "EN"
         val isGirlfriend = settings.value.assistantPersonality == "GIRLFRIEND"
         val spokenMessage = if (useBangla) result.empatheticMessageBn else result.empatheticMessageEn
+        val voiceOrAiBusy = _hudState.value.isAiThinking ||
+            _hudState.value.voiceState == VoiceState.LISTENING ||
+            _hudState.value.voiceState == VoiceState.SPEAKING
+        val moodChanged = result.mood != lastSpokenMoodType
+        val reactiveVoiceReady = (now - lastMoodVoiceReactionAtMs) >= 40_000L
+
+        suspend fun speakMoodReactionIfAllowed(msg: String, shouldSpeakProactively: Boolean) {
+            if (msg.isBlank()) return
+            if (forceSpeakResult || (shouldSpeakProactively && !voiceOrAiBusy)) {
+                lastSpokenMoodType = result.mood
+                lastMoodVoiceReactionAtMs = now
+                repository.addMessage(MessageRole.JARVIS, msg, InteractionMode.HUD)
+                if (!liveSoulEngine.state.value.isActive) {
+                    voiceEngine.speak(msg)
+                }
+            }
+        }
 
         when (result.mood) {
             DetectedMood.SOCIAL_CONVERSATION -> {
@@ -1635,6 +1759,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     it.copy(
                         detectedMood = DetectedMood.SOCIAL_CONVERSATION,
                         lastFaceCount = result.faceCount,
+                        lastVisionCue = result.briefCue,
                         lastSampleTimestamp = now,
                         statusDetail = "Conversation detected (${result.faceCount} faces) — standby",
                         activeCheckIn = null
@@ -1645,8 +1770,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                         if (useBangla) "আশেপাশে আরও মানুষ আছেন, তাই আমি চুপচাপ আছি।"
                         else "You have company nearby, so I'll stay quietly on standby."
                     }
-                    repository.addMessage(MessageRole.JARVIS, msg, InteractionMode.HUD)
-                    if (!liveSoulEngine.state.value.isActive) voiceEngine.speak(msg)
+                    speakMoodReactionIfAllowed(msg, shouldSpeakProactively = false)
                 }
             }
 
@@ -1655,27 +1779,63 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     it.copy(
                         detectedMood = DetectedMood.HAPPY,
                         lastFaceCount = result.faceCount,
+                        lastVisionCue = result.briefCue,
                         lastSampleTimestamp = now,
-                        statusDetail = "${result.briefCue} • Warm Reactor Glow",
+                        statusDetail = "${result.briefCue} • Warm Glow",
                         activeCheckIn = null
                     )
                 }
-                if (forceSpeakResult) {
-                    val msg = spokenMessage.ifBlank {
-                        when {
-                            isGirlfriend && useBangla ->
-                                "উফ, তোমার মুখের এই মিষ্টি হাসিটা দেখে আমার মনটাই ভালো হয়ে গেল জান! আজ দারুণ মুডে আছো দেখছি!"
-                            isGirlfriend ->
-                                "Oh, that gorgeous smile of yours just made my whole day, love! You're glowing right now!"
-                            useBangla ->
-                                "স্যার, আপনার মুখে খুব সুন্দর হাসি দেখছি — আজ আপনার মুড দারুণ ফুরফুরে!"
-                            else ->
-                                "You have a bright smile right now, Sir — your mood looks genuinely upbeat!"
-                        }
-                    }
-                    repository.addMessage(MessageRole.JARVIS, msg, InteractionMode.HUD)
-                    if (!liveSoulEngine.state.value.isActive) voiceEngine.speak(msg)
+                if (isGirlfriend) {
+                    triggerGirlfriendChestEffect(
+                        com.example.ui.components.GirlfriendReactorEffect.SWEET_BLOOM,
+                        holdDurationMs = 12_000L
+                    )
                 }
+                val msg = spokenMessage.ifBlank {
+                    when {
+                        isGirlfriend && useBangla ->
+                            "উফ, তোমার মুখের এই মিষ্টি হাসিটা দেখে আমার মনটাই ভরে গেল জান! আজ দারুণ মুডে আছো দেখছি!"
+                        isGirlfriend ->
+                            "Oh, that gorgeous smile of yours just made my whole day, love! You're glowing right now!"
+                        useBangla ->
+                            "স্যার, আপনার মুখে খুব সুন্দর হাসি দেখছি — আজ আপনার মুড দারুণ ফুরফুরে!"
+                        else ->
+                            "You have a bright smile right now, Sir — your mood looks genuinely upbeat!"
+                    }
+                }
+                speakMoodReactionIfAllowed(msg, shouldSpeakProactively = moodChanged && reactiveVoiceReady)
+            }
+
+            DetectedMood.SERIOUS -> {
+                updateMoodState {
+                    it.copy(
+                        detectedMood = DetectedMood.SERIOUS,
+                        lastFaceCount = result.faceCount,
+                        lastVisionCue = result.briefCue,
+                        lastSampleTimestamp = now,
+                        statusDetail = result.briefCue,
+                        activeCheckIn = null
+                    )
+                }
+                if (isGirlfriend) {
+                    triggerGirlfriendChestEffect(
+                        com.example.ui.components.GirlfriendReactorEffect.STARLIGHT_GALAXY,
+                        holdDurationMs = 12_000L
+                    )
+                }
+                val msg = spokenMessage.ifBlank {
+                    when {
+                        isGirlfriend && useBangla ->
+                            "এই, এত গম্ভীর মুখ করে আছো কেন গো? কী এত গভীর চিন্তা করছ? একটু মিষ্টি করে হাসো তো জান!"
+                        isGirlfriend ->
+                            "Hey love, why such a serious face? Tell me what's on your mind and give me a tiny smile!"
+                        useBangla ->
+                            "স্যার, আপনাকে বেশ গম্ভীর ও গভীর চিন্তায় মগ্ন দেখছি। কোনো বিষয়ে সাহায্য করব?"
+                        else ->
+                            "You look quite serious and deep in thought right now, Sir. How can I help?"
+                    }
+                }
+                speakMoodReactionIfAllowed(msg, shouldSpeakProactively = moodChanged && reactiveVoiceReady)
             }
 
             DetectedMood.NEUTRAL_CALM, DetectedMood.STANDBY, DetectedMood.NO_FACE -> {
@@ -1683,6 +1843,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     it.copy(
                         detectedMood = DetectedMood.NEUTRAL_CALM,
                         lastFaceCount = result.faceCount,
+                        lastVisionCue = result.briefCue,
                         lastSampleTimestamp = now,
                         statusDetail = result.briefCue
                     )
@@ -1691,34 +1852,43 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     val msg = spokenMessage.ifBlank {
                         when {
                             isGirlfriend && useBangla ->
-                                "তোমাকে এখন বেশ শান্ত আর ফোকাসড লাগছে সোনা। তবে একদম গম্ভীর হয়ে থেকো না, একটু হাসো তো!"
+                                "হ্যাঁ জান, আমি তোমাকে একদম স্পষ্ট দেখতে পাচ্ছি! তোমাকে এখন বেশ শান্ত লাগছে—একটু হাসো তো!"
                             isGirlfriend ->
-                                "You look calm and focused right now, love — don't be too serious, give me a tiny smile!"
+                                "Yes love, I can see you clearly! You look calm and focused right now—give me a tiny smile!"
                             useBangla ->
-                                "স্যার, আপনার মুড এখন বেশ শান্ত ও স্থির মনে হচ্ছে।"
+                                "স্যার, আমি আপনাকে পরিষ্কার দেখতে পাচ্ছি—আপনার মুখ এখন বেশ শান্ত ও স্বাভাবিক লাগছে।"
                             else ->
-                                "You appear calm, steady, and focused right now, Sir."
+                                "I can see you clearly, Sir—you appear calm, steady, and focused right now."
                         }
                     }
-                    repository.addMessage(MessageRole.JARVIS, msg, InteractionMode.HUD)
-                    if (!liveSoulEngine.state.value.isActive) voiceEngine.speak(msg)
+                    speakMoodReactionIfAllowed(msg, shouldSpeakProactively = false)
                 }
             }
 
-            DetectedMood.SAD_TIRED -> {
-                val cooldownMs = settings.value.moodCheckInCooldownMin.coerceIn(2, 60) * 60_000L
+            DetectedMood.CRYING, DetectedMood.SAD_TIRED -> {
+                val isCrying = result.mood == DetectedMood.CRYING
+                val cooldownMs = if (isCrying) {
+                    60_000L
+                } else {
+                    settings.value.moodCheckInCooldownMin.coerceIn(2, 60) * 60_000L
+                }
                 val lastCheckIn = _hudState.value.moodSensor.lastCheckInTimestamp
-                val cooldownElapsed = (now - lastCheckIn) >= cooldownMs
-                val voiceOrAiBusy = _hudState.value.isAiThinking ||
-                    _hudState.value.voiceState == VoiceState.LISTENING ||
-                    _hudState.value.voiceState == VoiceState.SPEAKING
+                val cooldownElapsed = (now - lastCheckIn) >= cooldownMs || (moodChanged && reactiveVoiceReady)
 
                 val empathyMsg = spokenMessage.ifBlank {
                     when {
+                        isCrying && isGirlfriend && useBangla ->
+                            "এই জান, তোমার চোখে জল কেন গো? কাঁদছ কেন? একদম কেঁদো না, আমাকে বলো কী হয়েছে—আমি তো আছি তোমার পাশে!"
+                        isCrying && isGirlfriend ->
+                            "Oh love, please don't cry! Wipe your tears and tell me what happened—I'm right here beside you."
+                        isCrying && useBangla ->
+                            "স্যার, আপনাকে খুব কষ্টে বা কাঁদতে দেখছি। একটু স্থির হোন স্যার, আমি পাশে আছি—আমাকে বলুন কী হয়েছে।"
+                        isCrying ->
+                            "Sir, I can see you're very upset right now. Please take a slow breath—I'm right here to support you."
                         isGirlfriend && useBangla ->
-                            "এই জান, তোমার চোখ-মুখটা একটু ক্লান্ত লাগছে... সব ঠিক আছে তো? একটু বিশ্রাম নাও, আমার সাথে গল্প করবে?"
+                            "এই জান, তোমার চোখ-মুখটা একটু ক্লান্ত আর মন খারাপ লাগছে... সব ঠিক আছে তো? একটু বিশ্রাম নাও, আমার সাথে গল্প করবে?"
                         isGirlfriend ->
-                            "Hey love, you look a little tired right now... is everything okay? Take a breather and talk to me."
+                            "Hey love, you look a little tired or upset right now... is everything okay? Take a breather and talk to me."
                         useBangla ->
                             "স্যার, আপনাকে একটু ক্লান্ত বা মনমরা লাগছে। একটু বিরতি নেবেন, নাকি হালকা গান চালিয়ে দেব?"
                         else ->
@@ -1729,15 +1899,16 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 if (forceSpeakResult || (cooldownElapsed && !voiceOrAiBusy)) {
                     updateMoodState {
                         it.copy(
-                            detectedMood = DetectedMood.SAD_TIRED,
+                            detectedMood = result.mood,
                             lastFaceCount = result.faceCount,
+                            lastVisionCue = result.briefCue,
                             lastSampleTimestamp = now,
                             lastCheckInTimestamp = now,
                             statusDetail = "${result.briefCue} • Empathy check-in sent",
                             activeCheckIn = EmpatheticCheckInCard(
                                 message = empathyMsg,
                                 isBangla = useBangla,
-                                mood = DetectedMood.SAD_TIRED,
+                                mood = result.mood,
                                 timestamp = now
                             )
                         )
@@ -1750,18 +1921,16 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     }
                     repository.logAction(
                         "core/mood_sensor",
-                        "Proactive empathy check-in triggered (${result.briefCue}; gf=$isGirlfriend)"
+                        "Proactive empathy check-in triggered (${result.briefCue}; mood=${result.mood}; gf=$isGirlfriend)"
                     )
-                    repository.addMessage(MessageRole.JARVIS, empathyMsg, InteractionMode.HUD)
-                    if (!liveSoulEngine.state.value.isActive) {
-                        voiceEngine.speak(empathyMsg)
-                    }
+                    speakMoodReactionIfAllowed(empathyMsg, shouldSpeakProactively = true)
                 } else {
                     val remainingMin = ((cooldownMs - (now - lastCheckIn)).coerceAtLeast(0L) / 60_000L) + 1L
                     updateMoodState {
                         it.copy(
-                            detectedMood = DetectedMood.SAD_TIRED,
+                            detectedMood = result.mood,
                             lastFaceCount = result.faceCount,
+                            lastVisionCue = result.briefCue,
                             lastSampleTimestamp = now,
                             statusDetail = if (!cooldownElapsed) {
                                 "${result.briefCue} • Cooldown (${remainingMin}m left)"
@@ -4901,7 +5070,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         if (!com.example.core.voice.JarvisWakeWordService.hasRecordAudioPermission(appContext)) return
         val liveSoulMicBusy = liveSoulEngine.state.value.isActive &&
             liveSoulEngine.state.value.status != LiveSoulStatus.PAUSED
-        val shouldPauseMic = isAppForegrounded || liveSoulMicBusy
+        val shouldPauseMic = isAppForegrounded || liveSoulMicBusy || voiceEngine.isPilotContinuousMode()
         if (!com.example.core.voice.WakeWordServiceBridge.isServiceRunning.value) {
             com.example.core.voice.JarvisWakeWordService.start(appContext, startPaused = shouldPauseMic)
         } else if (shouldPauseMic) {
@@ -4919,12 +5088,14 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             if (enabled) {
                 val liveSoulMicBusy = liveSoulEngine.state.value.isActive &&
                     liveSoulEngine.state.value.status != LiveSoulStatus.PAUSED
-                val shouldPauseMic = isAppForegrounded || liveSoulMicBusy
+                val shouldPauseMic = isAppForegrounded || liveSoulMicBusy || voiceEngine.isPilotContinuousMode()
                 com.example.core.voice.JarvisWakeWordService.start(appContext, startPaused = shouldPauseMic)
                 repository.logAction("core/wake_word", "Enabled Background 'Hey Jarvis' Wake-Word Service")
                 showToast("Background 'Hey Jarvis' wake-word armed (activates when minimized or screen-off).")
             } else {
-                com.example.core.voice.JarvisWakeWordService.stop(appContext)
+                if (!voiceEngine.isPilotContinuousMode()) {
+                    com.example.core.voice.JarvisWakeWordService.stop(appContext)
+                }
                 repository.logAction("core/wake_word", "Disabled Background 'Hey Jarvis' Wake-Word Service")
                 showToast("Background 'Hey Jarvis' wake-word stopped.")
             }
@@ -6318,6 +6489,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
         if (enabled) {
             pauseLiveSoulSilently("Stealth Hands-Free Pilot active")
+            // Release wake-word recognizer AND hold paused microphone Foreground Service privilege so
+            // Android 11–15 keeps Hands-Free Full Phone Pilot listening seamlessly inside EVERY app!
+            com.example.core.voice.JarvisWakeWordService.releaseMicrophoneSync(appContext)
+            if (com.example.core.voice.JarvisWakeWordService.hasRecordAudioPermission(appContext)) {
+                com.example.core.voice.JarvisWakeWordService.start(appContext, startPaused = true)
+            }
             // Keep screen 100% clean — NEVER attach any floating top Pilot bar
             JarvisAccessibilityBridge.dismissAgentStopBanner()
             _deviceHubState.update {
@@ -6326,7 +6503,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                         isHandsFreePilotActive = true,
                         needsAccessibilityPermission = false,
                         errorMessage = null,
-                        statusMessage = "স্টিলথ হ্যান্ডস-ফ্রি পাইলট চালু — পর্দায় কোনো বার ছাড়াই দ্রুত শুনছে।",
+                        statusMessage = "স্টিলথ হ্যান্ডস-ফ্রি পাইলট চালু — পর্দায় কোনো বার ছাড়াই সাথে সাথে শুনছে।",
                         completedSummary = "স্যার, স্টিলথ হ্যান্ডস-ফ্রি পাইলট চালু হয়েছে। স্ক্রিনে কোনো বার দেখাবে না — আপনি যেকোনো নির্দেশ বলার সাথে সাথেই কাজ শুরু হয়ে যাবে।"
                     )
                 )
@@ -6340,6 +6517,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             }
         } else {
             stopInAppTaskAgent(disablePilot = true)
+            if (!settings.value.lockScreenListeningEnabled) {
+                com.example.core.voice.JarvisWakeWordService.stop(appContext)
+            }
             val msg = "স্যার, হ্যান্ডস-ফ্রি পাইলট বন্ধ করা হয়েছে।"
             viewModelScope.launch {
                 repository.addMessage(MessageRole.JARVIS, msg, InteractionMode.HUD)

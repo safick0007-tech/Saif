@@ -125,8 +125,9 @@ object GirlfriendEmotionClassifier {
     }
 
     fun detectFromMood(mood: DetectedMood): GirlfriendReactorEffect? = when (mood) {
-        DetectedMood.SAD_TIRED -> GirlfriendReactorEffect.SOOTHING_AURORA
+        DetectedMood.CRYING, DetectedMood.SAD_TIRED -> GirlfriendReactorEffect.SOOTHING_AURORA
         DetectedMood.HAPPY -> GirlfriendReactorEffect.SWEET_BLOOM
+        DetectedMood.SERIOUS -> GirlfriendReactorEffect.STARLIGHT_GALAXY
         else -> null
     }
 }

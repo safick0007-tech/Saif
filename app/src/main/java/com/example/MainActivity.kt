@@ -500,6 +500,10 @@ private fun MarkLviiApp(
                                 onStartOneShotDictation = { viewModel.startVoiceListening() },
                                 onToggleMoodSensor = { viewModel.toggleMoodSensor(it) },
                                 onScanMoodNow = { viewModel.triggerImmediateMoodScan(speakResult = true) },
+                                onAttachMoodPreview = { owner, surfaceProvider ->
+                                    viewModel.attachHudMoodMiniPreview(owner, surfaceProvider)
+                                },
+                                onDetachMoodPreview = { viewModel.detachHudMoodMiniPreview() },
                                 onToggleGirlfriendMode = { viewModel.toggleGirlfriendMode(it, speakGreeting = true) },
                                 onStartLiveSoul = { viewModel.startLiveSoulMode() },
                                 onStopLiveSoul = { viewModel.stopLiveSoulMode() },

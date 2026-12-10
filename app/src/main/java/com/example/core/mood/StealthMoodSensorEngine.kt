@@ -18,6 +18,7 @@ import androidx.camera.core.CameraSelector
 import androidx.camera.core.ExperimentalGetImage
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -67,7 +68,21 @@ class StealthMoodSensorEngine(private val context: Context) {
     private var cachedCameraProvider: ProcessCameraProvider? = null
 
     @Volatile
+    private var activePreview: Preview? = null
+
+    @Volatile
     private var activeImageAnalysis: ImageAnalysis? = null
+
+    @Volatile
+    private var isLivePreviewActive: Boolean = false
+
+    @Volatile
+    private var lastMlKitRunMs: Long = 0L
+
+    private val liveFrameLock = Any()
+    private var latestLiveJpegInRam: ByteArray? = null
+    private var latestLiveTelemetry: LocalFaceTelemetry? = null
+    private var latestLiveFaceSeenAtMs: Long = 0L
 
     @Volatile
     private var inFlightContinuation: CancellableContinuation<StealthSampleOutcome>? = null
@@ -76,7 +91,7 @@ class StealthMoodSensorEngine(private val context: Context) {
         val options = FaceDetectorOptions.Builder()
             .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
             .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_ALL)
-            .setMinFaceSize(0.08f)
+            .setMinFaceSize(0.06f)
             .build()
         FaceDetection.getClient(options)
     }
@@ -88,11 +103,183 @@ class StealthMoodSensorEngine(private val context: Context) {
         ) == PackageManager.PERMISSION_GRANTED
     }
 
+    fun isLiveHudPreviewBound(): Boolean = isLivePreviewActive
+
+    private fun clearLatestLiveFrameLocked() {
+        latestLiveJpegInRam?.fill(0)
+        latestLiveJpegInRam = null
+        latestLiveTelemetry = null
+        latestLiveFaceSeenAtMs = 0L
+    }
+
     /**
-     * Immediately unbinds the preview-less ImageAnalysis use case and cancels any in-flight capture.
+     * Attaches the live compact HUD front-camera mini-display (`Preview.SurfaceProvider`) together with
+     * real-time on-device ML Kit Face Detection (`ImageAnalysis`) so auto-exposure stays bright and
+     * JARVIS / Girlfriend Mode can see smiling, crying, serious, or sad expressions instantaneously.
+     */
+    @OptIn(ExperimentalGetImage::class)
+    fun attachLiveHudPreview(
+        lifecycleOwner: LifecycleOwner,
+        surfaceProvider: Preview.SurfaceProvider,
+        onLiveTelemetry: (telemetry: LocalFaceTelemetry, hasFace: Boolean) -> Unit,
+        onBindStateChanged: (bound: Boolean, errorReason: String?) -> Unit = { _, _ -> }
+    ) {
+        if (!hasCameraPermission()) {
+            onBindStateChanged(false, "Camera permission required")
+            return
+        }
+        val future = ProcessCameraProvider.getInstance(context)
+        future.addListener(
+            {
+                try {
+                    val provider = future.get()
+                    cachedCameraProvider = provider
+                    if (!lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                        onBindStateChanged(false, "App paused")
+                        return@addListener
+                    }
+                    val hasFront = runCatching {
+                        provider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA)
+                    }.getOrDefault(false)
+                    if (!hasFront) {
+                        onBindStateChanged(false, "Front camera unavailable")
+                        return@addListener
+                    }
+
+                    val resolutionSelector = ResolutionSelector.Builder()
+                        .setResolutionStrategy(
+                            ResolutionStrategy(
+                                Size(640, 480),
+                                ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                            )
+                        )
+                        .build()
+
+                    val preview = Preview.Builder()
+                        .setResolutionSelector(resolutionSelector)
+                        .build()
+                        .also { it.setSurfaceProvider(surfaceProvider) }
+
+                    val imageAnalysis = ImageAnalysis.Builder()
+                        .setResolutionSelector(resolutionSelector)
+                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                        .build()
+
+                    val processing = AtomicBoolean(false)
+                    imageAnalysis.setAnalyzer(analysisExecutor) { imageProxy ->
+                        val now = System.currentTimeMillis()
+                        if (!isLivePreviewActive || (now - lastMlKitRunMs) < 340L || !processing.compareAndSet(false, true)) {
+                            imageProxy.close()
+                            return@setAnalyzer
+                        }
+                        lastMlKitRunMs = now
+                        val mediaImage = imageProxy.image
+                        if (mediaImage == null) {
+                            processing.set(false)
+                            imageProxy.close()
+                            return@setAnalyzer
+                        }
+                        val rotationDegrees = imageProxy.imageInfo.rotationDegrees
+                        val inputImage = try {
+                            InputImage.fromMediaImage(mediaImage, rotationDegrees)
+                        } catch (_: Exception) {
+                            processing.set(false)
+                            imageProxy.close()
+                            return@setAnalyzer
+                        }
+
+                        faceDetector.process(inputImage)
+                            .addOnSuccessListener(analysisExecutor) { faces ->
+                                try {
+                                    if (!isLivePreviewActive) return@addOnSuccessListener
+                                    if (faces.isEmpty()) {
+                                        val emptyTelemetry = LocalFaceTelemetry(0, null, null, 0f)
+                                        onLiveTelemetry(emptyTelemetry, false)
+                                    } else {
+                                        val telemetry = extractFaceTelemetry(faces)
+                                        val jpeg = imageProxyToUprightRamJpeg(imageProxy, rotationDegrees)
+                                        synchronized(liveFrameLock) {
+                                            if (jpeg != null && jpeg.isNotEmpty()) {
+                                                latestLiveJpegInRam?.fill(0)
+                                                latestLiveJpegInRam = jpeg
+                                            }
+                                            latestLiveTelemetry = telemetry
+                                            latestLiveFaceSeenAtMs = System.currentTimeMillis()
+                                        }
+                                        onLiveTelemetry(telemetry, true)
+                                    }
+                                } finally {
+                                    processing.set(false)
+                                    imageProxy.close()
+                                }
+                            }
+                            .addOnFailureListener(analysisExecutor) {
+                                processing.set(false)
+                                imageProxy.close()
+                            }
+                    }
+
+                    synchronized(cameraProviderLock) {
+                        activeImageAnalysis?.clearAnalyzer()
+                        provider.unbindAll()
+                        activePreview = preview
+                        activeImageAnalysis = imageAnalysis
+                        isLivePreviewActive = true
+                        provider.bindToLifecycle(
+                            lifecycleOwner,
+                            CameraSelector.DEFAULT_FRONT_CAMERA,
+                            preview,
+                            imageAnalysis
+                        )
+                    }
+                    onBindStateChanged(true, null)
+                } catch (e: Exception) {
+                    Log.e(TAG, "Failed to bind live HUD Mood Sensor preview", e)
+                    isLivePreviewActive = false
+                    onBindStateChanged(false, e.localizedMessage ?: "Front camera busy")
+                }
+            },
+            ContextCompat.getMainExecutor(context)
+        )
+    }
+
+    /**
+     * Cleanly detaches the live left-side HUD mini-display and wipes temporary RAM buffers.
+     */
+    fun detachLiveHudPreview() {
+        isLivePreviewActive = false
+        synchronized(liveFrameLock) { clearLatestLiveFrameLocked() }
+        forceUnbindCamera("HUD preview detached")
+    }
+
+    /**
+     * Immediately grabs the latest upright face frame + telemetry from the live HUD front-camera stream
+     * in < 5ms without unbinding/rebinding the camera. Returns `null` if live HUD preview is not active.
+     */
+    fun grabLatestLiveFrame(): StealthSampleOutcome? {
+        if (!isLivePreviewActive) return null
+        return synchronized(liveFrameLock) {
+            val ageMs = System.currentTimeMillis() - latestLiveFaceSeenAtMs
+            val tel = latestLiveTelemetry
+            val jpeg = latestLiveJpegInRam
+            if (tel != null && tel.faceCount > 0 && ageMs <= 3_500L) {
+                StealthSampleOutcome.FaceCaptured(
+                    jpegBytesInRam = jpeg?.copyOf() ?: ByteArray(0),
+                    telemetry = tel
+                )
+            } else {
+                StealthSampleOutcome.NoFaceDetected
+            }
+        }
+    }
+
+    /**
+     * Immediately unbinds Preview + ImageAnalysis use cases and cancels any in-flight capture.
      * Safe to invoke from any thread (e.g. ON_PAUSE, phone call start, screen lock, Vision Camera).
      */
     fun forceUnbindCamera(reason: String = "Hardware released") {
+        isLivePreviewActive = false
+        synchronized(liveFrameLock) { clearLatestLiveFrameLocked() }
         val pending = inFlightContinuation
         inFlightContinuation = null
         if (pending != null && pending.isActive) {
@@ -103,13 +290,14 @@ class StealthMoodSensorEngine(private val context: Context) {
             synchronized(cameraProviderLock) {
                 try {
                     val analysis = activeImageAnalysis
+                    val preview = activePreview
                     activeImageAnalysis = null
+                    activePreview = null
                     analysis?.clearAnalyzer()
+                    preview?.setSurfaceProvider(null)
                     val provider = cachedCameraProvider
                     if (provider != null) {
-                        if (analysis != null) {
-                            provider.unbind(analysis)
-                        } else {
+                        if (analysis != null || preview != null) {
                             provider.unbindAll()
                         }
                     }
@@ -121,17 +309,16 @@ class StealthMoodSensorEngine(private val context: Context) {
     }
 
     /**
-     * Performs a brief, preview-less front-camera sample:
-     * - Binds ONLY `ImageAnalysis` to `DEFAULT_FRONT_CAMERA`
-     * - Skips 2 warmup frames for clean auto-exposure
-     * - Runs local ML Kit face detection on the frame
-     * - If face(s) detected, compresses an upright lightweight JPEG `ByteArray` strictly in RAM
-     * - Unbinds the front camera immediately in `finally`
+     * Grabs a live face frame immediately if the HUD mini-display is active, or falls back to a brief
+     * preview-less front-camera sample when the user is on another tab (Control/Agents/Vault).
      */
     suspend fun sampleSingleFrame(lifecycleOwner: LifecycleOwner): StealthSampleOutcome {
         if (!hasCameraPermission()) {
             return StealthSampleOutcome.SkippedOrError("Camera permission not granted")
         }
+        // Fast path: if the live HUD mini-display is already streaming, grab the fresh face frame immediately!
+        grabLatestLiveFrame()?.let { return it }
+
         if (!lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
             return StealthSampleOutcome.SkippedOrError("App not in foreground")
         }
@@ -165,7 +352,9 @@ class StealthMoodSensorEngine(private val context: Context) {
             Log.e(TAG, "Preview-less sample failed", e)
             StealthSampleOutcome.SkippedOrError(e.localizedMessage ?: "Camera sample failed")
         } finally {
-            forceUnbindCamera("Sample complete")
+            if (!isLivePreviewActive) {
+                forceUnbindCamera("Sample complete")
+            }
         }
     }
 

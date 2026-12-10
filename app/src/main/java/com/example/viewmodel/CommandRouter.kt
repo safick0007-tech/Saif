@@ -279,7 +279,7 @@ object CommandRouter {
             )
         }
 
-        // 0f. Instant Mood Sensor Scan ("আমার মুড চেক করো" / "check my mood" / "scan my mood")
+        // 0f. Instant Mood Sensor Scan ("আমার মুড চেক করো" / "আমাকে দেখতে পাচ্ছ?" / "check my mood")
         val isMoodScanCmd = lower.contains("check my mood") ||
             lower.contains("scan my mood") ||
             lower.contains("detect my mood") ||
@@ -287,6 +287,10 @@ object CommandRouter {
             lower.contains("how do i look") ||
             lower.contains("what is my mood") ||
             lower.contains("what's my mood") ||
+            lower.contains("can you see me") ||
+            lower.contains("do you see me") ||
+            lower.contains("am i smiling") ||
+            lower.contains("am i crying") ||
             text.contains("আমার মুড চেক") ||
             text.contains("মুড চেক কর") ||
             text.contains("আমার মুড কেমন") ||
@@ -294,7 +298,14 @@ object CommandRouter {
             text.contains("মুখ দেখে মুড") ||
             text.contains("মুখ দেখে বলো") ||
             text.contains("মুড স্ক্যান") ||
-            text.contains("মুড সেন্সর চেক")
+            text.contains("মুড সেন্সর চেক") ||
+            text.contains("আমাকে দেখতে পাচ্ছ") ||
+            text.contains("আমাকে দেখতে পারছ") ||
+            text.contains("আমাকে দেখছ") ||
+            text.contains("আমার মুখ দেখো") ||
+            text.contains("আমি কি হাসছি") ||
+            text.contains("আমি কি কাঁদছি") ||
+            text.contains("আমার চেহারা দেখে")
         if (isMoodScanCmd) {
             return ParsedCommand.ScanUserMood(rawInput = text)
         }

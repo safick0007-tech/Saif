@@ -122,6 +122,7 @@ import com.example.ui.components.HolographicGirlfriendAvatar
 import com.example.ui.components.HolographicMiniPlayerBar
 import com.example.ui.components.HolographicPhotoScannerPanel
 import com.example.ui.components.HudGlassCard
+import com.example.ui.components.HudLeftMoodSensorMiniDisplay
 import com.example.ui.components.HudTelemetryHeader
 import com.example.ui.components.HudVolumeFeedbackBar
 import com.example.core.holocanvas.HoloStyle
@@ -175,6 +176,8 @@ fun HudHomeScreen(
     onStartOneShotDictation: () -> Unit,
     onToggleMoodSensor: (Boolean) -> Unit,
     onScanMoodNow: () -> Unit = {},
+    onAttachMoodPreview: (androidx.lifecycle.LifecycleOwner, androidx.camera.core.Preview.SurfaceProvider) -> Unit = { _, _ -> },
+    onDetachMoodPreview: () -> Unit = {},
     onToggleGirlfriendMode: (Boolean) -> Unit = {},
     onStartLiveSoul: () -> Unit,
     onStopLiveSoul: () -> Unit,
@@ -888,27 +891,46 @@ fun HudHomeScreen(
                                             modifier = Modifier.matchParentSize()
                                         )
 
-                                    // Left Flanking Energy Orb Gauge (clean, zero stray connector lines)
-                                    Box(
-                                        modifier = Modifier
-                                            .align(Alignment.BottomStart)
-                                            .padding(start = 6.dp, bottom = 12.dp)
-                                    ) {
-                                        EnergyOrbMiniGauge(
-                                            progress = hudState.telemetry.ramUsageFraction
-                                        )
-                                    }
+                                        // Left-Side Futuristic Live Mood Sensor Mini-Display (auto-activates when Mood Sensor is ON)
+                                        androidx.compose.animation.AnimatedVisibility(
+                                            visible = settings.moodSensorEnabled,
+                                            enter = fadeIn(tween(260)) + scaleIn(initialScale = 0.85f, animationSpec = tween(260)),
+                                            exit = fadeOut(tween(200)) + scaleOut(targetScale = 0.85f, animationSpec = tween(200)),
+                                            modifier = Modifier
+                                                .align(Alignment.TopStart)
+                                                .padding(start = 6.dp, top = 8.dp)
+                                        ) {
+                                            HudLeftMoodSensorMiniDisplay(
+                                                state = hudState.moodSensor,
+                                                isGirlfriendMode = gfActive,
+                                                isBangla = isBangla,
+                                                onAttachPreview = onAttachMoodPreview,
+                                                onDetachPreview = onDetachMoodPreview,
+                                                onTapScanNow = onScanMoodNow
+                                            )
+                                        }
 
-                                    // Right Flanking Battery % + Lightning Bolt Gauge (clean, zero stray connector lines)
-                                    Box(
-                                        modifier = Modifier
-                                            .align(Alignment.BottomEnd)
-                                            .padding(end = 6.dp, bottom = 8.dp)
-                                    ) {
-                                        BatteryBoltMiniGauge(
-                                            batteryPercent = hudState.telemetry.batteryPercent
-                                        )
-                                    }
+                                        // Left Flanking Energy Orb Gauge (clean, zero stray connector lines)
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.BottomStart)
+                                                .padding(start = 6.dp, bottom = 12.dp)
+                                        ) {
+                                            EnergyOrbMiniGauge(
+                                                progress = hudState.telemetry.ramUsageFraction
+                                            )
+                                        }
+
+                                        // Right Flanking Battery % + Lightning Bolt Gauge (clean, zero stray connector lines)
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.BottomEnd)
+                                                .padding(end = 6.dp, bottom = 8.dp)
+                                        ) {
+                                            BatteryBoltMiniGauge(
+                                                batteryPercent = hudState.telemetry.batteryPercent
+                                            )
+                                        }
                                     }
                                 }
                             }

@@ -11,9 +11,11 @@ enum class DetectedMood(
 ) {
     STANDBY("MOOD: STANDBY", "স্ট্যান্ডবাই", "Standby"),
     NO_FACE("MOOD: NO FACE", "মুখ দেখা যাচ্ছে না", "No Face Visible"),
-    NEUTRAL_CALM("MOOD: CALM", "শান্ত / মনোযোগী", "Calm / Focused"),
-    HAPPY("MOOD: HAPPY", "আনন্দিত", "Happy / Smiling"),
-    SAD_TIRED("MOOD: LOW", "উদাস / ক্লান্ত", "Sad / Tired"),
+    NEUTRAL_CALM("MOOD: CALM", "শান্ত / স্বাভাবিক", "Calm / Focused"),
+    HAPPY("MOOD: HAPPY", "হাসিখুশি 😊", "Happy / Smiling"),
+    SERIOUS("MOOD: SERIOUS", "গম্ভীর মুখ 😐", "Serious / Stern"),
+    SAD_TIRED("MOOD: LOW", "মন খারাপ / ক্লান্ত 😔", "Sad / Tired"),
+    CRYING("MOOD: CRYING", "কান্না / কষ্ট 😢", "Crying / Teary"),
     SOCIAL_CONVERSATION("SOCIAL: STANDBY", "কথোপকথন চলছে", "Conversation Standby")
 }
 
@@ -28,7 +30,7 @@ data class LocalFaceTelemetry(
 )
 
 /**
- * Outcome of a single preview-less CameraX ImageAnalysis + ML Kit sample.
+ * Outcome of a single CameraX ImageAnalysis + ML Kit sample.
  */
 sealed interface StealthSampleOutcome {
     data object NoFaceDetected : StealthSampleOutcome
@@ -40,7 +42,7 @@ sealed interface StealthSampleOutcome {
 }
 
 /**
- * Structured mood & social context result returned by Gemini Vision (Firebase AI Logic).
+ * Structured mood & social context result returned by Gemini Vision.
  */
 data class MoodAnalysisResult(
     val mood: DetectedMood,
@@ -52,7 +54,7 @@ data class MoodAnalysisResult(
 )
 
 /**
- * Non-intrusive empathetic check-in card displayed on the HUD when the user looks sad, upset, or tired.
+ * Non-intrusive empathetic check-in card displayed on the HUD when the user looks sad, crying, or tired.
  */
 data class EmpatheticCheckInCard(
     val message: String,
@@ -62,18 +64,22 @@ data class EmpatheticCheckInCard(
 )
 
 /**
- * Live HUD & Settings state for the Stealth Mood & Empathy Sensor.
+ * Live HUD & Settings state for the Mood & Empathy Sensor.
  */
 data class MoodSensorUiState(
     val isEnabled: Boolean = false,
     val hasCameraPermission: Boolean = false,
+    val isLivePreviewBound: Boolean = false,
     val isSamplingFrame: Boolean = false,
     val isAnalyzingVision: Boolean = false,
     val isPausedBySafety: Boolean = false,
     val pauseReason: String = "",
     val detectedMood: DetectedMood = DetectedMood.STANDBY,
     val statusDetail: String = "Sensor OFF",
+    val lastVisionCue: String = "",
     val lastFaceCount: Int = 0,
+    val liveSmilePercent: Int = 0,
+    val liveEyesOpenPercent: Int = 100,
     val skippedNoFaceCount: Int = 0,
     val lastSampleTimestamp: Long = 0L,
     val lastCheckInTimestamp: Long = 0L,

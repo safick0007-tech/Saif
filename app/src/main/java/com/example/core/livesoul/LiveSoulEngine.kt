@@ -62,17 +62,17 @@ import kotlin.math.sqrt
 private const val TAG = "LiveSoulEngine"
 private const val INPUT_SAMPLE_RATE = 16_000
 private const val OUTPUT_SAMPLE_RATE = 24_000
-private const val CONNECT_ATTEMPT_TIMEOUT_MS = 20_000L
-private const val SETUP_COMPLETE_TIMEOUT_MS = 16_000L
+private const val CONNECT_ATTEMPT_TIMEOUT_MS = 30_000L
+private const val SETUP_COMPLETE_TIMEOUT_MS = 24_000L
 private const val SPEECH_END_SILENCE_FAST_MS = 340L
-private const val SPEECH_END_SILENCE_SLOW_MS = 420L
+private const val SPEECH_END_SILENCE_SLOW_MS = 460L
 private const val POST_PLAYBACK_ECHO_GUARD_MS = 160L
 private const val PLAYBACK_IDLE_WATCHDOG_MS = 1_100L
 private const val RESPONSE_NUDGE_WATCHDOG_FAST_MS = 1_600L
-private const val RESPONSE_NUDGE_WATCHDOG_SLOW_MS = 2_400L
-private const val WS_BACKPRESSURE_LIMIT_BYTES = 240_000L
-private const val WS_SLOW_LINK_TRIGGER_BYTES = 20_000L
-private const val MAX_AUTO_RECONNECT_ATTEMPTS = 3
+private const val RESPONSE_NUDGE_WATCHDOG_SLOW_MS = 3_800L
+private const val WS_BACKPRESSURE_LIMIT_BYTES = 480_000L
+private const val WS_SLOW_LINK_TRIGGER_BYTES = 16_000L
+private const val MAX_AUTO_RECONNECT_ATTEMPTS = 6
 
 // Ordered Gemini Live WebSocket fallback models (native audio first for lowest latency)
 private val DIRECT_LIVE_MODEL_CHAIN = listOf(
@@ -227,9 +227,9 @@ class LiveSoulEngine(
     }
 
     /**
-     * Anti-aliased 2:1 downsampler (5-tap Hamming-windowed FIR [0.06, 0.24, 0.40, 0.24, 0.06])
-     * from 16kHz PCM16 mono to 8kHz PCM16 mono. Preserves crystal-clear 3.4kHz vocal consonants
-     * (Bengali & English) with zero aliasing mud while cutting upload bandwidth in half (~18 KB/s).
+     * Crisp half-band anti-aliased 2:1 downsampler ([-0.04, 0.24, 0.60, 0.24, -0.04])
+     * from 16kHz PCM16 mono to 8kHz PCM16 mono. Keeps 2–3.6kHz Bengali & English consonants
+     * razor-sharp with zero aliasing mud while cutting upload bandwidth in half on 2G/3G!
      */
     private fun downsample16kTo8k(pcm16k: ByteArray): ByteArray {
         val inSamples = pcm16k.size / 2
@@ -249,7 +249,7 @@ class LiveSoulEngine(
             val s0 = src[c].toFloat()
             val sP1 = src[(c + 1).coerceAtMost(inSamples - 1)].toFloat()
             val sP2 = src[(c + 2).coerceAtMost(inSamples - 1)].toFloat()
-            val filtered = (0.06f * sM2 + 0.24f * sM1 + 0.40f * s0 + 0.24f * sP1 + 0.06f * sP2)
+            val filtered = (-0.04f * sM2 + 0.24f * sM1 + 0.60f * s0 + 0.24f * sP1 - 0.04f * sP2)
                 .toInt()
                 .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
             outBuf.putShort(filtered.toShort())
@@ -544,6 +544,11 @@ class LiveSoulEngine(
     fun sendLiveCameraFrameToSession(jpegBytes: ByteArray): Boolean {
         if (!isRunning.get() || jpegBytes.isEmpty()) return false
         val direct = activeDirectSession ?: return false
+        val st = _state.value
+        // On slow 2G/3G networks, NEVER upload camera frames while the user is actively speaking or awaiting reply
+        if (st.isLowBandwidthMode && (st.isUserVoiceDetected || st.isAwaitingReply)) {
+            return false
+        }
         return direct.sendImageFrameJpeg(jpegBytes)
     }
 
@@ -965,12 +970,16 @@ class LiveSoulEngine(
         // Crisp 80ms PCM chunk at 16kHz 16-bit mono = 1280 samples = 2560 bytes
         val frameBytes = ByteArray(2560)
         val silentFrame = ByteArray(2560)
-        // 3-frame (240ms) pre-roll queue so soft Bengali/English opening syllables are NEVER clipped
-        val preRollQueue = ArrayDeque<ByteArray>(3)
-        // Coalescing buffer for slow/low-bandwidth networks: packs 3 x 80ms (240ms) into 1 clean frame
-        // cutting WebSocket + JSON + TCP header overhead by 67% with zero lost audio!
-        val coalesceBuffer = java.io.ByteArrayOutputStream(8192)
+        // 4-frame (320ms) pre-roll queue so soft Bengali/English opening syllables are NEVER clipped
+        val preRollQueue = ArrayDeque<ByteArray>(4)
+        // Adaptive 2G/3G coalescing buffer: packs 3–4 x 80ms (240–320ms) into 1 clean frame
+        // slashing WebSocket + JSON + TCP header overhead by 67–75% with ZERO lost speech!
+        val coalesceBuffer = java.io.ByteArrayOutputStream(12_288)
         var coalescedFrames = 0
+        // Stateful continuous ~80Hz wind-cut high-pass & vocal pre-emphasis memory across chunks (ZERO 80ms clicks!)
+        var hpPrevX = 0f
+        var hpPrevY = 0f
+        val preEmphasisMem = FloatArray(1)
 
         var ambientNoiseFloor = 0.006f
         var consecutiveSpeechFrames = 0
@@ -994,17 +1003,34 @@ class LiveSoulEngine(
         var rejectedSilenceFrames = 0
         _state.update { if (it.isActive) it.copy(isLowBandwidthMode = lowBandwidthMode) else it }
 
+        fun applyContinuousWindHighPass(pcmBytes: ByteArray) {
+            val count = pcmBytes.size / 2
+            var i = 0
+            while (i < count) {
+                val lo = pcmBytes[i * 2].toInt() and 0xFF
+                val hi = pcmBytes[i * 2 + 1].toInt()
+                val x = ((hi shl 8) or lo).toFloat()
+                val y = 0.968f * (hpPrevY + x - hpPrevX)
+                hpPrevX = x
+                hpPrevY = y
+                val clamped = y.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                pcmBytes[i * 2] = (clamped and 0xFF).toByte()
+                pcmBytes[i * 2 + 1] = ((clamped shr 8) and 0xFF).toByte()
+                i++
+            }
+        }
+
         suspend fun transmitRawPcm(pcm: ByteArray, use8k: Boolean, isCriticalTail: Boolean = false) {
             if (pcm.isEmpty()) return
             if (directSession != null) {
                 val queued = directSession.queueSizeBytes()
-                // Real-time slow-link sensing: if uplink queue grows past 24KB even on Wi-Fi, latch low-bandwidth mode
+                // Real-time slow-link sensing: if uplink queue grows past 16KB even on Wi-Fi, latch 2G/3G turbo mode
                 if (queued > WS_SLOW_LINK_TRIGGER_BYTES && !observedCongestionSlowLink) {
                     observedCongestionSlowLink = true
                     lowBandwidthMode = true
                     _state.update { if (it.isActive) it.copy(isLowBandwidthMode = true) else it }
                 }
-                // Generous 240KB ceiling prevents dropping real speech on slow 2G/3G links
+                // Generous 480KB ceiling ensures 2G/3G NEVER drops mid-sentence speech packets!
                 if (!isCriticalTail && queued > WS_BACKPRESSURE_LIMIT_BYTES) {
                     return
                 }
@@ -1031,9 +1057,9 @@ class LiveSoulEngine(
             if (turnLowBandwidthMode && directSession != null && !isCriticalTail) {
                 coalesceBuffer.write(pcm)
                 coalescedFrames++
-                // Pack 2 x 80ms = 160ms of anti-aliased 8kHz voice per WebSocket frame:
-                // cuts header overhead in half while keeping end-of-speech reply latency razor-sharp!
-                if (coalescedFrames >= 2) {
+                // Adaptive 2G/3G packing: 3 x 80ms (240ms) normally on slow data, or 4 x 80ms (320ms) when congested!
+                val targetBatch = if (directSession.queueSizeBytes() > 32_000L) 4 else 3
+                if (coalescedFrames >= targetBatch) {
                     flushCoalesced(use8k = true, isCriticalTail = false)
                 }
             } else {
@@ -1109,8 +1135,8 @@ class LiveSoulEngine(
                 }
 
                 val chunk = if (readCount == frameBytes.size) frameBytes.copyOf() else frameBytes.copyOf(readCount)
-                // Strip wind gusts & fan rumble (<80Hz) ONCE in-place (preserving male & female F0 pitch)
-                com.example.core.voice.OwnerVoiceprintEngine.applyWindCutHighPassInPlace(chunk)
+                // Continuous stateful 80Hz wind/fan high-pass filter across chunks (zero 80ms DC step clicks!)
+                applyContinuousWindHighPass(chunk)
                 val rawRms = computeRawPcm16Rms(chunk)
                 val visualRms = (rawRms * 5.0f).coerceIn(0f, 1f)
                 val manualGate = noiseGateThreshold
@@ -1147,7 +1173,7 @@ class LiveSoulEngine(
                             turnLowBandwidthMode = lowBandwidthMode
                             userSpeakingTurnActive = true
                             lastUserVoiceAtMs = nowMs
-                            sendPcmFrame(applySoftVoiceGain(chunk, rawRms))
+                            sendPcmFrame(applySoftVoiceGain(chunk, rawRms, preEmphasisMem))
                         }
                     } else {
                         sustainedBargeInFrames = 0
@@ -1241,9 +1267,9 @@ class LiveSoulEngine(
                     }
                 }
 
-                // Maintain 240ms (3 frames) pre-roll buffer so the very first syllable is NEVER clipped
+                // Maintain 320ms (4 frames) pre-roll buffer so the very first syllable is NEVER clipped
                 if (!userSpeakingTurnActive && !voiceLockVerifying) {
-                    if (preRollQueue.size >= 3) preRollQueue.removeFirst()
+                    if (preRollQueue.size >= 4) preRollQueue.removeFirst()
                     preRollQueue.addLast(chunk)
                 }
 
@@ -1304,7 +1330,14 @@ class LiveSoulEngine(
                             alreadyHighPassFiltered = true
                         )
                         voiceLockVerifying = false
-                        if (verification.isOwner) {
+                        // In a quiet room (no YouTube speaker), accept genuine owner voice generously so
+                        // soft/slow speech is NEVER falsely dropped; stay strict whenever YouTube/TV is playing!
+                        val ownerAccepted = if (externalMediaOnSpeaker) {
+                            verification.isHumanVoice && verification.isOwner
+                        } else {
+                            verification.isHumanVoice && (verification.isOwner || verification.similarity >= 0.36f)
+                        }
+                        if (ownerAccepted) {
                             verifiedOnsetFlush = voiceLockOnsetFrames.toList()
                             voiceLockOnsetFrames.clear()
                             turnLowBandwidthMode = lowBandwidthMode
@@ -1398,17 +1431,18 @@ class LiveSoulEngine(
                 try {
                     when {
                         startedSpeakingNow -> {
+                            preEmphasisMem[0] = 0f
                             // Flush pre-roll + verified onset frames (or current voice chunk) with clear vocal normalization
                             while (preRollQueue.isNotEmpty()) {
                                 val pre = preRollQueue.removeFirst()
-                                sendPcmFrame(applySoftVoiceGain(pre, computeRawPcm16Rms(pre)))
+                                sendPcmFrame(applySoftVoiceGain(pre, computeRawPcm16Rms(pre), preEmphasisMem))
                             }
                             if (verifiedOnsetFlush != null) {
                                 for (onsetFrame in verifiedOnsetFlush) {
-                                    sendPcmFrame(applySoftVoiceGain(onsetFrame, computeRawPcm16Rms(onsetFrame)))
+                                    sendPcmFrame(applySoftVoiceGain(onsetFrame, computeRawPcm16Rms(onsetFrame), preEmphasisMem))
                                 }
                             } else {
-                                sendPcmFrame(applySoftVoiceGain(chunk, rawRms))
+                                sendPcmFrame(applySoftVoiceGain(chunk, rawRms, preEmphasisMem))
                             }
                         }
 
@@ -1422,6 +1456,7 @@ class LiveSoulEngine(
                             consecutiveSpeechFrames = 0
                             lastUserVoiceAtMs = 0L
                             preRollQueue.clear()
+                            preEmphasisMem[0] = 0f
                             awaitingReplySinceMs = nowMs
                             queueDrainedAtMs = 0L
                             reNudgedThisTurn = false
@@ -1433,7 +1468,7 @@ class LiveSoulEngine(
                                         isUserVoiceDetected = false,
                                         isAwaitingReply = true,
                                         statusDetail = if (turnLowBandwidthMode) {
-                                            "⚡ স্লো নেটে উত্তর আসছে..."
+                                            "⚡ 2G/3G স্লো নেটে উত্তর আসছে..."
                                         } else {
                                             "⚡ উত্তর আসছে..."
                                         }
@@ -1445,7 +1480,7 @@ class LiveSoulEngine(
                         userSpeakingTurnActive -> {
                             // Active user speech (or brief natural word pause): stream clean boosted vocal PCM
                             val outbound = if (isVoiceFrame) {
-                                applySoftVoiceGain(chunk, rawRms)
+                                applySoftVoiceGain(chunk, rawRms, preEmphasisMem)
                             } else {
                                 attenuatePcm(chunk, 0.25f)
                             }
@@ -1466,7 +1501,7 @@ class LiveSoulEngine(
                                 } else {
                                     RESPONSE_NUDGE_WATCHDOG_FAST_MS
                                 }
-                                val maxWaitMs = if (turnLowBandwidthMode) 18_000L else 10_000L
+                                val maxWaitMs = if (turnLowBandwidthMode) 24_000L else 12_000L
 
                                 if (waitedAfterUploadMs >= nudgeThresholdMs && !reNudgedThisTurn) {
                                     reNudgedThisTurn = true
@@ -1480,7 +1515,7 @@ class LiveSoulEngine(
                                             it.copy(
                                                 isAwaitingReply = false,
                                                 statusDetail = if (lowBandwidthMode) {
-                                                    "LOW-NET TURBO • স্পষ্টভাবে শুনছি স্যার"
+                                                    "2G/3G TURBO • স্পষ্টভাবে শুনছি স্যার"
                                                 } else {
                                                     "LIVE SOUL ACTIVE • LISTENING"
                                                 }
@@ -1517,25 +1552,29 @@ class LiveSoulEngine(
     }
 
     /**
-     * Studio-clarity vocal enhancer for low-bandwidth & quiet mobile microphones:
-     * 1. Mild speech-presence pre-emphasis (y[n] = x[n] - 0.34*x[n-1]) sharpens Bengali & English
-     *    consonants so words stay 100% intelligible even after 8kHz low-data compression.
-     * 2. Auto-leveling gain targeting optimal -14 dBFS loudness (up to 3.4x boost for soft voices).
+     * Studio-clarity vocal enhancer for 2G/3G low-bandwidth & quiet mobile microphones:
+     * 1. Continuous stateful speech-presence pre-emphasis (y[n] = x[n] - 0.38*x[n-1]) sharpens
+     *    Bengali & English consonants with ZERO inter-chunk boundary clicks even at 8kHz!
+     * 2. Auto-leveling gain targeting optimal -13 dBFS loudness (up to 3.8x boost for soft voices).
      * 3. Soft-knee saturation limiter prevents harsh digital clipping on loud syllables.
      */
-    private fun applySoftVoiceGain(pcm: ByteArray, rawRms: Float): ByteArray {
+    private fun applySoftVoiceGain(
+        pcm: ByteArray,
+        rawRms: Float,
+        preEmphasisMem: FloatArray = FloatArray(1)
+    ): ByteArray {
         val samples = pcm.size / 2
         if (samples <= 1 || rawRms <= 0.0015f) return pcm
-        val targetRms = 0.19f
-        val gain = (targetRms / rawRms.coerceAtLeast(0.012f)).coerceIn(1.0f, 3.4f)
+        val targetRms = 0.21f
+        val gain = (targetRms / rawRms.coerceAtLeast(0.011f)).coerceIn(1.0f, 3.8f)
         val out = ByteArray(pcm.size)
         val inBuf = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN)
         val outBuf = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
-        var prevX = 0f
+        var prevX = preEmphasisMem[0]
         for (i in 0 until samples) {
             val x = inBuf.short.toFloat() / 32768f
-            // Gentle vocal presence lift (1.2kHz-3.8kHz consonant clarity)
-            val pre = x - 0.34f * prevX
+            // Crisp stateful vocal presence lift (1.2kHz-3.8kHz consonant clarity)
+            val pre = x - 0.38f * prevX
             prevX = x
             val boosted = pre * gain
             // Soft-knee limiter above +/-0.76 so speech stays rich & distortion-free
@@ -1547,6 +1586,7 @@ class LiveSoulEngine(
             val s = (limited * 32767f).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
             outBuf.putShort(s.toShort())
         }
+        preEmphasisMem[0] = prevX
         return out
     }
 

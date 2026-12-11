@@ -371,6 +371,266 @@ class InAppTaskAgent(
     }
 
     /**
+     * AI Smart Polished Message Composer & Direct In-App Typing Engine:
+     * 1) Uses Gemini 2.5 Flash (or Groq fast-path) to rewrite the user's rough spoken instruction
+     *    into a clean, well-structured, polite message in the exact requested language & tone.
+     * 2) If a target app (e.g. WhatsApp) is specified and not yet open, launches it cleanly
+     *    (and opens the specified recipient chat if given!).
+     * 3) Injects the polished message directly into the live message input field (`com.whatsapp:id/entry`
+     *    or any focused/visible `EditText`) with automatic `ACTION_SET_TEXT` + Clipboard `ACTION_PASTE` fallback!
+     * 4) Optionally taps Send immediately if the user explicitly said "সেন্ড করো / পাঠিয়ে দাও / send".
+     */
+    suspend fun composePolishedMessageAndType(
+        instruction: String,
+        targetAppQuery: String?,
+        recipientName: String?,
+        autoSend: Boolean,
+        settings: AssistantSettings,
+        explicitGeminiKey: String,
+        keepHandsFreeBanner: Boolean = true,
+        onVoiceTap: (() -> Unit)? = null,
+        onStopAll: (() -> Unit)? = null,
+        onProgress: (InAppAgentUiState) -> Unit
+    ): InAppAgentUiState = withContext(Dispatchers.IO) {
+        cancelRequested.set(false)
+        val stopHandler: () -> Unit = {
+            requestStop(dismissBanner = true)
+            onStopAll?.invoke()
+        }
+
+        if (!JarvisAccessibilityBridge.state.value.isOperational) {
+            val needPerm = InAppAgentUiState(
+                isRunning = false,
+                isHandsFreePilotActive = keepHandsFreeBanner,
+                targetAppLabel = targetAppQuery ?: "বর্তমান অ্যাপ",
+                goal = instruction,
+                errorMessage = "স্যার, হোয়াটসঅ্যাপ বা অন্য অ্যাপে সরাসরি টাইপ করার জন্য প্রথমে Accessibility সার্ভিসটি অন করে দিন।",
+                needsAccessibilityPermission = true
+            )
+            onProgress(needPerm)
+            return@withContext needPerm
+        }
+
+        JarvisAccessibilityBridge.updatePilotOrbState("মেসেজ গুছিয়ে লিখছি...", true)
+        onProgress(
+            InAppAgentUiState(
+                isRunning = true,
+                isHandsFreePilotActive = keepHandsFreeBanner,
+                targetAppLabel = targetAppQuery ?: "বর্তমান অ্যাপ",
+                goal = instruction,
+                currentStep = 1,
+                statusMessage = "আপনার মেসেজটি সুন্দর করে গুছানো হচ্ছে..."
+            )
+        )
+
+        val polishedMessage = draftPolishedMessageText(
+            instruction = instruction,
+            settings = settings,
+            explicitGeminiKey = explicitGeminiKey
+        )
+        if (polishedMessage.isBlank()) {
+            JarvisAccessibilityBridge.updatePilotOrbState("", false)
+            val err = InAppAgentUiState(
+                isRunning = false,
+                isHandsFreePilotActive = keepHandsFreeBanner,
+                targetAppLabel = targetAppQuery ?: "বর্তমান অ্যাপ",
+                goal = instruction,
+                errorMessage = "স্যার, মেসেজটি তৈরি করা যায়নি। আবার একটু পরিষ্কার করে বলুন কী লিখব।"
+            )
+            onProgress(err)
+            return@withContext err
+        }
+
+        // Open target app only if explicitly requested AND not already in foreground
+        val fgPkg = JarvisAccessibilityBridge.getForegroundPackageName().lowercase(Locale.ROOT)
+        val installed = deviceActions.listLaunchableApps()
+        val matchedTarget = targetAppQuery?.let { findBestMatchingApp(installed, it.lowercase(Locale.ROOT)) }
+        val resolvedLabel = matchedTarget?.label
+            ?: installed.firstOrNull { it.packageName.equals(fgPkg, ignoreCase = true) }?.label
+            ?: targetAppQuery
+            ?: "বর্তমান অ্যাপ"
+
+        if (matchedTarget != null && !fgPkg.equals(matchedTarget.packageName, ignoreCase = true)) {
+            val preSafety = AccessibilitySafetyShield.evaluatePackage(
+                packageName = matchedTarget.packageName,
+                className = null,
+                userExcludedPackages = JarvisAccessibilityBridge.userExcludedPackages.value
+            )
+            if (preSafety.isBlocked) {
+                val blocked = InAppAgentUiState(
+                    isRunning = false,
+                    isHandsFreePilotActive = keepHandsFreeBanner,
+                    targetAppLabel = matchedTarget.label,
+                    goal = instruction,
+                    errorMessage = "সেফটি শিল্ড সুরক্ষা: '${matchedTarget.label}' সুরক্ষিত অ্যাপ হওয়ায় জার্ভিস এর ভেতরে টাইপ করবে না।"
+                )
+                onProgress(blocked)
+                return@withContext blocked
+            }
+            deviceActions.openAppByQuery(matchedTarget.label)
+            delay(1_150L)
+        }
+
+        // If a specific recipient name was spoken AND we're on a chat list (no message box visible yet), open their chat first
+        val initialSnap = JarvisAccessibilityBridge.captureInteractiveScreenElements()
+        if (initialSnap.blockedBySafetyShield) {
+            val blocked = InAppAgentUiState(
+                isRunning = false,
+                isHandsFreePilotActive = keepHandsFreeBanner,
+                targetAppLabel = resolvedLabel,
+                goal = instruction,
+                errorMessage = "সেফটি শিল্ড সুরক্ষা: সংবেদনশীল বা ব্যাংকিং স্ক্রিনে জার্ভিস টাইপ করবে না।"
+            )
+            onProgress(blocked)
+            return@withContext blocked
+        }
+
+        val hasEditableNow = initialSnap.elements.any { it.editable }
+        if (!hasEditableNow && !recipientName.isNullOrBlank()) {
+            val contactNode = initialSnap.elements.firstOrNull { el ->
+                el.clickable && !el.editable && el.label.contains(recipientName, ignoreCase = true)
+            }
+            if (contactNode != null) {
+                JarvisAccessibilityBridge.tapAtCoordinate(contactNode.centerX, contactNode.centerY)
+                delay(750L)
+            } else {
+                // Delegate multi-step contact open + polished text typing to the autonomous agent loop!
+                val exactGoal = buildString {
+                    append("Open the chat with '$recipientName', type this EXACT polished message into the message box: \"$polishedMessage\"")
+                    if (autoSend) append(", and then tap the Send button.") else append(", and stop without pressing Send.")
+                }
+                return@withContext executeAgentLoop(
+                    initialAppLabel = resolvedLabel,
+                    goal = exactGoal,
+                    initialHistory = mutableListOf("পলিশড মেসেজ তৈরি হয়েছে: $polishedMessage"),
+                    settings = settings,
+                    explicitGeminiKey = explicitGeminiKey,
+                    keepHandsFreeBanner = keepHandsFreeBanner,
+                    onVoiceTap = onVoiceTap,
+                    stopHandler = stopHandler,
+                    onProgress = onProgress
+                )
+            }
+        }
+
+        // Direct instant injection into WhatsApp / active chat message input box!
+        JarvisAccessibilityBridge.updatePilotOrbState("টাইপ করছি...", true)
+        val typedRes = JarvisAccessibilityBridge.typeText(polishedMessage)
+        if (!typedRes.success) {
+            // Try clicking visible editable box from snapshot and typing again
+            val refreshedSnap = JarvisAccessibilityBridge.captureInteractiveScreenElements()
+            val editEl = refreshedSnap.elements.lastOrNull { it.editable }
+            val retryOk = if (editEl != null) {
+                JarvisAccessibilityBridge.focusAndTypeAtElement(
+                    x = editEl.centerX,
+                    y = editEl.centerY,
+                    text = polishedMessage,
+                    submitSearch = false
+                ).success
+            } else false
+
+            if (!retryOk) {
+                JarvisAccessibilityBridge.updatePilotOrbState("", false)
+                val fail = InAppAgentUiState(
+                    isRunning = false,
+                    isHandsFreePilotActive = keepHandsFreeBanner,
+                    targetAppLabel = resolvedLabel,
+                    goal = instruction,
+                    errorMessage = "স্যার, স্ক্রিনে মেসেজ লেখার ঘরটি খুঁজে পাওয়া যায়নি। আগে চ্যাটটি খুলে তারপর আবার বলুন।"
+                )
+                onProgress(fail)
+                return@withContext fail
+            }
+        }
+
+        var sentNow = false
+        if (autoSend) {
+            delay(220L)
+            val afterTypeSnap = JarvisAccessibilityBridge.captureInteractiveScreenElements()
+            val sendBtn = findSendButtonElement(afterTypeSnap.elements)
+            if (sendBtn != null && !isSensitiveElement(sendBtn.label)) {
+                JarvisAccessibilityBridge.tapAtCoordinate(sendBtn.centerX, sendBtn.centerY)
+                sentNow = true
+            }
+        }
+
+        val summary = if (sentNow) {
+            "স্যার, সুন্দর করে গুছিয়ে মেসেজটি টাইপ করে পাঠিয়ে দিয়েছি।"
+        } else {
+            "স্যার, সুন্দর করে গুছিয়ে টাইপ করে দিয়েছি। পাঠাতে চাইলে বলুন সেন্ড করো।"
+        }
+        JarvisAccessibilityBridge.updatePilotOrbState(if (sentNow) "সেন্ড সম্পন্ন ✓" else "টাইপ সম্পন্ন ✓", false)
+        val done = InAppAgentUiState(
+            isRunning = false,
+            isHandsFreePilotActive = keepHandsFreeBanner,
+            targetAppLabel = resolvedLabel,
+            goal = instruction,
+            currentStep = 1,
+            stepHistory = listOf("গুছিয়ে লেখা মেসেজ: $polishedMessage"),
+            completedSummary = summary
+        )
+        onProgress(done)
+        done
+    }
+
+    private suspend fun draftPolishedMessageText(
+        instruction: String,
+        settings: AssistantSettings,
+        explicitGeminiKey: String
+    ): String {
+        val systemPrompt = """
+            You are Mark-LVII (JARVIS), an expert Bengali & English message writer.
+            The user spoke a voice command asking you to write/polish a message to type directly into WhatsApp or another app.
+            Task:
+            - Extract ONLY the actual message content they want to say, and rewrite it so it sounds super clear, natural, polite, warm, and well-structured (সুন্দর করে গুছিয়ে লেখা).
+            - Match the language the user asked for (if they asked for English/ইংরেজিতে, write natural English; otherwise write natural, clean Bengali বাংলা matching their tone).
+            - Output ONLY the final ready-to-paste message text.
+            - NEVER include quotes, greetings to the user ("স্যার, এই যে মেসেজ"), markdown, or explanations.
+        """.trimIndent()
+        val userPrompt = "User voice request: $instruction"
+
+        var drafted: String? = null
+        val groqKeys = settings.groqApiKeys.trim()
+        if (GroqChatClient.parseApiKeys(groqKeys).isNotEmpty()) {
+            drafted = runCatching {
+                withTimeout(5_500L) {
+                    groqClient.generateChatReply(
+                        rawApiKeys = groqKeys,
+                        systemPrompt = systemPrompt,
+                        history = emptyList(),
+                        userPrompt = userPrompt,
+                        temperature = 0.35f
+                    )
+                }
+            }.getOrNull()
+        }
+
+        val geminiKey = FirebaseSafeGuard.resolveDirectGeminiApiKey(
+            explicitGeminiKey.ifBlank { settings.geminiApiKey.trim() }
+        )
+        if (drafted.isNullOrBlank() && geminiKey.isNotBlank()) {
+            drafted = runCatching {
+                withTimeout(9_000L) {
+                    geminiRestClient.generateContent(
+                        apiKey = geminiKey,
+                        model = "gemini-2.5-flash",
+                        prompt = "$systemPrompt\n\n$userPrompt",
+                        temperature = 0.35f,
+                        skipDebounce = true,
+                        fastChatMode = true
+                    ).text
+                }
+            }.getOrNull()
+        }
+
+        return drafted
+            ?.replace("```", "")
+            ?.trim(' ', '"', '\'', '“', '”', '\n')
+            ?.trim()
+            .orEmpty()
+    }
+
+    /**
      * Executes common single-step hands-free Pilot actions directly on the live Accessibility tree
      * with ZERO network/LLM latency (<100ms), while strictly enforcing AccessibilitySafetyShield.
      */

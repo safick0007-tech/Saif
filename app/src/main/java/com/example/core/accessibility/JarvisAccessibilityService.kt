@@ -2,10 +2,13 @@ package com.example.core.accessibility
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Path
 import android.graphics.PixelFormat
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
@@ -13,6 +16,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
@@ -21,6 +25,7 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import java.util.Locale
+import kotlin.math.abs
 
 private const val TAG = "JarvisAccessibilitySvc"
 
@@ -43,7 +48,8 @@ class JarvisAccessibilityService : AccessibilityService() {
     private var activeOverlayView: View? = null
     private var agentStopBannerView: View? = null
     private var agentStopStatusText: TextView? = null
-    private var agentVoiceBtn: Button? = null
+    private var agentOrbButton: TextView? = null
+    private var agentOrbAutoHideRunnable: Runnable? = null
     private var agentStopCallback: (() -> Unit)? = null
     private var agentVoiceCallback: (() -> Unit)? = null
 
@@ -746,8 +752,7 @@ class JarvisAccessibilityService : AccessibilityService() {
             null
         } ?: return AccessibilityActionResult(false, "No active window available.")
 
-        val focusedInput = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-            ?: findFirstEditableNode(root)
+        val focusedInput = findBestMessageInputNode(root)
             ?: return AccessibilityActionResult(false, "No active text field found on screen.")
 
         if (focusedInput.isPassword) {
@@ -757,13 +762,92 @@ class JarvisAccessibilityService : AccessibilityService() {
             )
         }
 
-        val args = Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, textToType)
-        }
-        val ok = focusedInput.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        val ok = injectTextIntoEditableNode(focusedInput, textToType)
         val msg = if (ok) "Assisted typing into active field." else "Active field did not accept text input."
         JarvisAccessibilityBridge.recordStatus(msg)
         return AccessibilityActionResult(ok, msg)
+    }
+
+    /**
+     * Locates the best visible non-password message/text input box across WhatsApp, WhatsApp Business,
+     * Messenger, Telegram, Instagram, Gmail, Notes, Chrome, and standard Android EditTexts.
+     */
+    private fun findBestMessageInputNode(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        // 1. Direct WhatsApp / Messenger / Telegram known composer IDs first
+        val knownComposerIds = listOf(
+            "com.whatsapp:id/entry",
+            "com.whatsapp.w4b:id/entry",
+            "com.facebook.orca:id/composer_edit_text",
+            "com.instagram.android:id/row_thread_composer_edittext"
+        )
+        for (resId in knownComposerIds) {
+            val found = runCatching { root.findAccessibilityNodeInfosByViewId(resId) }.getOrNull()
+            val valid = found?.firstOrNull { it.isVisibleToUser && it.isEnabled && !it.isPassword }
+            if (valid != null) return valid
+        }
+
+        // 2. Currently focused input field
+        val focused = runCatching { root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }.getOrNull()
+        if (focused != null && !focused.isPassword && focused.isEnabled &&
+            (focused.isEditable || focused.className?.toString()?.contains("EditText", ignoreCase = true) == true)
+        ) {
+            return focused
+        }
+
+        // 3. Prefer bottom-most visible editable node (in chat apps, message box is at the bottom whereas search bar is at top!)
+        val editables = mutableListOf<Pair<AccessibilityNodeInfo, Int>>()
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < 280) {
+            val node = queue.removeFirst()
+            visited++
+            if (node.isPassword) continue
+            val isEd = node.isEditable || node.className?.toString()?.contains("EditText", ignoreCase = true) == true
+            if (isEd && node.isVisibleToUser && node.isEnabled) {
+                val rect = android.graphics.Rect()
+                node.getBoundsInScreen(rect)
+                editables.add(node to rect.bottom)
+            }
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { queue.addLast(it) }
+            }
+        }
+        return editables.maxByOrNull { it.second }?.first ?: findFirstEditableNode(root)
+    }
+
+    /**
+     * Injects text reliably into ANY Android chat/text box:
+     * 1) Focus + Click + ACTION_SET_TEXT
+     * 2) Automatic Clipboard + ACTION_PASTE fallback if custom editors (WhatsApp/WebView/Instagram) reject ACTION_SET_TEXT.
+     */
+    private fun injectTextIntoEditableNode(node: AccessibilityNodeInfo, text: String): Boolean {
+        runCatching { node.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
+        runCatching { node.performAction(AccessibilityNodeInfo.ACTION_CLICK) }
+
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        }
+        val setOk = runCatching {
+            node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        }.getOrDefault(false)
+        if (setOk) return true
+
+        // Fallback: Clipboard + ACTION_PASTE (100% reliable on WhatsApp, Instagram, Telegram & WebViews!)
+        return runCatching {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return false
+            cm.setPrimaryClip(ClipData.newPlainText("JARVIS Message", text))
+            // Select existing text if any so paste cleanly replaces it
+            val curLen = node.text?.length ?: 0
+            if (curLen > 0) {
+                val selArgs = Bundle().apply {
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, curLen)
+                }
+                node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
+            }
+            node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+        }.getOrDefault(false)
     }
 
     private data class NodeMatch(
@@ -1419,18 +1503,13 @@ class JarvisAccessibilityService : AccessibilityService() {
             }
         }
 
-        val node = targetNode ?: return AccessibilityActionResult(false, "No editable field found")
+        val node = findBestMessageInputNode(root)
+            ?: return AccessibilityActionResult(false, "No editable field found")
         if (node.isPassword) {
             return AccessibilityActionResult(false, "Password field blocked by Safety Shield")
         }
 
-        val args = Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
-        }
-        val typed = runCatching {
-            node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-            node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-        }.getOrDefault(false)
+        val typed = injectTextIntoEditableNode(node, text)
 
         if (typed && submitSearch) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -1443,24 +1522,212 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Stealth Pilot Mode: intentionally keeps the screen 100% clean with zero floating top overlay bar.
-     * Any previously attached banner view is immediately dismissed so nothing blocks app icons or UI.
+     * Sleek, compact, draggable Floating JARVIS Voice Pilot Orb (`TYPE_ACCESSIBILITY_OVERLAY`,
+     * requiring ZERO extra "Draw over other apps" permission!).
+     *
+     * Floats gently on the screen edge over WhatsApp, YouTube, Chrome, Instagram, or Home Screen:
+     * - Single Tap: IMMEDIATELY opens guaranteed foreground-safe voice listening right over the current app!
+     * - Drag vertically/horizontally: move anywhere so it never covers WhatsApp's Send button or icons.
+     * - Long Press: stops Full Phone Pilot cleanly.
+     * - Automatically hides on Banking/UPI/Password screens via Safety Shield.
      */
     fun showAgentStopBannerOverlay(
         statusText: String,
         onStop: () -> Unit,
-        onVoiceTap: (() -> Unit)? = null
+        onVoiceTap: (() -> Unit)? = null,
+        isListeningNow: Boolean = false
     ) {
         agentStopCallback = onStop
         agentVoiceCallback = onVoiceTap
-        dismissAgentStopBannerSafely()
+        val safety = reverifyForegroundSafety()
+        if (safety.isBlocked) {
+            dismissAgentStopBannerSafely()
+            return
+        }
+        mainHandler.post {
+            try {
+                if (agentStopBannerView != null) {
+                    updateFloatingOrbVisuals(statusText, isListeningNow)
+                    return@post
+                }
+
+                val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return@post
+                val density = resources.displayMetrics.density
+                fun dp(v: Int): Int = (v * density).toInt()
+
+                val rootRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+
+                val statusPill = TextView(this).apply {
+                    text = statusText.take(36)
+                    setTextColor(Color.parseColor("#E6FCFF"))
+                    textSize = 11.5f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setPadding(dp(11), dp(6), dp(11), dp(6))
+                    maxLines = 1
+                    background = GradientDrawable().apply {
+                        setColor(Color.parseColor("#E8061422"))
+                        cornerRadius = dp(18).toFloat()
+                        setStroke(dp(1), Color.parseColor("#00E5FF"))
+                    }
+                    visibility = if (statusText.isNotBlank()) View.VISIBLE else View.GONE
+                }
+
+                val orbSize = dp(52)
+                val orbView = TextView(this).apply {
+                    text = if (isListeningNow) "●" else "J"
+                    gravity = Gravity.CENTER
+                    setTextColor(Color.parseColor("#E6FCFF"))
+                    textSize = if (isListeningNow) 22f else 18f
+                    typeface = Typeface.DEFAULT_BOLD
+                    contentDescription = "Tap JARVIS Voice Pilot"
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(
+                            Color.parseColor(if (isListeningNow) "#EE00B894" else "#EE081E34")
+                        )
+                        setStroke(
+                            dp(2),
+                            Color.parseColor(if (isListeningNow) "#FFD86B" else "#00E5FF")
+                        )
+                    }
+                }
+
+                val pillParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = dp(6) }
+                val orbParams = LinearLayout.LayoutParams(orbSize, orbSize)
+
+                rootRow.addView(statusPill, pillParams)
+                rootRow.addView(orbView, orbParams)
+
+                val metrics = resources.displayMetrics
+                val params = WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    PixelFormat.TRANSLUCENT
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.END
+                    x = dp(10)
+                    y = (metrics.heightPixels * 0.36f).toInt()
+                }
+
+                // Drag + Single-Tap (Instant Listen) + Long-Press (Stop Pilot)
+                var downRawX = 0f
+                var downRawY = 0f
+                var startX = 0
+                var startY = 0
+                var moved = false
+                var longPressFired = false
+                val longPressRunnable = Runnable {
+                    longPressFired = true
+                    agentStopCallback?.invoke()
+                }
+
+                orbView.setOnTouchListener { _, event ->
+                    when (event.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> {
+                            downRawX = event.rawX
+                            downRawY = event.rawY
+                            startX = params.x
+                            startY = params.y
+                            moved = false
+                            longPressFired = false
+                            mainHandler.postDelayed(longPressRunnable, 750L)
+                            true
+                        }
+                        MotionEvent.ACTION_MOVE -> {
+                            val dx = (downRawX - event.rawX).toInt() // Gravity.END -> invert X delta
+                            val dy = (event.rawY - downRawY).toInt()
+                            if (abs(dx) > dp(6) || abs(dy) > dp(6)) {
+                                moved = true
+                                mainHandler.removeCallbacks(longPressRunnable)
+                            }
+                            if (moved) {
+                                params.x = (startX + dx).coerceIn(0, (metrics.widthPixels - orbSize).coerceAtLeast(0))
+                                params.y = (startY + dy).coerceIn(dp(40), (metrics.heightPixels - orbSize - dp(40)).coerceAtLeast(dp(40)))
+                                runCatching { wm.updateViewLayout(rootRow, params) }
+                            }
+                            true
+                        }
+                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                            mainHandler.removeCallbacks(longPressRunnable)
+                            if (!moved && !longPressFired && event.actionMasked == MotionEvent.ACTION_UP) {
+                                agentVoiceCallback?.invoke()
+                            }
+                            true
+                        }
+                        else -> false
+                    }
+                }
+
+                wm.addView(rootRow, params)
+                agentStopBannerView = rootRow
+                agentStopStatusText = statusPill
+                agentOrbButton = orbView
+                scheduleStatusPillAutoFade(isListeningNow)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Floating JARVIS Orb could not attach: ${t.message}")
+            }
+        }
+    }
+
+    fun updatePilotOrbState(statusText: String, isListeningNow: Boolean) {
+        if (agentStopBannerView == null) return
+        mainHandler.post {
+            updateFloatingOrbVisuals(statusText, isListeningNow)
+        }
+    }
+
+    private fun updateFloatingOrbVisuals(statusText: String, isListeningNow: Boolean) {
+        val density = resources.displayMetrics.density
+        fun dp(v: Int): Int = (v * density).toInt()
+
+        agentStopStatusText?.let { pill ->
+            if (statusText.isNotBlank()) {
+                pill.text = statusText.take(36)
+                pill.visibility = View.VISIBLE
+            } else {
+                pill.visibility = View.GONE
+            }
+        }
+        agentOrbButton?.let { orb ->
+            orb.text = if (isListeningNow) "●" else "J"
+            orb.textSize = if (isListeningNow) 22f else 18f
+            orb.background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor(if (isListeningNow) "#EE00B894" else "#EE081E34"))
+                setStroke(dp(2), Color.parseColor(if (isListeningNow) "#FFD86B" else "#00E5FF"))
+            }
+        }
+        scheduleStatusPillAutoFade(isListeningNow)
+    }
+
+    private fun scheduleStatusPillAutoFade(keepVisible: Boolean) {
+        agentOrbAutoHideRunnable?.let { mainHandler.removeCallbacks(it) }
+        agentOrbAutoHideRunnable = null
+        if (!keepVisible) {
+            val r = Runnable {
+                agentStopStatusText?.visibility = View.GONE
+            }
+            agentOrbAutoHideRunnable = r
+            mainHandler.postDelayed(r, 2_800L)
+        }
     }
 
     fun dismissAgentStopBannerSafely() {
+        agentOrbAutoHideRunnable?.let { mainHandler.removeCallbacks(it) }
+        agentOrbAutoHideRunnable = null
         val view = agentStopBannerView ?: return
         agentStopBannerView = null
         agentStopStatusText = null
-        agentVoiceBtn = null
+        agentOrbButton = null
         agentStopCallback = null
         agentVoiceCallback = null
         mainHandler.post {

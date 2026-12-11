@@ -747,9 +747,14 @@ object JarvisAccessibilityBridge {
     fun showAgentStopBanner(
         statusText: String,
         onStop: () -> Unit,
-        onVoiceTap: (() -> Unit)? = null
+        onVoiceTap: (() -> Unit)? = null,
+        isListeningNow: Boolean = false
     ) {
-        runCatching { serviceRef?.get()?.showAgentStopBannerOverlay(statusText, onStop, onVoiceTap) }
+        runCatching { serviceRef?.get()?.showAgentStopBannerOverlay(statusText, onStop, onVoiceTap, isListeningNow) }
+    }
+
+    fun updatePilotOrbState(statusText: String, isListeningNow: Boolean) {
+        runCatching { serviceRef?.get()?.updatePilotOrbState(statusText, isListeningNow) }
     }
 
     fun dismissAgentStopBanner() {

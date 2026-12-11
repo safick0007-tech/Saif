@@ -115,6 +115,7 @@ object LockScreenSecurityGuard {
             is ParsedCommand.ToggleHandsFreePilot,
             is ParsedCommand.GuideAppScreen,
             is ParsedCommand.CurrentScreenTask,
+            is ParsedCommand.SmartComposeAndType,
             is ParsedCommand.ToggleGirlfriendMode,
             is ParsedCommand.ScanUserMood,
             is ParsedCommand.AnalyzeScreen,

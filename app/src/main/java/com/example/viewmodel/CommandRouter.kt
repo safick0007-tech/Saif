@@ -57,6 +57,13 @@ sealed interface ParsedCommand {
     data class ToggleHandsFreePilot(val enable: Boolean, val rawInput: String) : ParsedCommand
     data class GuideAppScreen(val appQuery: String?, val rawInput: String) : ParsedCommand
     data class CurrentScreenTask(val goal: String, val rawInput: String) : ParsedCommand
+    data class SmartComposeAndType(
+        val instruction: String,
+        val targetAppQuery: String? = null,
+        val recipientName: String? = null,
+        val autoSend: Boolean = false,
+        val rawInput: String
+    ) : ParsedCommand
     data class ToggleGirlfriendMode(
         val enable: Boolean,
         val rawInput: String,
@@ -333,6 +340,53 @@ object CommandRouter {
         // 2b-2. Multi-Platform Scheduled Photo Sender voice trigger (Bangla & English)
         ScheduledPhotoCommandParser.parse(text)?.let { parsedSchedule ->
             return ParsedCommand.SchedulePhotos(parsedSchedule, text)
+        }
+
+        // 2b-3. Smart AI Polished Message Composer & Direct Typing inside WhatsApp / ANY App
+        // Matches: "আমার এই মেসেজটা টাইপিং করে দাও...", "গুছিয়ে টাইপিং করে দাও...", "সুন্দর করে মেসেজ লিখে দাও...",
+        // "হোয়াটসঅ্যাপে রাহুলকে গুছিয়ে মেসেজ টাইপ করে দাও...", "polish and type a message..."
+        val wantsPolishedComposeType = (
+            (text.contains("গুছিয়ে") || text.contains("গুছিয়ে") || text.contains("সুন্দর করে") ||
+                text.contains("ভালো করে") || text.contains("ভালোভাবে") || text.contains("ইংরেজিতে") ||
+                text.contains("টাইপিং করে") || text.contains("টাইপ করে") || text.contains("লিখে দাও")) &&
+                (text.contains("মেসেজ") || text.contains("টাইপিং") || text.contains("টাইপ") ||
+                    text.contains("লিখে দাও") || text.contains("লেখো") || text.contains("লিখো") ||
+                    text.contains("হোয়াটসঅ্যাপ") || text.contains("হোয়াটসঅ্যাপ") || lower.contains("whatsapp"))
+            ) || (
+            (lower.contains("compose") || lower.contains("polish") || lower.contains("draft") ||
+                lower.contains("write nicely") || lower.contains("write a nice")) &&
+                (lower.contains("type") || lower.contains("message") || lower.contains("whatsapp") || lower.contains("chat"))
+            )
+        if (wantsPolishedComposeType &&
+            !text.contains("মেসেজটার উত্তর") &&
+            !text.contains("মেসেজের উত্তর")
+        ) {
+            val autoSend = text.contains("সেন্ড") ||
+                text.contains("পাঠিয়ে দাও") ||
+                text.contains("পাঠিয়ে দাও") ||
+                text.contains("পাঠাও") ||
+                lower.contains("and send") ||
+                lower.contains("then send")
+            val targetApp = when {
+                lower.contains("whatsapp") || text.contains("হোয়াটসঅ্যাপ") || text.contains("হোয়াটসঅ্যাপ") -> "WhatsApp"
+                lower.contains("messenger") || text.contains("মেসেঞ্জার") -> "Messenger"
+                lower.contains("telegram") || text.contains("টেলিগ্রাম") -> "Telegram"
+                lower.contains("instagram") || text.contains("ইনস্টাগ্রাম") -> "Instagram"
+                lower.contains("gmail") || text.contains("জিমেইল") -> "Gmail"
+                else -> null
+            }
+            val recipientBn = Regex("(?:^|\\s)([^\\s,।]{2,20})কে\\s+(?:হোয়াটসঅ্যাপে|হোয়াটসঅ্যাপে|মেসেজ|সুন্দর|গুছিয়ে|গুছিয়ে|ভালো|টাইপ|লিখে)")
+                .find(text)?.groupValues?.getOrNull(1)?.trim()
+                ?.takeUnless { it in listOf("আমাকে", "তাকে", "এটাকে", "মেসেজটাকে", "কথাটাকে") }
+            val recipientEn = Regex("(?i)(?:to|for)\\s+([A-Za-z][A-Za-z .]{1,22}?)\\s+(?:on whatsapp|saying|that|about|in whatsapp)")
+                .find(text)?.groupValues?.getOrNull(1)?.trim()
+            return ParsedCommand.SmartComposeAndType(
+                instruction = text,
+                targetAppQuery = targetApp,
+                recipientName = recipientBn ?: recipientEn,
+                autoSend = autoSend,
+                rawInput = text
+            )
         }
 
         // 2c. Natural Bilingual WhatsApp Message Composer & Auto-Sender

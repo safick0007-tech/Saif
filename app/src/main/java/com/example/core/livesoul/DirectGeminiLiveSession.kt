@@ -96,9 +96,12 @@ internal class DirectGeminiLiveSession private constructor(
     /**
      * Streams a live upright front-camera RAM JPEG frame into the active Gemini Multimodal Live
      * session so both Girlfriend Mode and JARVIS literally see the user's face & expression live!
+     * Automatically yields to voice audio on slow 2G/3G links whenever the uplink queue is busy.
      */
     fun sendImageFrameJpeg(jpegBytes: ByteArray): Boolean {
         if (closed.get() || jpegBytes.isEmpty()) return false
+        // Priority guard: NEVER let camera JPEG frames choke user voice on slow 2G/3G connections!
+        if (queueSizeBytes() > 14_000L) return false
         val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
         val payload = JSONObject().put(
             "realtimeInput",
@@ -143,10 +146,10 @@ internal class DirectGeminiLiveSession private constructor(
         private val wsHttpClient by lazy {
             OkHttpClient.Builder()
                 .connectionPool(ConnectionPool(4, 5, TimeUnit.MINUTES))
-                .connectTimeout(25, TimeUnit.SECONDS)
-                .writeTimeout(25, TimeUnit.SECONDS)
+                .connectTimeout(35, TimeUnit.SECONDS)
+                .writeTimeout(45, TimeUnit.SECONDS)
                 .readTimeout(0, TimeUnit.MILLISECONDS)
-                .pingInterval(12, TimeUnit.SECONDS)
+                .pingInterval(20, TimeUnit.SECONDS)
                 .retryOnConnectionFailure(true)
                 .build()
         }
@@ -159,8 +162,8 @@ internal class DirectGeminiLiveSession private constructor(
             includeRealtimeInputConfig: Boolean = true,
             disableThinkingBudget: Boolean = true,
             isLowBandwidth: Boolean = false,
-            connectTimeoutMs: Long = 20_000L,
-            setupCompleteTimeoutMs: Long = 16_000L
+            connectTimeoutMs: Long = 30_000L,
+            setupCompleteTimeoutMs: Long = 24_000L
         ): DirectGeminiLiveSession {
             val cleanedKey = apiKey.replace("\\s+".toRegex(), "")
             if (cleanedKey.isBlank()) {
@@ -233,8 +236,8 @@ internal class DirectGeminiLiveSession private constructor(
                                         // Always keep END_SENSITIVITY_HIGH so Gemini begins replying the instant
                                         // the user finishes their sentence, even on slow 2G/3G mobile data!
                                         put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
-                                        put("prefixPaddingMs", if (isLowBandwidth) 160 else 120)
-                                        put("silenceDurationMs", if (isLowBandwidth) 340 else 280)
+                                        put("prefixPaddingMs", if (isLowBandwidth) 200 else 120)
+                                        put("silenceDurationMs", if (isLowBandwidth) 420 else 280)
                                     }
                                 )
                             )

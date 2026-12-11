@@ -361,12 +361,27 @@ class JarvisWakeWordService : Service() {
     }
 
     private var preferOfflineNextCycle: Boolean = false
+    private var consecutiveWakeNetworkErrors: Int = 0
 
     private fun isDeviceCompletelyOffline(): Boolean {
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
         val net = cm.activeNetwork ?: return true
         val caps = cm.getNetworkCapabilities(net) ?: return true
         return !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    private fun isSlowNetwork(): Boolean {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        val net = cm.activeNetwork ?: return true
+        val caps = cm.getNetworkCapabilities(net) ?: return true
+        val upKbps = caps.linkUpstreamBandwidthKbps
+        val downKbps = caps.linkDownstreamBandwidthKbps
+        val isWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        return if (isWifi) {
+            (upKbps in 1..2_500) || (downKbps in 1..3_000)
+        } else {
+            upKbps <= 0 || upKbps < 5_000 || (downKbps in 1..5_000)
+        }
     }
 
     private fun startListeningCycle() {
@@ -385,7 +400,8 @@ class JarvisWakeWordService : Service() {
         stopRecognizerQuietly()
 
         val completelyOffline = isDeviceCompletelyOffline()
-        // NEVER force broken English-only on-device STT for Bengali/Banglish while online on 4G/Wi-Fi!
+        val slowNet = isSlowNetwork()
+        // NEVER get trapped in broken English-only on-device STT for Bengali while online on 2G/3G/4G!
         val useOffline = completelyOffline || (preferOfflineNextCycle && canOnDevice)
         val recognizer = if (useOffline && canOnDevice && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             runCatching { SpeechRecognizer.createOnDeviceSpeechRecognizer(this) }.getOrNull()
@@ -434,18 +450,24 @@ class JarvisWakeWordService : Service() {
                         error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE)
 
                 // If on-device recognizer failed while online, immediately switch back to cloud recognizer!
-                if (useOffline && !completelyOffline &&
-                    (isOnDeviceMissing || error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_CLIENT)
-                ) {
+                if (useOffline && !completelyOffline) {
                     preferOfflineNextCycle = false
+                    consecutiveWakeNetworkErrors = 0
                 } else if (isNetErr && !useOffline && canOnDevice) {
-                    preferOfflineNextCycle = true
+                    consecutiveWakeNetworkErrors++
+                    // Only try 1 on-device rescue cycle after 2 consecutive cloud network drops on 2G/3G
+                    if (consecutiveWakeNetworkErrors >= 2) {
+                        preferOfflineNextCycle = true
+                        consecutiveWakeNetworkErrors = 0
+                    }
+                } else {
+                    consecutiveWakeNetworkErrors = 0
                 }
 
                 val backoffMs = when (error) {
                     SpeechRecognizer.ERROR_NETWORK,
                     SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
-                    SpeechRecognizer.ERROR_SERVER -> 450L
+                    SpeechRecognizer.ERROR_SERVER -> if (slowNet) 600L else 420L
                     SpeechRecognizer.ERROR_NO_MATCH,
                     SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 260L
                     SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 850L
@@ -460,6 +482,7 @@ class JarvisWakeWordService : Service() {
                 isListeningNow = false
                 restoreRecognizerBeepStreams()
                 preferOfflineNextCycle = false
+                consecutiveWakeNetworkErrors = 0
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
                 if (!handleCandidates(matches, isFinalResult = true)) {
                     val pending = pendingWakePhraseText
@@ -492,8 +515,8 @@ class JarvisWakeWordService : Service() {
             if (useOffline) {
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             }
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 750L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 550L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, if (slowNet) 950L else 750L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, if (slowNet) 680L else 550L)
         }
 
         // Mute system & notification streams right before startListening() to eliminate Android's beep
@@ -523,11 +546,11 @@ class JarvisWakeWordService : Service() {
             return true
         }
 
-        // On partial match ("Hey Jarvis ..."), hold 420ms so any trailing command spoken in the same
+        // On partial match ("Hey Jarvis ..."), hold briefly so any trailing command spoken in the same
         // breath (e.g. "Hey Jarvis, ইউটিউব ওপেন করো") arrives completely before waking immediately!
         pendingWakePhraseText = matchedText
         mainHandler.removeCallbacks(pendingWakeRunnable)
-        mainHandler.postDelayed(pendingWakeRunnable, 420L)
+        mainHandler.postDelayed(pendingWakeRunnable, if (isSlowNetwork()) 520L else 420L)
         return true
     }
 

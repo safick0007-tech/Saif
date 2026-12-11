@@ -568,6 +568,45 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                                         speakResult = true
                                     )
                                 }
+                                is ParsedCommand.SmartComposeAndType -> {
+                                    lastLiveSoulMediaTranscript = settledText
+                                    runSmartComposeAndType(
+                                        instruction = routed.instruction,
+                                        targetAppQuery = routed.targetAppQuery,
+                                        recipientName = routed.recipientName,
+                                        autoSend = routed.autoSend,
+                                        speakResult = true
+                                    )
+                                }
+                                is ParsedCommand.OpenApp -> {
+                                    lastLiveSoulMediaTranscript = settledText
+                                    val openRes = deviceActions.openAppByQuery(routed.appQuery)
+                                    if (openRes.success && JarvisAccessibilityBridge.state.value.isOperational) {
+                                        // Attach Floating JARVIS Voice Orb over the opened app so the user can
+                                        // immediately give follow-up commands (WhatsApp typing, scroll, click, etc.)!
+                                        ensureFloatingPilotOrbAttached("JARVIS • ট্যাপ করে বলুন")
+                                    }
+                                }
+                                is ParsedCommand.SendWhatsAppMessage -> {
+                                    lastLiveSoulMediaTranscript = settledText
+                                    processCommand(settledText, fromVoice = true)
+                                }
+                                is ParsedCommand.AccessibilityGlobal -> {
+                                    lastLiveSoulMediaTranscript = settledText
+                                    performAccessibilityGlobal(routed.action, speakReply = false)
+                                }
+                                is ParsedCommand.AccessibilityGesture -> {
+                                    lastLiveSoulMediaTranscript = settledText
+                                    performAccessibilityGesture(routed.direction, speakReply = false)
+                                }
+                                is ParsedCommand.AccessibilityClick -> {
+                                    lastLiveSoulMediaTranscript = settledText
+                                    performAccessibilityClick(routed.targetText, speakReply = false)
+                                }
+                                is ParsedCommand.AccessibilityType -> {
+                                    lastLiveSoulMediaTranscript = settledText
+                                    performAccessibilityTyping(routed.text, speakReply = false)
+                                }
                                 is ParsedCommand.ExplainInstalledApps -> {
                                     lastLiveSoulMediaTranscript = settledText
                                     if (routed.specificAppQuery.isNullOrBlank()) {
@@ -889,8 +928,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 // so the AI genuinely SEES the user's real-time facial expressions during live conversation!
                 val soulSnapshot = liveSoulEngine.state.value
                 if (hasFace && soulSnapshot.isActive && soulSnapshot.status != LiveSoulStatus.PAUSED) {
-                    val frameIntervalMs = if (soulSnapshot.isLowBandwidthMode) 3_800L else 2_200L
-                    if (now - lastLiveSoulCameraFrameSentAtMs >= frameIntervalMs) {
+                    val voiceBusyOnSlowNet = soulSnapshot.isLowBandwidthMode &&
+                        (soulSnapshot.isUserVoiceDetected || soulSnapshot.isAwaitingReply)
+                    val frameIntervalMs = if (soulSnapshot.isLowBandwidthMode) 7_500L else 2_200L
+                    if (!voiceBusyOnSlowNet && now - lastLiveSoulCameraFrameSentAtMs >= frameIntervalMs) {
                         lastLiveSoulCameraFrameSentAtMs = now
                         moodSensorEngine.peekLatestLiveJpegCopy(4_500L)?.let { liveJpeg ->
                             liveSoulEngine.sendLiveCameraFrameToSession(liveJpeg)
@@ -2895,6 +2936,15 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 is ParsedCommand.CurrentScreenTask -> {
                     val pilotSilent = _deviceHubState.value.inAppAgent.isHandsFreePilotActive
                     runTaskOnCurrentForegroundScreen(cmd.goal, speakResult = !pilotSilent)
+                }
+                is ParsedCommand.SmartComposeAndType -> {
+                    runSmartComposeAndType(
+                        instruction = cmd.instruction,
+                        targetAppQuery = cmd.targetAppQuery,
+                        recipientName = cmd.recipientName,
+                        autoSend = cmd.autoSend,
+                        speakResult = true
+                    )
                 }
                 is ParsedCommand.RunInAppTask -> {
                     startInAppTaskAgent(
@@ -6565,11 +6615,27 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         voiceEngine.triggerInstantPilotRearm(delayMs = 140L)
     }
 
+    private fun ensureFloatingPilotOrbAttached(statusText: String = "JARVIS • ট্যাপ করে বলুন") {
+        if (!JarvisAccessibilityBridge.state.value.isOperational) return
+        JarvisAccessibilityBridge.showAgentStopBanner(
+            statusText = statusText,
+            onStop = { stopInAppTaskAgent(disablePilot = true) },
+            onVoiceTap = { triggerHandsFreePilotVoiceListen() },
+            isListeningNow = false
+        )
+    }
+
     private fun triggerHandsFreePilotVoiceListen() {
-        voiceEngine.stopSpeaking()
-        pauseLiveSoulSilently("Paused for Hands-Free Pilot command")
-        JarvisAccessibilityBridge.dismissAgentStopBanner()
-        voiceEngine.triggerInstantPilotRearm(delayMs = 60L)
+        userManuallyPausedLiveSoul = true
+        if (liveSoulEngine.state.value.isActive) {
+            liveSoulEngine.stopSession(null)
+        }
+        if (!_deviceHubState.value.inAppAgent.isHandsFreePilotActive) {
+            _deviceHubState.update {
+                it.copy(inAppAgent = it.inAppAgent.copy(isHandsFreePilotActive = true))
+            }
+        }
+        voiceEngine.startPilotInstantTapListen()
     }
 
     fun toggleHandsFreePilot(enabled: Boolean) {
@@ -6604,24 +6670,25 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             if (com.example.core.voice.JarvisWakeWordService.hasRecordAudioPermission(appContext)) {
                 com.example.core.voice.JarvisWakeWordService.start(appContext, startPaused = true)
             }
-            // Keep screen 100% clean — NEVER attach any floating top Pilot bar
-            JarvisAccessibilityBridge.dismissAgentStopBanner()
+            // Attach sleek draggable Floating JARVIS Voice Orb over EVERY app (WhatsApp, YouTube, Chrome, Home):
+            // Works BOTH hands-free AND via 1-tap instant listen right inside any app (long-press to turn OFF).
+            ensureFloatingPilotOrbAttached("JARVIS প্রস্তুত • বলুন বা ট্যাপ করুন")
             _deviceHubState.update {
                 it.copy(
                     inAppAgent = it.inAppAgent.copy(
                         isHandsFreePilotActive = true,
                         needsAccessibilityPermission = false,
                         errorMessage = null,
-                        statusMessage = "স্টিলথ হ্যান্ডস-ফ্রি পাইলট চালু — পর্দায় কোনো বার ছাড়াই সাথে সাথে শুনছে।",
-                        completedSummary = "স্যার, স্টিলথ হ্যান্ডস-ফ্রি পাইলট চালু হয়েছে। স্ক্রিনে কোনো বার দেখাবে না — আপনি যেকোনো নির্দেশ বলার সাথে সাথেই কাজ শুরু হয়ে যাবে।"
+                        statusMessage = "ফুল-ফোন পাইলট ও ফ্লোটিং JARVIS বাটন চালু — যেকোনো অ্যাপে সরাসরি বলুন বা বাটনে ট্যাপ করুন।",
+                        completedSummary = "স্যার, ফুল-ফোন পাইলট এবং ফ্লোটিং JARVIS ভয়েস বাটন চালু হয়েছে। এখন হোয়াটসঅ্যাপ, ইউটিউব বা যেকোনো অ্যাপে গিয়ে সরাসরি কথা বলুন অথবা ডানপাশের গোল J বাটনে একবার ট্যাপ করে বললেই কাজ হয়ে যাবে।"
                     )
                 )
             }
             voiceEngine.setPilotContinuousMode(true)
-            val msg = "হ্যান্ডস-ফ্রি পাইলট চালু হয়েছে স্যার। এখন বলুন কী করব।"
+            val msg = "ফুল ফোন পাইলট চালু হয়েছে স্যার। যেকোনো অ্যাপে সরাসরি বলুন অথবা ফ্লোটিং জার্ভিস বাটনে ট্যাপ করে বলুন।"
             viewModelScope.launch {
                 repository.addMessage(MessageRole.JARVIS, msg, InteractionMode.HUD)
-                repository.logAction("core/in_app_agent", "Enabled Stealth Turbo Hands-Free Pilot")
+                repository.logAction("core/in_app_agent", "Enabled Full Phone Pilot + Floating Voice Orb")
                 runCatching { voiceEngine.speak(msg) }
             }
         } else {
@@ -6696,6 +6763,65 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun runSmartComposeAndType(
+        instruction: String,
+        targetAppQuery: String? = null,
+        recipientName: String? = null,
+        autoSend: Boolean = false,
+        speakResult: Boolean = true
+    ) {
+        val cleanInst = instruction.trim()
+        if (cleanInst.isBlank()) return
+
+        val pilotKeepBanner = _deviceHubState.value.inAppAgent.isHandsFreePilotActive
+        inAppAgentJob?.cancel()
+        inAppTaskAgent.requestStop(dismissBanner = !pilotKeepBanner)
+        pauseLiveSoulSilently("Paused for Smart Polished Message Typing")
+        voiceEngine.stopSpeaking()
+
+        val curSettings = settings.value
+        val geminiKey = com.example.core.ai.FirebaseSafeGuard.resolveDirectGeminiApiKey(
+            curSettings.geminiApiKey.trim().ifBlank { PermanentKeyStore.getGeminiApiKey(appContext) }
+        )
+
+        val handler = CoroutineExceptionHandler { _, throwable ->
+            if (throwable is CancellationException) return@CoroutineExceptionHandler
+            Log.e(TAG, "runSmartComposeAndType guarded", throwable)
+            voiceEngine.setPilotTaskBusy(false)
+            JarvisAccessibilityBridge.updatePilotOrbState("", false)
+        }
+
+        inAppAgentJob = viewModelScope.launch(handler) {
+            voiceEngine.setPilotTaskBusy(true)
+            try {
+                val finalState = inAppTaskAgent.composePolishedMessageAndType(
+                    instruction = cleanInst,
+                    targetAppQuery = targetAppQuery,
+                    recipientName = recipientName,
+                    autoSend = autoSend,
+                    settings = curSettings,
+                    explicitGeminiKey = geminiKey,
+                    keepHandsFreeBanner = pilotKeepBanner,
+                    onVoiceTap = ({ triggerHandsFreePilotVoiceListen() }),
+                    onStopAll = { stopInAppTaskAgent(disablePilot = true) },
+                    onProgress = { progressState ->
+                        _deviceHubState.update { it.copy(inAppAgent = progressState) }
+                    }
+                )
+                val summary = finalState.completedSummary ?: finalState.errorMessage
+                if (!summary.isNullOrBlank()) {
+                    repository.addMessage(MessageRole.JARVIS, summary, InteractionMode.HUD)
+                    repository.logAction("core/in_app_agent", "Smart Compose & Type: $summary")
+                    if (speakResult || finalState.errorMessage != null) {
+                        runCatching { voiceEngine.speak(summary) }
+                    }
+                }
+            } finally {
+                voiceEngine.setPilotTaskBusy(false)
+            }
+        }
+    }
+
     fun runTaskOnCurrentForegroundScreen(
         goal: String,
         speakResult: Boolean = true
@@ -6703,12 +6829,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         val cleanGoal = goal.trim()
         if (cleanGoal.isBlank()) return
 
+        val pilotKeepBanner = _deviceHubState.value.inAppAgent.isHandsFreePilotActive
         inAppAgentJob?.cancel()
-        inAppTaskAgent.requestStop(dismissBanner = true)
+        inAppTaskAgent.requestStop(dismissBanner = !pilotKeepBanner)
         pauseLiveSoulSilently("Paused for Current-Screen Task Agent")
         voiceEngine.stopSpeaking()
 
-        val pilotKeepBanner = _deviceHubState.value.inAppAgent.isHandsFreePilotActive
         val curSettings = settings.value
         val geminiKey = com.example.core.ai.FirebaseSafeGuard.resolveDirectGeminiApiKey(
             curSettings.geminiApiKey.trim().ifBlank { PermanentKeyStore.getGeminiApiKey(appContext) }
@@ -6718,7 +6844,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             if (throwable is CancellationException) return@CoroutineExceptionHandler
             Log.e(TAG, "runTaskOnCurrentForegroundScreen guarded", throwable)
             voiceEngine.setPilotTaskBusy(false)
-            JarvisAccessibilityBridge.dismissAgentStopBanner()
+            if (!pilotKeepBanner) JarvisAccessibilityBridge.dismissAgentStopBanner()
             _deviceHubState.update {
                 it.copy(
                     inAppAgent = it.inAppAgent.copy(
@@ -6737,7 +6863,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     settings = curSettings,
                     explicitGeminiKey = geminiKey,
                     keepHandsFreeBanner = pilotKeepBanner,
-                    onVoiceTap = if (pilotKeepBanner) ({ triggerHandsFreePilotVoiceListen() }) else null,
+                    onVoiceTap = ({ triggerHandsFreePilotVoiceListen() }),
                     onStopAll = { stopInAppTaskAgent(disablePilot = true) },
                     onProgress = { progressState ->
                         _deviceHubState.update { it.copy(inAppAgent = progressState) }
@@ -6771,12 +6897,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
 
+        val pilotKeepBanner = _deviceHubState.value.inAppAgent.isHandsFreePilotActive
         inAppAgentJob?.cancel()
-        inAppTaskAgent.requestStop(dismissBanner = true)
+        inAppTaskAgent.requestStop(dismissBanner = !pilotKeepBanner)
         pauseLiveSoulSilently("Paused for safe In-App Task Agent")
         voiceEngine.stopSpeaking()
 
-        val pilotKeepBanner = _deviceHubState.value.inAppAgent.isHandsFreePilotActive
         val curSettings = settings.value
         val geminiKey = com.example.core.ai.FirebaseSafeGuard.resolveDirectGeminiApiKey(
             curSettings.geminiApiKey.trim().ifBlank { PermanentKeyStore.getGeminiApiKey(appContext) }
@@ -6786,7 +6912,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             if (throwable is CancellationException) return@CoroutineExceptionHandler
             Log.e(TAG, "InAppTaskAgent coroutine guarded", throwable)
             voiceEngine.setPilotTaskBusy(false)
-            JarvisAccessibilityBridge.dismissAgentStopBanner()
+            if (!pilotKeepBanner) JarvisAccessibilityBridge.dismissAgentStopBanner()
             _deviceHubState.update {
                 it.copy(
                     inAppAgent = it.inAppAgent.copy(
@@ -6806,7 +6932,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     settings = curSettings,
                     explicitGeminiKey = geminiKey,
                     keepHandsFreeBanner = pilotKeepBanner,
-                    onVoiceTap = if (pilotKeepBanner) ({ triggerHandsFreePilotVoiceListen() }) else null,
+                    onVoiceTap = ({ triggerHandsFreePilotVoiceListen() }),
                     onStopAll = { stopInAppTaskAgent(disablePilot = true) },
                     onProgress = { progressState ->
                         _deviceHubState.update { it.copy(inAppAgent = progressState) }

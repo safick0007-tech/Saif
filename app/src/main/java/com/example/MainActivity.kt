@@ -54,6 +54,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -78,6 +81,8 @@ import com.example.core.voice.WakeWordServiceBridge
 import com.example.data.ScheduledPhotoStatus
 import com.example.ui.components.ConfirmActionDialog
 import com.example.ui.components.HudBackgroundContainer
+import com.example.ui.components.IronManCinemaIntroOverlay
+import com.example.ui.components.IslamicDeenHubDialog
 import com.example.ui.components.PhotoSchedulerDialog
 import com.example.ui.components.WhatsAppContactPickerDialog
 import com.example.ui.screens.ActionsHubScreen
@@ -219,8 +224,19 @@ private fun MarkLviiApp(
     val studioScheduledUploads by studioViewModel.scheduledUploads.collectAsStateWithLifecycle()
     val openStudioSubTabEvent by pendingOpenStudioSubTab.collectAsStateWithLifecycle()
 
+    // Full-screen theatrical Iron Man lighting + Dolby 3D surround launch intro on every app open
+    // (automatically bypassed if launched directly by a "Hey Jarvis" wake command or deep link)
+    var showCinemaIntro by remember {
+        val shouldPlayIntro = pendingWakeEvent.value == null && pendingOpenStudioSubTab.value == null
+        // Immediately lock Live Soul auto-start BEFORE ON_RESUME fires so audio never overlaps
+        viewModel.setCinemaIntroPlaying(shouldPlayIntro, immediate = !shouldPlayIntro)
+        mutableStateOf(shouldPlayIntro)
+    }
+
     LaunchedEffect(openStudioSubTabEvent) {
         val targetSub = openStudioSubTabEvent ?: return@LaunchedEffect
+        showCinemaIntro = false
+        viewModel.setCinemaIntroPlaying(false, immediate = true)
         onConsumeOpenStudio()
         viewModel.selectTab(JarvisTab.STUDIO)
         studioViewModel.selectSubTab(targetSub)
@@ -272,9 +288,10 @@ private fun MarkLviiApp(
         }
     }
 
-    // Auto-start Live Soul silently once DataStore emits saved key/settings while on HUD
-    LaunchedEffect(settings.geminiApiKey, settings.autoStartLiveSoulOnOpen, selectedTab) {
-        if (selectedTab == JarvisTab.HUD && settings.autoStartLiveSoulOnOpen) {
+    // Auto-start Live Soul silently once DataStore emits saved key/settings AND after cinema intro finishes
+    // so Live Soul's voice never clashes with the Dolby 3D launch sound
+    LaunchedEffect(settings.geminiApiKey, settings.autoStartLiveSoulOnOpen, selectedTab, showCinemaIntro) {
+        if (!showCinemaIntro && selectedTab == JarvisTab.HUD && settings.autoStartLiveSoulOnOpen) {
             viewModel.tryAutoStartLiveSoulOnOpen()
         }
     }
@@ -284,12 +301,16 @@ private fun MarkLviiApp(
     LaunchedEffect(wakeEventFromIntent) {
         val evt = wakeEventFromIntent
         if (evt != null) {
+            showCinemaIntro = false
+            viewModel.setCinemaIntroPlaying(false, immediate = true)
             onConsumeWakeEvent()
             viewModel.onWakeWordActivated(evt.trailingCommand)
         }
     }
     LaunchedEffect(Unit) {
         WakeWordServiceBridge.wakeEvents.collect { evt ->
+            showCinemaIntro = false
+            viewModel.setCinemaIntroPlaying(false, immediate = true)
             viewModel.onWakeWordActivated(evt.trailingCommand)
         }
     }
@@ -307,11 +328,13 @@ private fun MarkLviiApp(
                         viewModel.refreshCommunicationPermissions()
                         viewModel.refreshScheduledPhotoState()
                         viewModel.refreshTacticalPermissions()
-                        viewModel.attachMoodLifecycleOnResume(owner)
+                        viewModel.attachMoodLifecycleOnResume(owner, cinemaIntroActive = showCinemaIntro)
                     }
                 }
                 Lifecycle.Event.ON_PAUSE,
                 Lifecycle.Event.ON_STOP -> {
+                    showCinemaIntro = false
+                    viewModel.setCinemaIntroPlaying(false, immediate = true)
                     viewModel.onAppBackgroundedOnPause()
                 }
                 else -> Unit
@@ -505,6 +528,7 @@ private fun MarkLviiApp(
                                 },
                                 onDetachMoodPreview = { viewModel.detachHudMoodMiniPreview() },
                                 onToggleGirlfriendMode = { viewModel.toggleGirlfriendMode(it, speakGreeting = true) },
+                                onOpenIslamicHub = { viewModel.openIslamicDeenHub(it) },
                                 onStartLiveSoul = { viewModel.startLiveSoulMode() },
                                 onStopLiveSoul = { viewModel.stopLiveSoulMode() },
                                 onToggleLiveSoulPiano = { viewModel.toggleLiveSoulAmbientPiano(it) },
@@ -754,6 +778,7 @@ private fun MarkLviiApp(
                                 onToggleMoodSensor = { viewModel.toggleMoodSensor(it) },
                                 onScanMoodNow = { viewModel.triggerImmediateMoodScan(speakResult = true) },
                                 onToggleGirlfriendMode = { viewModel.toggleGirlfriendMode(it, speakGreeting = true) },
+                                onOpenIslamicHub = { viewModel.openIslamicDeenHub(it) },
                                 onToggleNotificationReader = { viewModel.toggleSmartNotificationReader(it) },
                                 onOpenNotificationAccessSettings = { viewModel.openNotificationListenerSettings() },
                                 onOpenDndPolicySettings = { viewModel.openDndPolicySettings() },
@@ -820,6 +845,25 @@ private fun MarkLviiApp(
                     onConfirm = { viewModel.confirmAndExecutePending() }
                 )
             }
+
+            hudState.islamicHubOpenTab?.let { openTab ->
+                IslamicDeenHubDialog(
+                    initialTab = openTab,
+                    onSpeakText = { viewModel.speakText(it) },
+                    onAskGirlfriendToTeach = { prompt -> viewModel.askGirlfriendIslamicTopic(prompt) },
+                    onDismiss = { viewModel.closeIslamicDeenHub() }
+                )
+            }
+            }
+
+            if (showCinemaIntro) {
+                IronManCinemaIntroOverlay(
+                    onFinished = {
+                        showCinemaIntro = false
+                        viewModel.setCinemaIntroPlaying(false)
+                    },
+                    modifier = Modifier.fillMaxSize()
+                )
             }
         }
     }

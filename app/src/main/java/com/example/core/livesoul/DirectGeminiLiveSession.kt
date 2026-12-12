@@ -117,8 +117,8 @@ internal class DirectGeminiLiveSession private constructor(
         return runCatching { webSocket.send(payload) }.getOrDefault(false)
     }
 
-    fun sendTextTurn(prompt: String) {
-        if (closed.get() || prompt.isBlank()) return
+    fun sendTextTurn(prompt: String): Boolean {
+        if (closed.get() || prompt.isBlank()) return false
         val payload = JSONObject().put(
             "clientContent",
             JSONObject()
@@ -132,7 +132,7 @@ internal class DirectGeminiLiveSession private constructor(
                 )
                 .put("turnComplete", true)
         ).toString()
-        webSocket.send(payload)
+        return runCatching { webSocket.send(payload) }.getOrDefault(false)
     }
 
     fun close() {
@@ -147,9 +147,9 @@ internal class DirectGeminiLiveSession private constructor(
             OkHttpClient.Builder()
                 .connectionPool(ConnectionPool(4, 5, TimeUnit.MINUTES))
                 .connectTimeout(35, TimeUnit.SECONDS)
-                .writeTimeout(45, TimeUnit.SECONDS)
+                .writeTimeout(60, TimeUnit.SECONDS)
                 .readTimeout(0, TimeUnit.MILLISECONDS)
-                .pingInterval(20, TimeUnit.SECONDS)
+                .pingInterval(30, TimeUnit.SECONDS)
                 .retryOnConnectionFailure(true)
                 .build()
         }
@@ -236,8 +236,8 @@ internal class DirectGeminiLiveSession private constructor(
                                         // Always keep END_SENSITIVITY_HIGH so Gemini begins replying the instant
                                         // the user finishes their sentence, even on slow 2G/3G mobile data!
                                         put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
-                                        put("prefixPaddingMs", if (isLowBandwidth) 200 else 120)
-                                        put("silenceDurationMs", if (isLowBandwidth) 420 else 280)
+                                        put("prefixPaddingMs", if (isLowBandwidth) 180 else 120)
+                                        put("silenceDurationMs", if (isLowBandwidth) 300 else 260)
                                     }
                                 )
                             )

@@ -151,6 +151,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     statusToast = notice
                 )
             }
+        },
+        onVoiceIdle = {
+            syncWakeWordMicArbitration()
         }
     )
 
@@ -320,6 +323,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     private var isExternalCameraBusy: Boolean = false
     private var isFlashlightHoldingCamera: Boolean = false
     @Volatile
+    private var isCinemaIntroPlaying: Boolean = false
+    private var postCinemaIntroResumeJob: Job? = null
+    @Volatile
     private var isAwaitingNotificationVoiceReply: Boolean = false
     @Volatile
     private var isAwaitingHoloCanvasVoiceEdit: Boolean = false
@@ -423,7 +429,16 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 )
                 updateMoodState { it.copy(isEnabled = current.moodSensorEnabled) }
                 evaluateStealthMoodSensorLoop()
-                syncBackgroundWakeWordServiceState(current.lockScreenListeningEnabled)
+                com.example.core.voice.JarvisWakeWordService.setCustomWakeWord(current.wakeWord)
+                syncWakeWordMicArbitration()
+            }
+        }
+
+        // Collect "Hey Jarvis" wake events directly in ViewModelScope so background / screen-off
+        // wake commands ALWAYS execute immediately even if Compose UI is paused or BAL blocks startActivity!
+        viewModelScope.launch {
+            com.example.core.voice.WakeWordServiceBridge.wakeEvents.collect { evt ->
+                onWakeWordActivated(evt.trailingCommand)
             }
         }
 
@@ -436,12 +451,16 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
         // Sync Live Soul Mode (Gemini Live Native Audio) into HUD, Arc Reactor waveform & Holographic Avatar lip-sync
         viewModelScope.launch {
+            var prevLiveSoulUsingMic = false
             liveSoulEngine.state.collect { soul ->
                 val liveSoulUsingMic = soul.isActive && soul.status != LiveSoulStatus.PAUSED
                 inAppCallMonitor.setJarvisOwnMicActive(liveSoulUsingMic)
                 if (liveSoulUsingMic) {
                     com.example.core.voice.JarvisWakeWordService.releaseMicrophoneSync(appContext)
+                } else if (prevLiveSoulUsingMic) {
+                    syncWakeWordMicArbitration()
                 }
+                prevLiveSoulUsingMic = liveSoulUsingMic
                 val liveUserText = soul.liveUserTranscript.trim()
                 if (soul.isActive && liveUserText.length >= 4 &&
                     liveUserText != lastLiveSoulHoloTranscript &&
@@ -539,6 +558,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                                             startSpokenEnglish = routed.startSpokenEnglish
                                         )
                                     }
+                                }
+                                is ParsedCommand.OpenIslamicDeenHub -> {
+                                    lastLiveSoulMediaTranscript = settledText
+                                    openIslamicDeenHub(routed.tab)
                                 }
                                 is ParsedCommand.ScanUserMood -> {
                                     lastLiveSoulMediaTranscript = settledText
@@ -789,13 +812,48 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         evaluateStealthMoodSensorLoop()
     }
 
-    fun attachMoodLifecycleOnResume(lifecycleOwner: LifecycleOwner) {
+    fun setCinemaIntroPlaying(active: Boolean, immediate: Boolean = false) {
+        val wasPlaying = isCinemaIntroPlaying
+        postCinemaIntroResumeJob?.cancel()
+        postCinemaIntroResumeJob = null
+        if (active) {
+            isCinemaIntroPlaying = true
+            // Strictly guarantee Live Soul & TTS stay silent while the Iron Man Dolby 3D intro plays
+            if (liveSoulEngine.state.value.isActive) {
+                liveSoulEngine.stopSession(null)
+            }
+            voiceEngine.stopSpeaking()
+            syncWakeWordMicArbitration()
+            evaluateStealthMoodSensorLoop()
+        } else if (immediate || !wasPlaying) {
+            isCinemaIntroPlaying = false
+            if (wasPlaying && isAppForegrounded && !isScreenLocked && !isPhoneCallActive) {
+                evaluateStealthMoodSensorLoop()
+                syncWakeWordMicArbitration()
+            }
+        } else {
+            // Keep Live Soul gated for a clean 220ms acoustic breath after Dolby 3D AudioTrack stops,
+            // then unlock and connect Live Soul smoothly right after the intro finishes.
+            postCinemaIntroResumeJob = viewModelScope.launch {
+                delay(220L)
+                isCinemaIntroPlaying = false
+                if (isAppForegrounded && !isScreenLocked && !isPhoneCallActive) {
+                    evaluateStealthMoodSensorLoop()
+                    tryAutoStartLiveSoulOnOpen()
+                    syncWakeWordMicArbitration()
+                }
+            }
+        }
+    }
+
+    fun attachMoodLifecycleOnResume(
+        lifecycleOwner: LifecycleOwner,
+        cinemaIntroActive: Boolean = isCinemaIntroPlaying
+    ) {
         moodLifecycleOwnerRef = java.lang.ref.WeakReference(lifecycleOwner)
         val returningFromBackground = !isAppForegrounded
         isAppForegrounded = true
-        // Completely stop & destroy background SpeechRecognizer whenever MainActivity is in foreground
-        // (eliminates any beep loop and guarantees zero microphone conflict with Live Soul!)
-        com.example.core.voice.JarvisWakeWordService.releaseMicrophoneSync(appContext)
+        isCinemaIntroPlaying = cinemaIntroActive
         val km = appContext.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
         isScreenLocked = km?.isKeyguardLocked == true
         if (returningFromBackground) {
@@ -803,7 +861,11 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
         refreshMoodCameraPermission()
         evaluateStealthMoodSensorLoop()
-        tryAutoStartLiveSoulOnOpen()
+        if (!isCinemaIntroPlaying) {
+            tryAutoStartLiveSoulOnOpen()
+        }
+        // Re-arbitrate Hey Jarvis wake mic cleanly (paused while cinema intro or Live Soul is active)
+        syncWakeWordMicArbitration()
     }
 
     fun onAppBackgroundedOnPause() {
@@ -812,9 +874,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         if (liveSoulEngine.state.value.isActive) {
             liveSoulEngine.stopSession(null)
         }
-        if (settings.value.lockScreenListeningEnabled && !voiceEngine.isPilotContinuousMode()) {
-            com.example.core.voice.JarvisWakeWordService.resumeMic(appContext)
-        }
+        syncWakeWordMicArbitration()
         moodLoopJob?.cancel()
         moodLoopJob = null
         moodSensorEngine.forceUnbindCamera("Background")
@@ -834,9 +894,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             if (liveSoulEngine.state.value.isActive) {
                 liveSoulEngine.stopSession(null)
             }
-            if (settings.value.lockScreenListeningEnabled && !voiceEngine.isPilotContinuousMode()) {
-                com.example.core.voice.JarvisWakeWordService.resumeMic(appContext)
-            }
+            syncWakeWordMicArbitration()
             moodLoopJob?.cancel()
             moodLoopJob = null
             moodSensorEngine.forceUnbindCamera("Screen Locked")
@@ -1384,6 +1442,32 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun openIslamicDeenHub(tab: com.example.core.islamic.IslamicHubTab = com.example.core.islamic.IslamicHubTab.QURAN) {
+        _hudState.update { it.copy(islamicHubOpenTab = tab) }
+    }
+
+    fun closeIslamicDeenHub() {
+        _hudState.update { it.copy(islamicHubOpenTab = null) }
+    }
+
+    fun askGirlfriendIslamicTopic(prompt: String) {
+        closeIslamicDeenHub()
+        _selectedTab.value = JarvisTab.HUD
+        viewModelScope.launch {
+            if (settings.value.assistantPersonality != "GIRLFRIEND") {
+                repository.updateSettings {
+                    it.copy(
+                        assistantPersonality = "GIRLFRIEND",
+                        voiceGenderMode = "FEMALE",
+                        geminiVoiceOverride = "Leda",
+                        liveSoulVoicePreset = "Leda"
+                    )
+                }
+            }
+            processCommand(prompt, fromVoice = false)
+        }
+    }
+
     // ---- LIVE SOUL MODE (GEMINI 3.8 LIVE CONTINUOUS FULL-DUPLEX AUDIO) ----
 
     /**
@@ -1439,6 +1523,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
      */
     fun tryAutoStartLiveSoulOnOpen() {
         val currentSettings = settings.value
+        if (isCinemaIntroPlaying) return
         if (!isAppForegrounded || isScreenLocked || isPhoneCallActive) return
         if (voiceEngine.isPilotContinuousMode() || _deviceHubState.value.inAppAgent.isHandsFreePilotActive) return
         if (_selectedTab.value != JarvisTab.HUD) return
@@ -1547,9 +1632,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         if (_hudState.value.holoCanvas.isOpen) {
             closeHoloCanvas()
         }
-        if (!isAppForegrounded && settings.value.lockScreenListeningEnabled && !voiceEngine.isPilotContinuousMode()) {
-            com.example.core.voice.JarvisWakeWordService.resumeMic(appContext)
-        }
+        syncWakeWordMicArbitration()
         if (wasActive) {
             viewModelScope.launch {
                 repository.logAction("core/live_soul", reason ?: "Ended Live Soul Mode session")
@@ -1614,9 +1697,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
         } else {
-            if (!isAppForegrounded && settings.value.lockScreenListeningEnabled && !voiceEngine.isPilotContinuousMode()) {
-                com.example.core.voice.JarvisWakeWordService.resumeMic(appContext)
-            }
+            syncWakeWordMicArbitration()
             if (isQuotaOrRestingNotice(reason)) {
                 _hudState.update {
                     it.copy(
@@ -1645,6 +1726,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         val isHoloArActive = _hudState.value.holoCanvas.isOpen &&
             _hudState.value.holoCanvas.isArCameraEnabled
         return when {
+            isCinemaIntroPlaying -> "Cinema Intro"
             !isAppForegrounded -> "Background"
             isScreenLocked -> "Screen Locked"
             isPhoneCallActive -> "Phone Call"
@@ -2969,6 +3051,31 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                             startSpokenEnglish = cmd.startSpokenEnglish
                         )
                     }
+                }
+                is ParsedCommand.OpenIslamicDeenHub -> {
+                    if (settings.value.assistantPersonality != "GIRLFRIEND") {
+                        repository.updateSettings {
+                            it.copy(
+                                assistantPersonality = "GIRLFRIEND",
+                                voiceGenderMode = "FEMALE",
+                                geminiVoiceOverride = "Leda",
+                                liveSoulVoicePreset = "Leda"
+                            )
+                        }
+                    }
+                    openIslamicDeenHub(cmd.tab)
+                    val openReply = when (cmd.tab) {
+                        com.example.core.islamic.IslamicHubTab.QURAN ->
+                            "পবিত্র কুরআন শরীফের ১১৪টি সূরার গাইড খুলে দিয়েছি। যেকোনো সূরায় ট্যাপ করে আরবি, উচ্চারণ ও বাংলা অর্থ পড়তে পারো।"
+                        com.example.core.islamic.IslamicHubTab.BUKHARI ->
+                            "সহীহ বুখারী শরীফের ৯৭টি কিতাব ও হাদীসের ভান্ডার খুলে দিয়েছি। যেকোনো হাদীস নম্বর বা কিতাব খুঁজে পড়তে পারো।"
+                        com.example.core.islamic.IslamicHubTab.NAMAZ ->
+                            "পাঁচ ওয়াক্ত নামাজ শিক্ষার সম্পূর্ণ গাইড খুলে দিয়েছি—ওযু, রাকাত চার্ট ও ধাপে ধাপে ১২টি ধাপ আরবি উচ্চারণসহ দেখে নাও।"
+                        com.example.core.islamic.IslamicHubTab.HISTORY ->
+                            "মুসলিম শরীয়াহ ও ইসলামের ঐতিহাসিক ইতিহাসের গাইড খুলে দিয়েছি। নবীজীর সীরাত, খুলাফায়ে রাশেদীন ও শরীয়াহর মূল কথা পড়ো।"
+                    }
+                    repository.addMessage(MessageRole.JARVIS, openReply, InteractionMode.HUD)
+                    voiceEngine.speak(openReply)
                 }
                 is ParsedCommand.ScanUserMood -> {
                     triggerImmediateMoodScan(speakResult = true)
@@ -5197,61 +5304,75 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         showToast("ভয়েস প্রোফাইল রিসেট করা হয়েছে।")
     }
 
-    // ---- BACKGROUND "HEY JARVIS" WAKE-WORD SERVICE & AUTO-MORPH ----
+    // ---- 100% SILENT "HEY JARVIS" WAKE-WORD SERVICE & INSTANT ACTION ----
 
-    private fun syncBackgroundWakeWordServiceState(enabled: Boolean) {
+    private fun syncWakeWordMicArbitration() {
+        val enabled = settings.value.lockScreenListeningEnabled
         if (!enabled) {
-            com.example.core.voice.JarvisWakeWordService.stop(appContext)
+            if (!voiceEngine.isPilotContinuousMode()) {
+                com.example.core.voice.JarvisWakeWordService.stop(appContext)
+            }
             return
         }
         if (!com.example.core.voice.JarvisWakeWordService.hasRecordAudioPermission(appContext)) return
         val liveSoulMicBusy = liveSoulEngine.state.value.isActive &&
             liveSoulEngine.state.value.status != LiveSoulStatus.PAUSED
-        val shouldPauseMic = isAppForegrounded || liveSoulMicBusy || voiceEngine.isPilotContinuousMode()
+        val voiceBusy = voiceEngine.isActivelyBusy()
+        // ONLY pause Hey Jarvis when Cinema Intro or another JARVIS mic (Live Soul / Pilot / Active Listening/Speaking)
+        // is active — NEVER disable Hey Jarvis just because the app is open in foreground!
+        val shouldPauseMic = isCinemaIntroPlaying || liveSoulMicBusy || voiceBusy
         if (!com.example.core.voice.WakeWordServiceBridge.isServiceRunning.value) {
             com.example.core.voice.JarvisWakeWordService.start(appContext, startPaused = shouldPauseMic)
         } else if (shouldPauseMic) {
             com.example.core.voice.JarvisWakeWordService.releaseMicrophoneSync(appContext)
+        } else {
+            com.example.core.voice.JarvisWakeWordService.resumeMic(appContext)
         }
     }
 
     fun toggleBackgroundWakeWordService(enabled: Boolean) {
         viewModelScope.launch {
             if (enabled && !com.example.core.voice.JarvisWakeWordService.hasRecordAudioPermission(appContext)) {
-                showToast("Microphone permission is required for Background 'Hey Jarvis' Wake-Word.")
+                showToast("Microphone permission is required for 'Hey Jarvis' Wake-Word.")
                 return@launch
             }
             repository.updateSettings { it.copy(lockScreenListeningEnabled = enabled) }
             if (enabled) {
+                com.example.core.voice.JarvisWakeWordService.setCustomWakeWord(settings.value.wakeWord)
                 val liveSoulMicBusy = liveSoulEngine.state.value.isActive &&
                     liveSoulEngine.state.value.status != LiveSoulStatus.PAUSED
-                val shouldPauseMic = isAppForegrounded || liveSoulMicBusy || voiceEngine.isPilotContinuousMode()
+                val shouldPauseMic = liveSoulMicBusy || voiceEngine.isActivelyBusy()
                 com.example.core.voice.JarvisWakeWordService.start(appContext, startPaused = shouldPauseMic)
-                repository.logAction("core/wake_word", "Enabled Background 'Hey Jarvis' Wake-Word Service")
-                showToast("Background 'Hey Jarvis' wake-word armed (activates when minimized or screen-off).")
+                if (!shouldPauseMic) {
+                    com.example.core.voice.JarvisWakeWordService.resumeMic(appContext)
+                }
+                repository.logAction("core/wake_word", "Enabled Silent 'Hey Jarvis' Wake-Word Service")
+                showToast("সাইলেন্ট 'Hey Jarvis' চালু হয়েছে — এখন যেকোনো সময় বলুন, কোনো বিপ শব্দ হবে না।")
             } else {
                 if (!voiceEngine.isPilotContinuousMode()) {
                     com.example.core.voice.JarvisWakeWordService.stop(appContext)
                 }
-                repository.logAction("core/wake_word", "Disabled Background 'Hey Jarvis' Wake-Word Service")
-                showToast("Background 'Hey Jarvis' wake-word stopped.")
+                repository.logAction("core/wake_word", "Disabled 'Hey Jarvis' Wake-Word Service")
+                showToast("'Hey Jarvis' বন্ধ করা হয়েছে।")
             }
         }
     }
 
     /**
-     * Triggered when background/screen-off "Hey Jarvis" / "হে জার্ভিস" wakes the app:
-     * 1) Pauses wake-word service mic immediately (zero mic conflict)
-     * 2) Switches to HUD tab and smoothly morphs center stage into inline Holo-Canvas
-     * 3) Starts/resumes Live Soul silently (no beep/click sound)
-     * 4) Immediately projects any trailing visual/formula command if spoken in the same phrase
+     * Triggered when 100% silent "Hey Jarvis" / "হে জার্ভিস" wakes JARVIS (in-app, background, or screen-off):
+     * 1) Synchronously releases wake-word mic (zero HAL collision, zero beep!)
+     * 2) If a trailing command was spoken in the same breath ("Hey Jarvis, WhatsApp kholo"),
+     *    IMMEDIATELY executes it & speaks the reply!
+     * 3) If bare "Hey Jarvis" was spoken, IMMEDIATELY replies warmly ("জি স্যার, বলুন।") and the exact
+     *    instant the greeting ends, opens 100% ZERO-BEEP AudioRecord command capture so JARVIS hears
+     *    the user's next instruction cleanly (even on slow 2G/3G!) and starts executing immediately!
      */
     fun onWakeWordActivated(trailingCommand: String = "") {
         val now = System.currentTimeMillis()
         if (now - lastWakeWordHandledAtMs < 1_400L) return
         lastWakeWordHandledAtMs = now
 
-        // Synchronously destroy background SpeechRecognizer BEFORE acquiring any foreground mic
+        // Synchronously release wake-word AudioRecord BEFORE VoiceEngine speaks or captures
         com.example.core.voice.JarvisWakeWordService.releaseMicrophoneSync(appContext)
         _selectedTab.value = JarvisTab.HUD
         userManuallyPausedLiveSoul = false
@@ -5289,34 +5410,29 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             } else {
                 // Execute ANY general voice command spoken right after "Hey Jarvis" / "হে জার্ভিস" immediately!
                 pauseLiveSoulSilently("Executing Hey Jarvis wake command")
+                _hudState.update { it.copy(activeTaskLabel = "HEY JARVIS // ${cleanTrailing.take(26)}") }
                 processCommand(cleanTrailing, fromVoice = true)
             }
             return
         }
 
-        // Bare "Hey Jarvis" / "হে জার্ভিস" wake: immediately open Live Soul so JARVIS greets & listens!
-        // If Gemini Live is offline / unavailable, fall straight back to instant One-Shot listening so mic never fails.
-        val savedKey = settings.value.geminiApiKey.trim().ifBlank {
-            PermanentKeyStore.getGeminiApiKey(appContext)
-        }
-        val hasGeminiKey = com.example.core.ai.FirebaseSafeGuard.resolveDirectGeminiApiKey(savedKey).isNotBlank()
-        val soulState = liveSoulEngine.state.value
-        if (hasGeminiKey && liveSoulEngine.isNetworkAvailable() && liveSoulEngine.hasRecordAudioPermission()) {
-            when {
-                !soulState.isActive -> startLiveSoulMode(silentAutoStart = false)
-                soulState.status == LiveSoulStatus.PAUSED -> {
-                    if (!liveSoulEngine.resumeListening()) {
-                        startLiveSoulMode(silentAutoStart = false)
-                    }
-                }
+        // Bare "Hey Jarvis" / "হে জার্ভিস":
+        // Immediately acknowledge aloud + open 100% ZERO-BEEP command capture (works in foreground,
+        // over other apps, screen-off, and on slow 2G/3G!) so JARVIS hears & executes right away!
+        pauseLiveSoulSilently("Hey Jarvis instant command capture")
+        val curSettings = settings.value
+        val isGirlfriend = curSettings.assistantPersonality == "GIRLFRIEND"
+        val wakeGreeting = when {
+            isGirlfriend -> {
+                if (curSettings.languageMode == "EN") "Yes love, tell me." else "হ্যাঁ বলো জানু, শুনছি।"
             }
-        } else {
-            pauseLiveSoulSilently("Hey Jarvis fallback mic")
-            voiceEngine.startOneShotListening(silentMode = true)
-            _hudState.update {
-                it.copy(activeTaskLabel = "HEY JARVIS // শুনছি স্যার...")
-            }
+            curSettings.languageMode == "EN" -> "Yes Sir, listening."
+            else -> "জি স্যার, বলুন।"
         }
+        _hudState.update {
+            it.copy(activeTaskLabel = "HEY JARVIS // শুনছি স্যার...")
+        }
+        voiceEngine.speakAndListenSilently(wakeGreeting, forceSpeak = curSettings.ttsEnabled)
     }
 
     private fun scheduleHoloCanvasIdleAutoReturn() {
@@ -6684,12 +6800,15 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 )
             }
-            voiceEngine.setPilotContinuousMode(true)
             val msg = "ফুল ফোন পাইলট চালু হয়েছে স্যার। যেকোনো অ্যাপে সরাসরি বলুন অথবা ফ্লোটিং জার্ভিস বাটনে ট্যাপ করে বলুন।"
+            voiceEngine.setPilotContinuousMode(
+                enabled = true,
+                startImmediately = !settings.value.ttsEnabled
+            )
+            runCatching { voiceEngine.speak(msg) }
             viewModelScope.launch {
                 repository.addMessage(MessageRole.JARVIS, msg, InteractionMode.HUD)
                 repository.logAction("core/in_app_agent", "Enabled Full Phone Pilot + Floating Voice Orb")
-                runCatching { voiceEngine.speak(msg) }
             }
         } else {
             stopInAppTaskAgent(disablePilot = true)

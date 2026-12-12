@@ -134,6 +134,7 @@ fun ControlDashboardScreen(
     onToggleMoodSensor: (Boolean) -> Unit,
     onScanMoodNow: () -> Unit = {},
     onToggleGirlfriendMode: (Boolean) -> Unit = {},
+    onOpenIslamicHub: (com.example.core.islamic.IslamicHubTab) -> Unit = {},
     onToggleNotificationReader: (Boolean) -> Unit,
     onOpenNotificationAccessSettings: () -> Unit,
     onOpenDndPolicySettings: () -> Unit,
@@ -200,7 +201,8 @@ fun ControlDashboardScreen(
             GirlfriendModeSettingsCard(
                 settings = settings,
                 onToggleGirlfriendMode = onToggleGirlfriendMode,
-                onUpdateSettings = onUpdateSettings
+                onUpdateSettings = onUpdateSettings,
+                onOpenIslamicHub = onOpenIslamicHub
             )
         }
 

@@ -201,6 +201,7 @@ data class HudLiveState(
     val moodSensor: MoodSensorUiState = MoodSensorUiState(),
     val girlfriendReactorEffect: com.example.ui.components.GirlfriendReactorEffect =
         com.example.ui.components.GirlfriendReactorEffect.NORMAL_SPECTRUM,
+    val islamicHubOpenTab: com.example.core.islamic.IslamicHubTab? = null,
     val liveSoul: LiveSoulUiState = LiveSoulUiState(),
     val voiceCalibration: com.example.core.livesoul.VoiceCalibrationUiState = com.example.core.livesoul.VoiceCalibrationUiState(),
     val holoCanvas: com.example.core.holocanvas.HoloCanvasUiState = com.example.core.holocanvas.HoloCanvasUiState(),

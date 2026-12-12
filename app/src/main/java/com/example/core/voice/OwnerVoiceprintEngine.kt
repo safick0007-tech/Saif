@@ -188,13 +188,18 @@ object OwnerVoiceprintEngine {
             }
             if (headsetConnected) return false
 
+            // CRITICAL: Check AudioManager.isMusicActive FIRST!
+            // On Android 11-15 (MIUI/HyperOS/Samsung/Realme), activePlaybackConfigurations often retains
+            // paused, idle, or recently-released MediaPlayer/YouTube/Chrome sessions even when the speaker
+            // is 100% SILENT! If isMusicActive is false, NO external media is playing out the speaker right now.
+            if (!am.isMusicActive) return false
+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 val configs = runCatching { am.activePlaybackConfigurations }.getOrDefault(emptyList())
                 val activeMediaCount = configs.count { cfg ->
                     val usage = cfg.audioAttributes.usage
                     usage == AudioAttributes.USAGE_MEDIA ||
-                        usage == AudioAttributes.USAGE_GAME ||
-                        usage == AudioAttributes.USAGE_UNKNOWN
+                        usage == AudioAttributes.USAGE_GAME
                 }
                 if (ownActiveMediaPlayers > 0) {
                     // Only treat as external YouTube/media when MORE media players are active than our own app's!
@@ -204,7 +209,7 @@ object OwnerVoiceprintEngine {
             }
 
             if (ownActiveMediaPlayers > 0) return false
-            am.isMusicActive
+            true
         } catch (_: Throwable) {
             false
         }
@@ -695,6 +700,7 @@ object OwnerVoiceprintEngine {
         val filtered = FloatArray(n)
         var prevX = 0f
         var prevY = 0f
+        var rawPeak = 0f
         for (i in 0 until n) {
             val x = pcm16k[i] / 32768f
             val y = if (alreadyHighPassFiltered) {
@@ -706,6 +712,19 @@ object OwnerVoiceprintEngine {
                 hp
             }
             filtered[i] = y
+            val a = abs(y)
+            if (a > rawPeak) rawPeak = a
+        }
+        // Ignore pure dead digital silence
+        if (rawPeak < 0.0025f) return null
+
+        // Auto-normalize quiet speech up to 0.65 peak BEFORE voiced-frame extraction so normal/soft
+        // voices on low-gain mobile mics never get falsely rejected as "no human voice"!
+        val normGain = if (rawPeak < 0.65f) (0.65f / rawPeak).coerceAtMost(12f) else 1f
+        if (normGain > 1.05f) {
+            for (i in 0 until n) {
+                filtered[i] = (filtered[i] * normGain).coerceIn(-1f, 1f)
+            }
         }
 
         val hop = FFT_SIZE / 2 // 256 samples = 16ms hop
@@ -718,20 +737,20 @@ object OwnerVoiceprintEngine {
 
         // Primary pass: clean voiced human speech frames (rejects silence, wind, broadband hiss)
         var selected = allFrames.filter { f ->
-            f.rms >= 0.006f &&
-                f.harmonicity >= 0.18f &&
-                f.spectralFlatness <= 0.62f &&
+            f.rms >= 0.012f &&
+                f.harmonicity >= 0.16f &&
+                f.spectralFlatness <= 0.64f &&
                 f.pitchHz in 68f..410f &&
-                f.zcr in 0.008f..0.38f
+                f.zcr in 0.008f..0.40f
         }
         // Soft-spoken / very short word fallback pass (e.g., quiet "Jarvis" call)
         if (selected.size < 2) {
             selected = allFrames.filter { f ->
-                f.rms >= 0.0045f &&
-                    f.harmonicity >= 0.14f &&
-                    f.spectralFlatness <= 0.68f &&
+                f.rms >= 0.006f &&
+                    f.harmonicity >= 0.12f &&
+                    f.spectralFlatness <= 0.72f &&
                     f.pitchHz in 68f..410f &&
-                    f.zcr in 0.006f..0.42f
+                    f.zcr in 0.005f..0.45f
             }
         }
         if (selected.size < 2) return null
@@ -746,7 +765,8 @@ object OwnerVoiceprintEngine {
             }
             pitches.add(f.pitchHz)
             centroidSum += f.centroidHz
-            rmsSum += f.rms
+            // Convert normalized RMS back to true physical mic RMS for media proximity checks
+            rmsSum += (f.rms / normGain)
         }
         val voicedCount = selected.size
 

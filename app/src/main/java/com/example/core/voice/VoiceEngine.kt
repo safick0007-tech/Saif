@@ -79,7 +79,8 @@ class VoiceEngine(
     private val onCommandRecognized: (String) -> Unit,
     private val onWakeWordTriggered: () -> Unit,
     private val onVoiceError: (String) -> Unit,
-    private val onVoiceStatusNotice: (String) -> Unit = {}
+    private val onVoiceStatusNotice: (String) -> Unit = {},
+    private val onVoiceIdle: () -> Unit = {}
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val geminiTtsClient = GeminiStudioTtsClient()
@@ -96,6 +97,7 @@ class VoiceEngine(
     private var pilotContinuousMode = false
     private var pilotPausedForTask = false
     private var pilotRearmRunnable: Runnable? = null
+    private var pilotWatchdogRunnable: Runnable? = null
     private var pilotGuardJob: Job? = null
     private var pilotSttJob: Job? = null
     private var oneShotLowNetJob: Job? = null
@@ -108,6 +110,8 @@ class VoiceEngine(
     private var isSpeakSynthesizing: Boolean = false
     @Volatile
     private var isTranscribingPilotTurn: Boolean = false
+    @Volatile
+    private var listenAfterSpeechOnce: Boolean = false
     private val pilotSttHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(18, TimeUnit.SECONDS)
@@ -245,8 +249,13 @@ class VoiceEngine(
         lastOwnSpeechEndedAtMs = System.currentTimeMillis()
         stopVisemePulse()
         _voiceState.value = if (handsFreeActive) VoiceState.WAKE_STANDBY else VoiceState.IDLE
-        if (pilotContinuousMode && !pilotPausedForTask) {
-            schedulePilotRearm(110L)
+        if (listenAfterSpeechOnce && !pilotContinuousMode) {
+            listenAfterSpeechOnce = false
+            mainHandler.postDelayed({ startOneShotListening(silentMode = true, preferSilentAudioRecord = true) }, 200L)
+        } else if (pilotContinuousMode && !pilotPausedForTask) {
+            schedulePilotRearm(160L)
+        } else {
+            mainHandler.postDelayed({ if (!isActivelyBusy()) onVoiceIdle() }, 240L)
         }
     }
 
@@ -255,12 +264,42 @@ class VoiceEngine(
         lastOwnSpeechEndedAtMs = System.currentTimeMillis()
         stopVisemePulse()
         _voiceState.value = VoiceState.IDLE
-        if (pilotContinuousMode && !pilotPausedForTask) {
-            schedulePilotRearm(90L)
+        if (listenAfterSpeechOnce && !pilotContinuousMode) {
+            listenAfterSpeechOnce = false
+            // Clean 200ms HAL release settle window, then open 100% ZERO-BEEP AudioRecord mic immediately!
+            mainHandler.postDelayed({ startOneShotListening(silentMode = true, preferSilentAudioRecord = true) }, 200L)
+        } else if (pilotContinuousMode && !pilotPausedForTask) {
+            // Clean 200ms audio HAL release settle window before opening Pilot AudioRecord
+            schedulePilotRearm(200L)
+        } else {
+            mainHandler.postDelayed({ if (!isActivelyBusy()) onVoiceIdle() }, 240L)
         }
     }
 
-    fun startOneShotListening(silentMode: Boolean = true) {
+    fun isActivelyBusy(): Boolean {
+        return pilotContinuousMode ||
+            isSpeakSynthesizing ||
+            isTranscribingPilotTurn ||
+            listenAfterSpeechOnce ||
+            _voiceState.value == VoiceState.SPEAKING ||
+            _voiceState.value == VoiceState.LISTENING ||
+            oneShotLowNetJob?.isActive == true
+    }
+
+    /**
+     * Speaks a crisp wake acknowledgment (e.g. "জি স্যার, বলুন।") and the exact instant speech ends,
+     * opens 100% ZERO-BEEP AudioRecord capture so the user can speak their command immediately!
+     */
+    fun speakAndListenSilently(rawText: String, forceSpeak: Boolean = true) {
+        stopPilotAcousticGuard()
+        stopOneShotLowNetCapture()
+        runCatching { JarvisWakeWordService.releaseMicrophoneSync(context) }
+        listenAfterSpeechOnce = true
+        speak(rawText, forceSpeak = forceSpeak)
+    }
+
+    fun startOneShotListening(silentMode: Boolean = true, preferSilentAudioRecord: Boolean = false) {
+        listenAfterSpeechOnce = false
         stopSpeaking()
         stopPilotAcousticGuard()
         stopOneShotLowNetCapture()
@@ -273,9 +312,9 @@ class VoiceEngine(
             context,
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
-        // On slow 2G/3G connections, bypass Android SpeechRecognizer (which frequently drops/garbles Bengali
-        // on slow links) and capture locally -> compress to ~2 KB/sec AAC-LC -> direct Gemini Audio STT!
-        if (isSlowNet && !isOffline && hasMicPerm && GeminiKeyRotator.hasAnyConfiguredKeys(rawKeys)) {
+        // Use 100% ZERO-BEEP AudioRecord -> AAC-LC -> Gemini Flash when requested (e.g. Hey Jarvis wake)
+        // OR on slow 2G/3G connections so Bengali/English commands never beep and never drop!
+        if ((preferSilentAudioRecord || isSlowNet) && !isOffline && hasMicPerm && GeminiKeyRotator.hasAnyConfiguredKeys(rawKeys)) {
             startOneShotUltraLowDataCapture(forFloatingOrb = false)
             return
         }
@@ -291,17 +330,19 @@ class VoiceEngine(
      * Uses a single calm on-device Acoustic + Owner Voiceprint + YouTube Speaker Shield monitor
      * so the mic NEVER bounces up/down every 150ms and only wakes SpeechRecognizer for the owner!
      */
-    fun setPilotContinuousMode(enabled: Boolean) {
+    fun setPilotContinuousMode(enabled: Boolean, startImmediately: Boolean = true) {
         pilotContinuousMode = enabled
         pilotPausedForTask = false
         pilotConsecutiveEmptyTimeouts = 0
         lastPilotVoiceVerifiedOwner = false
         cancelPilotRearm()
+        stopPilotWatchdog()
         stopPilotAcousticGuard()
         stopOneShotLowNetCapture()
         if (enabled) {
-            if (!isSpeakSynthesizing && _voiceState.value != VoiceState.SPEAKING) {
-                schedulePilotRearm(120L)
+            startPilotSelfHealingWatchdog()
+            if (startImmediately && !isSpeakSynthesizing && _voiceState.value != VoiceState.SPEAKING) {
+                schedulePilotRearm(140L)
             }
         } else {
             pilotSttJob?.cancel()
@@ -309,6 +350,37 @@ class VoiceEngine(
             isTranscribingPilotTurn = false
             stopListening()
         }
+    }
+
+    private fun startPilotSelfHealingWatchdog() {
+        stopPilotWatchdog()
+        val r = object : Runnable {
+            override fun run() {
+                if (!pilotContinuousMode) {
+                    pilotWatchdogRunnable = null
+                    return
+                }
+                val stuckIdle = !pilotPausedForTask &&
+                    !isSpeakSynthesizing &&
+                    !isTranscribingPilotTurn &&
+                    _voiceState.value == VoiceState.IDLE &&
+                    pilotGuardJob?.isActive != true &&
+                    oneShotLowNetJob?.isActive != true &&
+                    pilotRearmRunnable == null
+                if (stuckIdle) {
+                    Log.w(TAG, "Pilot Watchdog detected idle mic — self-healing Pilot listener now!")
+                    schedulePilotRearm(100L)
+                }
+                mainHandler.postDelayed(this, 3_500L)
+            }
+        }
+        pilotWatchdogRunnable = r
+        mainHandler.postDelayed(r, 3_500L)
+    }
+
+    private fun stopPilotWatchdog() {
+        pilotWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+        pilotWatchdogRunnable = null
     }
 
     /**
@@ -400,13 +472,17 @@ class VoiceEngine(
             ).coerceAtLeast(3_200)
 
             val sources = intArrayOf(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
                 MediaRecorder.AudioSource.MIC,
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                MediaRecorder.AudioSource.DEFAULT
             )
-            var recorder: AudioRecord? = null
-            for (src in sources) {
-                val cand = runCatching {
+            var capturedPcm = ByteArray(0)
+            var fallbackToSpeechRecognizer = false
+            var sourceIndex = 0
+
+            while (isActive && sourceIndex < sources.size) {
+                val src = sources[sourceIndex]
+                val recorder = runCatching {
                     AudioRecord(
                         src,
                         sampleRate,
@@ -415,188 +491,195 @@ class VoiceEngine(
                         minBuf * 2
                     )
                 }.getOrNull()
-                if (cand != null && cand.state == AudioRecord.STATE_INITIALIZED) {
-                    recorder = cand
+
+                if (recorder == null || recorder.state != AudioRecord.STATE_INITIALIZED) {
+                    recorder?.release()
+                    sourceIndex++
+                    continue
+                }
+
+                var ns: NoiseSuppressor? = null
+                var agc: AutomaticGainControl? = null
+                var retryNextSource = false
+
+                try {
+                    val sessionId = recorder.audioSessionId
+                    // Intentionally skip AcousticEchoCanceler (JARVIS is silent while user speaks; AEC can mute mics!)
+                    runCatching {
+                        if (NoiseSuppressor.isAvailable()) {
+                            ns = NoiseSuppressor.create(sessionId)?.apply { enabled = true }
+                        }
+                    }
+                    runCatching {
+                        if (AutomaticGainControl.isAvailable()) {
+                            agc = AutomaticGainControl.create(sessionId)?.apply { enabled = true }
+                        }
+                    }
+
+                    recorder.startRecording()
+                    if (recorder.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                        retryNextSource = true
+                    } else {
+                        _voiceState.value = VoiceState.LISTENING
+                        _audioLevel.value = 0f
+                        val listeningMsg = if (currentSettings.languageMode == "EN") {
+                            "Listening • Speak now..."
+                        } else {
+                            "শুনছি স্যার • বলুন..."
+                        }
+                        _partialTranscript.value = listeningMsg
+                        if (forFloatingOrb || pilotContinuousMode) {
+                            com.example.core.accessibility.JarvisAccessibilityBridge.updatePilotOrbState("শুনছি... বলুন", true)
+                        }
+
+                        val frameBytes = ByteArray(2_560) // 80ms @ 16kHz PCM16
+                        val preRoll = ArrayDeque<ByteArray>(5) // 400ms pre-roll
+                        val outStream = ByteArrayOutputStream(64_000)
+
+                        var hpPrevX = 0f
+                        var hpPrevY = 0f
+                        var ambientFloor = 0.0038f
+                        var calibrationFrames = 0
+                        var consecutiveDeadFrames = 0
+                        var speechStarted = false
+                        var onsetFrames = 0
+                        var waitFrames = 0
+                        var speechFrames = 0
+                        var silentFramesAfterSpeech = 0
+                        var peakSpeechRms = 0f
+
+                        fun applyContinuousHp(buf: ByteArray) {
+                            val count = buf.size / 2
+                            var idx = 0
+                            while (idx < count) {
+                                val lo = buf[idx * 2].toInt() and 0xFF
+                                val hi = buf[idx * 2 + 1].toInt()
+                                val x = ((hi shl 8) or lo).toFloat()
+                                val y = 0.968f * (hpPrevY + x - hpPrevX)
+                                hpPrevX = x
+                                hpPrevY = y
+                                val clamped = y.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                                buf[idx * 2] = (clamped and 0xFF).toByte()
+                                buf[idx * 2 + 1] = ((clamped shr 8) and 0xFF).toByte()
+                                idx++
+                            }
+                        }
+
+                        while (isActive) {
+                            val read = runCatching { recorder.read(frameBytes, 0, frameBytes.size) }.getOrDefault(-1)
+                            if (read <= 0) {
+                                consecutiveDeadFrames++
+                                if (consecutiveDeadFrames >= 16) {
+                                    retryNextSource = true
+                                    break
+                                }
+                                delay(16L)
+                                continue
+                            }
+
+                            // Detect OEM HAL muted/dead-zero silence (maxAbs <= 12) and switch AudioSource seamlessly!
+                            var maxAbs = 0
+                            var k = 0
+                            while (k + 1 < read) {
+                                val lo = frameBytes[k].toInt() and 0xFF
+                                val hi = frameBytes[k + 1].toInt()
+                                val s = abs(((hi shl 8) or lo).toShort().toInt())
+                                if (s > maxAbs) maxAbs = s
+                                k += 8
+                            }
+                            if (maxAbs <= 12) {
+                                consecutiveDeadFrames++
+                                if (consecutiveDeadFrames >= 22) {
+                                    retryNextSource = true
+                                    break
+                                }
+                                continue
+                            } else {
+                                consecutiveDeadFrames = 0
+                            }
+
+                            val chunk = if (read == frameBytes.size) frameBytes.copyOf() else frameBytes.copyOf(read)
+                            applyContinuousHp(chunk)
+                            val rms = computePcm16Rms(chunk)
+
+                            if (calibrationFrames < 4 && !speechStarted) {
+                                calibrationFrames++
+                                ambientFloor = (ambientFloor * 0.65f + rms * 0.35f).coerceIn(0.0012f, 0.016f)
+                                if (preRoll.size >= 5) preRoll.removeFirst()
+                                preRoll.addLast(chunk)
+                                continue
+                            }
+
+                            if (!speechStarted) {
+                                waitFrames++
+                                val startFloor = maxOf(ambientFloor * 1.48f, 0.0042f)
+                                if (rms >= startFloor) {
+                                    onsetFrames++
+                                    if (preRoll.size >= 5) preRoll.removeFirst()
+                                    preRoll.addLast(chunk)
+                                    _audioLevel.value = (rms * 6.4f).coerceIn(0.14f, 1f)
+                                    if (onsetFrames >= 2) {
+                                        speechStarted = true
+                                        for (f in preRoll) outStream.write(f)
+                                        speechFrames = preRoll.size
+                                        preRoll.clear()
+                                        peakSpeechRms = rms
+                                        silentFramesAfterSpeech = 0
+                                    }
+                                } else {
+                                    onsetFrames = 0
+                                    if (preRoll.size >= 5) preRoll.removeFirst()
+                                    preRoll.addLast(chunk)
+                                    ambientFloor = (ambientFloor * 0.92f + rms * 0.08f).coerceIn(0.0012f, 0.016f)
+                                    _audioLevel.value = (rms * 2.4f).coerceIn(0f, 0.25f)
+                                }
+                                // Timeout cleanly after ~7.2 seconds of pure silence
+                                if (waitFrames >= 90) break
+                            } else {
+                                outStream.write(chunk)
+                                speechFrames++
+                                if (rms > peakSpeechRms) peakSpeechRms = rms
+                                val stopFloor = maxOf(ambientFloor * 1.22f, peakSpeechRms * 0.20f, 0.0038f)
+                                if (rms < stopFloor) {
+                                    silentFramesAfterSpeech++
+                                    _audioLevel.value = (_audioLevel.value * 0.50f).coerceAtLeast(0f)
+                                } else {
+                                    silentFramesAfterSpeech = 0
+                                    _audioLevel.value = (rms * 6.4f).coerceIn(0.15f, 1f)
+                                }
+                                // Commit crisply ~400ms (5 frames) after user finishes speaking, or 11.2s cap
+                                if (silentFramesAfterSpeech >= 5 || speechFrames >= 140) {
+                                    capturedPcm = outStream.toByteArray()
+                                    break
+                                }
+                            }
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "One-shot silent capture ended: ${e.localizedMessage}")
+                } finally {
+                    runCatching { ns?.release() }
+                    runCatching { agc?.release() }
+                    runCatching {
+                        if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                            recorder.stop()
+                        }
+                    }
+                    runCatching { recorder.release() }
+                }
+
+                if (retryNextSource) {
+                    sourceIndex++
+                    delay(70L)
+                } else {
                     break
                 }
-                cand?.release()
             }
 
-            if (recorder == null) {
-                mainHandler.post {
-                    startRecognitionInternal(forWakeWord = false, silentMode = true)
-                }
-                return@launch
-            }
-
-            var aec: AcousticEchoCanceler? = null
-            var ns: NoiseSuppressor? = null
-            var agc: AutomaticGainControl? = null
-            var capturedPcm = ByteArray(0)
-            var fallbackToSpeechRecognizer = false
-
-            try {
-                val sessionId = recorder.audioSessionId
-                runCatching {
-                    if (AcousticEchoCanceler.isAvailable()) {
-                        aec = AcousticEchoCanceler.create(sessionId)?.apply { enabled = true }
-                    }
-                }
-                runCatching {
-                    if (NoiseSuppressor.isAvailable()) {
-                        ns = NoiseSuppressor.create(sessionId)?.apply { enabled = true }
-                    }
-                }
-                runCatching {
-                    if (AutomaticGainControl.isAvailable()) {
-                        agc = AutomaticGainControl.create(sessionId)?.apply { enabled = true }
-                    }
-                }
-
-                recorder.startRecording()
-                _voiceState.value = VoiceState.LISTENING
-                _audioLevel.value = 0f
-                val listeningMsg = if (currentSettings.languageMode == "EN") {
-                    "2G/3G Clear Mic • Speak now..."
-                } else {
-                    "২জি/৩জি ক্লিয়ার মাইক • বলুন..."
-                }
-                _partialTranscript.value = listeningMsg
-                if (forFloatingOrb || pilotContinuousMode) {
-                    com.example.core.accessibility.JarvisAccessibilityBridge.updatePilotOrbState("শুনছি... বলুন", true)
-                }
-
-                val frameBytes = ByteArray(2_560) // 80ms @ 16kHz PCM16
-                val preRoll = ArrayDeque<ByteArray>(5) // 400ms pre-roll
-                val outStream = ByteArrayOutputStream(64_000)
-
-                var hpPrevX = 0f
-                var hpPrevY = 0f
-                var ambientFloor = 0.0065f
-                var calibrationFrames = 0
-                var consecutiveZeroFrames = 0
-                var speechStarted = false
-                var onsetFrames = 0
-                var waitFrames = 0
-                var speechFrames = 0
-                var silentFramesAfterSpeech = 0
-                var peakSpeechRms = 0f
-
-                fun applyContinuousHp(buf: ByteArray) {
-                    val count = buf.size / 2
-                    var idx = 0
-                    while (idx < count) {
-                        val lo = buf[idx * 2].toInt() and 0xFF
-                        val hi = buf[idx * 2 + 1].toInt()
-                        val x = ((hi shl 8) or lo).toFloat()
-                        val y = 0.968f * (hpPrevY + x - hpPrevX)
-                        hpPrevX = x
-                        hpPrevY = y
-                        val clamped = y.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                        buf[idx * 2] = (clamped and 0xFF).toByte()
-                        buf[idx * 2 + 1] = ((clamped shr 8) and 0xFF).toByte()
-                        idx++
-                    }
-                }
-
-                while (isActive) {
-                    val read = runCatching { recorder.read(frameBytes, 0, frameBytes.size) }.getOrDefault(-1)
-                    if (read <= 0) {
-                        delay(16L)
-                        continue
-                    }
-
-                    // Detect OEM HAL dead-zero silence and fall back seamlessly to SpeechRecognizer
-                    var maxAbs = 0
-                    var k = 0
-                    while (k + 1 < read) {
-                        val lo = frameBytes[k].toInt() and 0xFF
-                        val hi = frameBytes[k + 1].toInt()
-                        val s = abs(((hi shl 8) or lo).toShort().toInt())
-                        if (s > maxAbs) maxAbs = s
-                        k += 8
-                    }
-                    if (maxAbs == 0) {
-                        consecutiveZeroFrames++
-                        if (consecutiveZeroFrames >= 16) {
-                            fallbackToSpeechRecognizer = true
-                            break
-                        }
-                        continue
-                    } else {
-                        consecutiveZeroFrames = 0
-                    }
-
-                    val chunk = if (read == frameBytes.size) frameBytes.copyOf() else frameBytes.copyOf(read)
-                    applyContinuousHp(chunk)
-                    val rms = computePcm16Rms(chunk)
-
-                    if (calibrationFrames < 4 && !speechStarted) {
-                        calibrationFrames++
-                        ambientFloor = (ambientFloor * 0.65f + rms * 0.35f).coerceIn(0.002f, 0.018f)
-                        if (preRoll.size >= 5) preRoll.removeFirst()
-                        preRoll.addLast(chunk)
-                        continue
-                    }
-
-                    if (!speechStarted) {
-                        waitFrames++
-                        val startFloor = maxOf(ambientFloor * 1.60f, 0.0085f)
-                        if (rms >= startFloor) {
-                            onsetFrames++
-                            if (preRoll.size >= 5) preRoll.removeFirst()
-                            preRoll.addLast(chunk)
-                            _audioLevel.value = (rms * 5.8f).coerceIn(0.14f, 1f)
-                            if (onsetFrames >= 2) {
-                                speechStarted = true
-                                for (f in preRoll) outStream.write(f)
-                                speechFrames = preRoll.size
-                                preRoll.clear()
-                                peakSpeechRms = rms
-                                silentFramesAfterSpeech = 0
-                            }
-                        } else {
-                            onsetFrames = 0
-                            if (preRoll.size >= 5) preRoll.removeFirst()
-                            preRoll.addLast(chunk)
-                            ambientFloor = (ambientFloor * 0.92f + rms * 0.08f).coerceIn(0.002f, 0.018f)
-                            _audioLevel.value = (rms * 2.4f).coerceIn(0f, 0.25f)
-                        }
-                        // Timeout cleanly after ~6.8 seconds of pure silence
-                        if (waitFrames >= 85) break
-                    } else {
-                        outStream.write(chunk)
-                        speechFrames++
-                        if (rms > peakSpeechRms) peakSpeechRms = rms
-                        val stopFloor = maxOf(ambientFloor * 1.25f, peakSpeechRms * 0.20f, 0.0070f)
-                        if (rms < stopFloor) {
-                            silentFramesAfterSpeech++
-                            _audioLevel.value = (_audioLevel.value * 0.50f).coerceAtLeast(0f)
-                        } else {
-                            silentFramesAfterSpeech = 0
-                            _audioLevel.value = (rms * 5.8f).coerceIn(0.15f, 1f)
-                        }
-                        // Commit crisply ~480ms (6 frames) after user finishes speaking, or 11.2s cap (140 frames)
-                        if (silentFramesAfterSpeech >= 6 || speechFrames >= 140) {
-                            capturedPcm = outStream.toByteArray()
-                            break
-                        }
-                    }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "One-shot 2G/3G capture ended: ${e.localizedMessage}")
-            } finally {
-                runCatching { aec?.release() }
-                runCatching { ns?.release() }
-                runCatching { agc?.release() }
-                runCatching {
-                    if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                        recorder.stop()
-                    }
-                }
-                runCatching { recorder.release() }
+            if (sourceIndex >= sources.size) {
+                fallbackToSpeechRecognizer = true
             }
 
             if (fallbackToSpeechRecognizer) {
@@ -615,13 +698,16 @@ class VoiceEngine(
                     if (pilotContinuousMode && !pilotPausedForTask) {
                         schedulePilotRearm(260L)
                     }
+                } else {
+                    mainHandler.postDelayed({ if (!isActivelyBusy()) onVoiceIdle() }, 240L)
                 }
                 return@launch
             }
 
             val rawKeys = currentSettings.geminiApiKey.trim()
                 .ifBlank { PermanentKeyStore.getGeminiApiKey(context).trim() }
-            val busyMsg = if (currentSettings.languageMode == "EN") "Processing voice..." else "ভয়েস বুঝছি..."
+            val (_, isSlowNetNow) = checkNetworkCondition()
+            val busyMsg = if (currentSettings.languageMode == "EN") "Understanding..." else "বুঝছি..."
             _partialTranscript.value = busyMsg
             if (forFloatingOrb || pilotContinuousMode) {
                 com.example.core.accessibility.JarvisAccessibilityBridge.updatePilotOrbState(busyMsg, true)
@@ -631,12 +717,12 @@ class VoiceEngine(
                 pcm16Bytes = capturedPcm,
                 rawGeminiKeys = rawKeys,
                 languageMode = currentSettings.languageMode,
-                isSlowNetwork = true
+                isSlowNetwork = isSlowNetNow
             )
             _partialTranscript.value = ""
             when (outcome) {
                 is PilotSttOutcome.Transcript -> {
-                    Log.i(TAG, "2G/3G Clear Mic heard: ${outcome.text}")
+                    Log.i(TAG, "Silent Clear Mic heard: ${outcome.text}")
                     if (forFloatingOrb || pilotContinuousMode) {
                         com.example.core.accessibility.JarvisAccessibilityBridge.updatePilotOrbState(outcome.text.take(28), false)
                     }
@@ -651,6 +737,8 @@ class VoiceEngine(
                         if (pilotContinuousMode && !pilotPausedForTask) {
                             schedulePilotRearm(240L)
                         }
+                    } else {
+                        mainHandler.postDelayed({ if (!isActivelyBusy()) onVoiceIdle() }, 240L)
                     }
                 }
                 is PilotSttOutcome.ApiUnavailable -> {
@@ -725,15 +813,20 @@ class VoiceEngine(
                 AudioFormat.ENCODING_PCM_16BIT
             ).coerceAtLeast(3_200)
 
-            // Prefer VOICE_RECOGNITION first so Pilot matches OwnerVoiceprintEngine & Live Soul hardware gain
+            // CRITICAL FIX: Prefer MediaRecorder.AudioSource.MIC FIRST for Full Phone Pilot!
+            // On Xiaomi/Redmi/Realme/Vivo/Samsung phones, VOICE_RECOGNITION + AEC often applies
+            // -15dB attenuation or silent HAL muting right after MediaPlayer finishes TTS!
             val sources = intArrayOf(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
                 MediaRecorder.AudioSource.MIC,
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                MediaRecorder.AudioSource.DEFAULT
             )
-            var recorder: AudioRecord? = null
-            for (src in sources) {
-                val cand = runCatching {
+            var sourceIndex = 0
+            var triggeredSpeechRecognizer = false
+
+            while (isActive && pilotContinuousMode && !pilotPausedForTask && !isSpeakSynthesizing && _voiceState.value != VoiceState.SPEAKING && sourceIndex < sources.size) {
+                val src = sources[sourceIndex]
+                val recorder = runCatching {
                     AudioRecord(
                         src,
                         sampleRate,
@@ -742,372 +835,377 @@ class VoiceEngine(
                         minBuf * 2
                     )
                 }.getOrNull()
-                if (cand != null && cand.state == AudioRecord.STATE_INITIALIZED) {
-                    recorder = cand
-                    break
-                }
-                cand?.release()
-            }
 
-            if (recorder == null) {
-                if (pilotContinuousMode && !pilotPausedForTask && !isSpeakSynthesizing && _voiceState.value != VoiceState.SPEAKING) {
-                    mainHandler.postDelayed(
-                        {
-                            if (pilotContinuousMode && !pilotPausedForTask && !isSpeakSynthesizing && _voiceState.value != VoiceState.SPEAKING) {
-                                startRecognitionInternal(forWakeWord = false, silentMode = true)
-                            }
-                        },
-                        550L
-                    )
-                }
-                return@launch
-            }
-
-            var aec: AcousticEchoCanceler? = null
-            var ns: NoiseSuppressor? = null
-            var agc: AutomaticGainControl? = null
-            var triggeredSpeechRecognizer = false
-
-            try {
-                val sessionId = recorder.audioSessionId
-                runCatching {
-                    if (AcousticEchoCanceler.isAvailable()) {
-                        aec = AcousticEchoCanceler.create(sessionId)?.apply { enabled = true }
-                    }
-                }
-                runCatching {
-                    if (NoiseSuppressor.isAvailable()) {
-                        ns = NoiseSuppressor.create(sessionId)?.apply { enabled = true }
-                    }
-                }
-                runCatching {
-                    if (AutomaticGainControl.isAvailable()) {
-                        agc = AutomaticGainControl.create(sessionId)?.apply { enabled = true }
-                    }
-                }
-                recorder.startRecording()
-                _voiceState.value = VoiceState.WAKE_STANDBY
-                _audioLevel.value = 0f
-
-                val frameBytes = ByteArray(2_560) // 80ms @ 16kHz PCM16
-                val preRollQueue = ArrayDeque<ByteArray>(6) // 400ms pre-roll (5 frames) -> ZERO clipped syllables
-                val onsetFrames = ArrayList<ByteArray>(4)
-                val utteranceStream = ByteArrayOutputStream(64_000)
-
-                var ambientFloor = 0.0065f
-                var calibrationFrames = 0
-                var consecutiveZeroFrames = 0
-                var lastMediaCheckMs = 0L
-                var mediaOnSpeaker = false
-                var rejectedCooldownUntilMs = 0L
-                var hpPrevX = 0f
-                var hpPrevY = 0f
-
-                var isCapturingUtterance = false
-                var captureFrames = 0
-                var silentAfterSpeechFrames = 0
-                var peakSpeechRms = 0f
-
-                fun pushPreRoll(frame: ByteArray) {
-                    if (preRollQueue.size >= 5) preRollQueue.removeFirst()
-                    preRollQueue.addLast(frame)
+                if (recorder == null || recorder.state != AudioRecord.STATE_INITIALIZED) {
+                    recorder?.release()
+                    sourceIndex++
+                    continue
                 }
 
-                // Continuous stateful ~80Hz high-pass filter across chunks (zero 80ms DC step-clicks!)
-                fun applyContinuousWindHighPass(pcmBytes: ByteArray) {
-                    val count = pcmBytes.size / 2
-                    var idx = 0
-                    while (idx < count) {
-                        val lo = pcmBytes[idx * 2].toInt() and 0xFF
-                        val hi = pcmBytes[idx * 2 + 1].toInt()
-                        val x = ((hi shl 8) or lo).toFloat()
-                        val y = 0.968f * (hpPrevY + x - hpPrevX)
-                        hpPrevX = x
-                        hpPrevY = y
-                        val clamped = y.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                        pcmBytes[idx * 2] = (clamped and 0xFF).toByte()
-                        pcmBytes[idx * 2 + 1] = ((clamped shr 8) and 0xFF).toByte()
-                        idx++
-                    }
-                }
+                var ns: NoiseSuppressor? = null
+                var agc: AutomaticGainControl? = null
+                var retryNextSource = false
 
-                while (isActive && pilotContinuousMode && !pilotPausedForTask && !isSpeakSynthesizing && _voiceState.value != VoiceState.SPEAKING) {
-                    val read = runCatching {
-                        recorder.read(frameBytes, 0, frameBytes.size)
-                    }.getOrDefault(-1)
-                    if (read <= 0) {
-                        delay(18L)
-                        continue
-                    }
-
-                    // Keep draining AudioRecord quietly while a just-finished utterance is being transcribed (~350ms)
-                    if (isTranscribingPilotTurn) {
-                        onsetFrames.clear()
-                        preRollQueue.clear()
-                        continue
-                    }
-
-                    // Detect dead-zero HAL mic capture (OEM mic conflict) and self-recover immediately!
-                    var maxAbs = 0
-                    var k = 0
-                    while (k + 1 < read) {
-                        val lo = frameBytes[k].toInt() and 0xFF
-                        val hi = frameBytes[k + 1].toInt()
-                        val s = abs(((hi shl 8) or lo).toShort().toInt())
-                        if (s > maxAbs) maxAbs = s
-                        k += 8 // Fast stride check
-                    }
-                    if (maxAbs == 0) {
-                        consecutiveZeroFrames++
-                        if (consecutiveZeroFrames >= 18) { // 1.44s of pure digital zeros -> switch to SpeechRecognizer!
-                            Log.w(TAG, "Pilot AudioRecord detected all-zero HAL silence — auto-switching to SpeechRecognizer")
-                            triggeredSpeechRecognizer = true
-                            break
+                try {
+                    val sessionId = recorder.audioSessionId
+                    // Intentionally skip AcousticEchoCanceler during Pilot listening (JARVIS is silent
+                    // while Pilot listens; AEC without far-end reference can mute Qualcomm/MTK mics!)
+                    runCatching {
+                        if (NoiseSuppressor.isAvailable()) {
+                            ns = NoiseSuppressor.create(sessionId)?.apply { enabled = true }
                         }
-                        continue
+                    }
+                    runCatching {
+                        if (AutomaticGainControl.isAvailable()) {
+                            agc = AutomaticGainControl.create(sessionId)?.apply { enabled = true }
+                        }
+                    }
+
+                    recorder.startRecording()
+                    if (recorder.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                        retryNextSource = true
                     } else {
-                        consecutiveZeroFrames = 0
-                    }
+                        _voiceState.value = VoiceState.WAKE_STANDBY
+                        _audioLevel.value = 0f
+                        com.example.core.accessibility.JarvisAccessibilityBridge.updatePilotOrbState("পাইলট চালু • বলুন", false)
 
-                    val nowMs = System.currentTimeMillis()
-                    if (nowMs - lastMediaCheckMs >= 550L) {
-                        lastMediaCheckMs = nowMs
-                        val ownMedia = if (isSpeakSynthesizing ||
-                            _voiceState.value == VoiceState.SPEAKING ||
-                            (nowMs - lastOwnSpeechEndedAtMs) < 3_500L
-                        ) 1 else 0
-                        mediaOnSpeaker = currentSettings.mediaSpeakerShieldEnabled &&
-                            OwnerVoiceprintEngine.isExternalMediaPlayingOnPhoneSpeaker(
-                                context = context,
-                                ownActiveMediaPlayers = ownMedia
-                            )
-                    }
+                        val frameBytes = ByteArray(2_560) // 80ms @ 16kHz PCM16
+                        val preRollQueue = ArrayDeque<ByteArray>(6) // 400ms pre-roll (5 frames) -> ZERO clipped syllables
+                        val onsetFrames = ArrayList<ByteArray>(4)
+                        val utteranceStream = ByteArrayOutputStream(64_000)
 
-                    val chunk = if (read == frameBytes.size) frameBytes.copyOf() else frameBytes.copyOf(read)
-                    applyContinuousWindHighPass(chunk)
-                    val rms = computePcm16Rms(chunk)
+                        var ambientFloor = 0.0038f
+                        var calibrationFrames = 0
+                        var consecutiveDeadFrames = 0
+                        var lastMediaCheckMs = 0L
+                        var mediaOnSpeaker = false
+                        var rejectedCooldownUntilMs = 0L
+                        var hpPrevX = 0f
+                        var hpPrevY = 0f
 
-                    // Fast initial 6-frame (480ms) room noise calibration so stopSilenceFloor is ALWAYS accurate
-                    if (calibrationFrames < 6 && !isCapturingUtterance) {
-                        calibrationFrames++
-                        ambientFloor = (ambientFloor * 0.65f + rms * 0.35f).coerceIn(0.002f, 0.020f)
-                        pushPreRoll(chunk)
-                        continue
-                    }
+                        var isCapturingUtterance = false
+                        var captureFrames = 0
+                        var silentAfterSpeechFrames = 0
+                        var peakSpeechRms = 0f
 
-                    // ---- ACTIVE UTTERANCE CAPTURE (Zero-Loss Recording -> Instant 320ms Silence Cut) ----
-                    if (isCapturingUtterance) {
-                        utteranceStream.write(chunk)
-                        captureFrames++
-                        if (rms > peakSpeechRms) peakSpeechRms = rms
-
-                        // Dynamic peak-relative silence floor: NEVER gets stuck waiting for 9.2s cap in noisy rooms!
-                        val stopSilenceFloor = if (mediaOnSpeaker) {
-                            maxOf(ambientFloor * 1.40f, peakSpeechRms * 0.28f, 0.018f)
-                        } else {
-                            maxOf(ambientFloor * 1.25f, peakSpeechRms * 0.22f, 0.0075f)
+                        fun pushPreRoll(frame: ByteArray) {
+                            if (preRollQueue.size >= 5) preRollQueue.removeFirst()
+                            preRollQueue.addLast(frame)
                         }
 
-                        if (rms < stopSilenceFloor) {
-                            silentAfterSpeechFrames++
-                            _audioLevel.value = (_audioLevel.value * 0.50f).coerceAtLeast(0f)
-                        } else {
-                            silentAfterSpeechFrames = 0
-                            _audioLevel.value = (rms * 5.8f).coerceIn(0.14f, 1f)
+                        // Continuous stateful ~80Hz high-pass filter across chunks (zero 80ms DC step-clicks!)
+                        fun applyContinuousWindHighPass(pcmBytes: ByteArray) {
+                            val count = pcmBytes.size / 2
+                            var idx = 0
+                            while (idx < count) {
+                                val lo = pcmBytes[idx * 2].toInt() and 0xFF
+                                val hi = pcmBytes[idx * 2 + 1].toInt()
+                                val x = ((hi shl 8) or lo).toFloat()
+                                val y = 0.968f * (hpPrevY + x - hpPrevX)
+                                hpPrevX = x
+                                hpPrevY = y
+                                val clamped = y.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                                pcmBytes[idx * 2] = (clamped and 0xFF).toByte()
+                                pcmBytes[idx * 2 + 1] = ((clamped shr 8) and 0xFF).toByte()
+                                idx++
+                            }
                         }
 
-                        // Commit the EXACT instant user finishes talking (320ms silence = 4 frames) or 8.5s cap
-                        val speechEnded = silentAfterSpeechFrames >= 4 || captureFrames >= 106
-                        if (speechEnded) {
-                            val capturedPcm = utteranceStream.toByteArray()
-                            utteranceStream.reset()
-                            isCapturingUtterance = false
-                            captureFrames = 0
-                            silentAfterSpeechFrames = 0
-                            peakSpeechRms = 0f
-                            preRollQueue.clear()
-                            onsetFrames.clear()
-                            _audioLevel.value = 0f
-                            _voiceState.value = VoiceState.WAKE_STANDBY
-
-                            if (capturedPcm.size >= 8_000) { // >= 250ms real speech
-                                val hasEnrolled = OwnerVoiceprintEngine.hasEnrolledProfile(context)
-                                val lockActive = currentSettings.ownerVoiceLockEnabled && hasEnrolled
-
-                                // Verify Owner Voiceprint cleanly on the FULL utterance:
-                                // - When external YouTube/speaker media is playing: enforce strict owner + proximity check
-                                // - In normal quiet room: accept genuine owner voice generously (never silently drop owner!)
-                                val verification = OwnerVoiceprintEngine.verifyPcm16Bytes(
-                                    pcmBytes = capturedPcm,
-                                    context = context,
-                                    strictness = currentSettings.ownerVoiceStrictness,
-                                    isExternalMediaPlaying = mediaOnSpeaker,
-                                    alreadyHighPassFiltered = true
-                                )
-                                val allowed = when {
-                                    mediaOnSpeaker -> verification.isHumanVoice && verification.isOwner
-                                    lockActive -> verification.isHumanVoice && (verification.isOwner || verification.similarity >= 0.34f)
-                                    else -> verification.isHumanVoice
-                                }
-
-                                if (!allowed) {
-                                    Log.i(TAG, "Pilot voice shield blocked non-owner/noise: ${verification.reason} (${(verification.similarity * 100).toInt()}%)")
-                                    _partialTranscript.value = ""
-                                    com.example.core.accessibility.JarvisAccessibilityBridge.updatePilotOrbState("", false)
-                                    rejectedCooldownUntilMs = nowMs + 260L
-                                    continue
-                                }
-
-                                val rawKeys = currentSettings.geminiApiKey.trim()
-                                    .ifBlank { PermanentKeyStore.getGeminiApiKey(context).trim() }
-                                val (isOfflineNow, isSlowNetNow) = checkNetworkCondition()
-                                if (!isOfflineNow && GeminiKeyRotator.hasAnyConfiguredKeys(rawKeys)) {
-                                    isTranscribingPilotTurn = true
-                                    val langSnapshot = currentSettings.languageMode
-                                    val verifiedOwnerForTurn = true
-                                    val busyLabel = if (langSnapshot == "EN") "Processing..." else "বুঝছি..."
-                                    _partialTranscript.value = busyLabel
-                                    com.example.core.accessibility.JarvisAccessibilityBridge.updatePilotOrbState(busyLabel, true)
-                                    pilotSttJob?.cancel()
-                                    pilotSttJob = scope.launch(Dispatchers.IO) {
-                                        try {
-                                            val sttRes = transcribePilotPcmWithGemini(
-                                                pcm16Bytes = capturedPcm,
-                                                rawGeminiKeys = rawKeys,
-                                                languageMode = langSnapshot,
-                                                isSlowNetwork = isSlowNetNow
-                                            )
-                                            when (sttRes) {
-                                                is PilotSttOutcome.Transcript -> {
-                                                    Log.i(TAG, "Pilot Zero-Loss Gemini STT heard: ${sttRes.text}")
-                                                    _partialTranscript.value = ""
-                                                    com.example.core.accessibility.JarvisAccessibilityBridge.updatePilotOrbState(sttRes.text.take(28), false)
-                                                    mainHandler.post {
-                                                        if (pilotContinuousMode && !pilotPausedForTask && !isSpeakSynthesizing && _voiceState.value != VoiceState.SPEAKING) {
-                                                            lastPilotVoiceVerifiedOwner = verifiedOwnerForTurn
-                                                            handleTranscript(sttRes.text, forWakeWord = false)
-                                                        }
-                                                    }
-                                                }
-                                                is PilotSttOutcome.SilenceOrNoise -> {
-                                                    _partialTranscript.value = ""
-                                                    com.example.core.accessibility.JarvisAccessibilityBridge.updatePilotOrbState("", false)
-                                                }
-                                                is PilotSttOutcome.ApiUnavailable -> {
-                                                    Log.w(TAG, "Pilot Gemini STT unavailable (${sttRes.reason}) — switching cleanly to SpeechRecognizer")
-                                                    _partialTranscript.value = ""
-                                                    com.example.core.accessibility.JarvisAccessibilityBridge.updatePilotOrbState("শুনছি...", true)
-                                                    stopPilotAcousticGuard()
-                                                    mainHandler.post {
-                                                        if (pilotContinuousMode && !pilotPausedForTask && !isSpeakSynthesizing && _voiceState.value != VoiceState.SPEAKING) {
-                                                            startRecognitionInternal(forWakeWord = false, silentMode = true)
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        } finally {
-                                            isTranscribingPilotTurn = false
-                                        }
-                                    }
-                                } else {
-                                    // Offline / no Gemini key -> fall back seamlessly to Android SpeechRecognizer
-                                    lastPilotVoiceVerifiedOwner = lockActive && verification.isOwner
-                                    triggeredSpeechRecognizer = true
+                        while (isActive && pilotContinuousMode && !pilotPausedForTask && !isSpeakSynthesizing && _voiceState.value != VoiceState.SPEAKING) {
+                            val read = runCatching {
+                                recorder.read(frameBytes, 0, frameBytes.size)
+                            }.getOrDefault(-1)
+                            if (read <= 0) {
+                                consecutiveDeadFrames++
+                                if (consecutiveDeadFrames >= 16) {
+                                    retryNextSource = true
                                     break
                                 }
-                            } else {
-                                _partialTranscript.value = ""
+                                delay(18L)
+                                continue
                             }
-                        }
-                        continue
-                    }
 
-                    // ---- STANDBY VOICE DETECTION (Zero unvoiced-consonant drops!) ----
-                    if (nowMs < rejectedCooldownUntilMs) {
-                        onsetFrames.clear()
-                        pushPreRoll(chunk)
-                        continue
-                    }
-
-                    val triggerFloor = if (mediaOnSpeaker) {
-                        maxOf(ambientFloor * 1.85f, 0.030f)
-                    } else {
-                        maxOf(
-                            ambientFloor * 1.65f,
-                            0.009f,
-                            currentSettings.liveSoulNoiseGateThreshold.coerceAtMost(0.015f)
-                        )
-                    }
-
-                    val passesEnergy = rms >= triggerFloor
-                    val isSpeechOnset = if (mediaOnSpeaker) {
-                        passesEnergy && OwnerVoiceprintEngine.isGenuineHumanSpeechFrame(
-                            pcmBytes = chunk,
-                            isExternalMediaPlaying = true,
-                            alreadyHighPassFiltered = true
-                        )
-                    } else {
-                        passesEnergy
-                    }
-
-                    if (isSpeechOnset) {
-                        onsetFrames.add(chunk)
-                        if (onsetFrames.size >= 2) { // Crisp 160ms trigger -> immediately capture FULL utterance!
-                            val rawKeys = currentSettings.geminiApiKey.trim()
-                                .ifBlank { PermanentKeyStore.getGeminiApiKey(context).trim() }
-                            val (isOfflineNow, _) = checkNetworkCondition()
-                            val canUseDirectGeminiStt = !isOfflineNow && GeminiKeyRotator.hasAnyConfiguredKeys(rawKeys)
-
-                            if (canUseDirectGeminiStt) {
-                                utteranceStream.reset()
-                                for (f in preRollQueue) utteranceStream.write(f)
-                                for (f in onsetFrames) utteranceStream.write(f)
-                                captureFrames = preRollQueue.size + onsetFrames.size
-                                silentAfterSpeechFrames = 0
-                                peakSpeechRms = rms
-                                isCapturingUtterance = true
+                            // Keep draining AudioRecord quietly while a just-finished utterance is being transcribed
+                            if (isTranscribingPilotTurn) {
+                                onsetFrames.clear()
                                 preRollQueue.clear()
-                                onsetFrames.clear()
-                                _voiceState.value = VoiceState.LISTENING
-                                val listenLabel = if (currentSettings.languageMode == "EN") "Listening..." else "শুনছি..."
-                                _partialTranscript.value = listenLabel
-                                com.example.core.accessibility.JarvisAccessibilityBridge.updatePilotOrbState(listenLabel, true)
-                                _audioLevel.value = (rms * 5.8f).coerceIn(0.16f, 1f)
+                                continue
+                            }
+
+                            // Detect dead-zero OR hardware-muted HAL mic capture (maxAbs <= 12) and self-recover!
+                            var maxAbs = 0
+                            var k = 0
+                            while (k + 1 < read) {
+                                val lo = frameBytes[k].toInt() and 0xFF
+                                val hi = frameBytes[k + 1].toInt()
+                                val s = abs(((hi shl 8) or lo).toShort().toInt())
+                                if (s > maxAbs) maxAbs = s
+                                k += 8
+                            }
+                            if (maxAbs <= 12) {
+                                consecutiveDeadFrames++
+                                if (consecutiveDeadFrames >= 22) { // ~1.76s of muted HAL audio -> switch AudioSource / SpeechRecognizer!
+                                    Log.w(TAG, "Pilot AudioRecord source=$src returned muted/zero audio — trying next source")
+                                    retryNextSource = true
+                                    break
+                                }
+                                continue
                             } else {
+                                consecutiveDeadFrames = 0
+                            }
+
+                            val nowMs = System.currentTimeMillis()
+                            if (nowMs - lastMediaCheckMs >= 550L) {
+                                lastMediaCheckMs = nowMs
+                                val ownMedia = if (isSpeakSynthesizing ||
+                                    _voiceState.value == VoiceState.SPEAKING ||
+                                    (nowMs - lastOwnSpeechEndedAtMs) < 3_800L
+                                ) 1 else 0
+                                mediaOnSpeaker = currentSettings.mediaSpeakerShieldEnabled &&
+                                    OwnerVoiceprintEngine.isExternalMediaPlayingOnPhoneSpeaker(
+                                        context = context,
+                                        ownActiveMediaPlayers = ownMedia
+                                    )
+                            }
+
+                            val chunk = if (read == frameBytes.size) frameBytes.copyOf() else frameBytes.copyOf(read)
+                            applyContinuousWindHighPass(chunk)
+                            val rms = computePcm16Rms(chunk)
+
+                            // Fast 4-frame (320ms) ambient floor calibration
+                            if (calibrationFrames < 4 && !isCapturingUtterance) {
+                                calibrationFrames++
+                                ambientFloor = (ambientFloor * 0.65f + rms * 0.35f).coerceIn(0.0012f, 0.016f)
+                                pushPreRoll(chunk)
+                                continue
+                            }
+
+                            // ---- ACTIVE UTTERANCE CAPTURE (Zero-Loss Recording -> Instant 320ms Silence Cut) ----
+                            if (isCapturingUtterance) {
+                                utteranceStream.write(chunk)
+                                captureFrames++
+                                if (rms > peakSpeechRms) peakSpeechRms = rms
+
+                                val stopSilenceFloor = if (mediaOnSpeaker) {
+                                    maxOf(ambientFloor * 1.38f, peakSpeechRms * 0.28f, 0.014f)
+                                } else {
+                                    maxOf(ambientFloor * 1.22f, peakSpeechRms * 0.20f, 0.0038f)
+                                }
+
+                                if (rms < stopSilenceFloor) {
+                                    silentAfterSpeechFrames++
+                                    _audioLevel.value = (_audioLevel.value * 0.50f).coerceAtLeast(0f)
+                                } else {
+                                    silentAfterSpeechFrames = 0
+                                    _audioLevel.value = (rms * 6.4f).coerceIn(0.16f, 1f)
+                                }
+
+                                // Commit the EXACT instant user finishes talking (320ms silence = 4 frames) or 9.6s cap
+                                val speechEnded = silentAfterSpeechFrames >= 4 || captureFrames >= 120
+                                if (speechEnded) {
+                                    val capturedPcm = utteranceStream.toByteArray()
+                                    utteranceStream.reset()
+                                    isCapturingUtterance = false
+                                    captureFrames = 0
+                                    silentAfterSpeechFrames = 0
+                                    peakSpeechRms = 0f
+                                    preRollQueue.clear()
+                                    onsetFrames.clear()
+                                    _audioLevel.value = 0f
+                                    _voiceState.value = VoiceState.WAKE_STANDBY
+
+                                    if (capturedPcm.size >= 6_400) { // >= 200ms real speech
+                                        val hasEnrolled = OwnerVoiceprintEngine.hasEnrolledProfile(context)
+                                        val lockActive = currentSettings.ownerVoiceLockEnabled && hasEnrolled
+
+                                        // Verify Owner Voiceprint cleanly:
+                                        // - When REAL YouTube/music loudspeaker audio is playing: enforce strict owner check!
+                                        // - In a normal quiet room: NEVER drop quiet/short owner utterances on DSP mismatch;
+                                        //   only block clearly different speakers (similarity < 0.24f) when Voice Lock is ON!
+                                        val allowed = if (mediaOnSpeaker || lockActive) {
+                                            val verification = OwnerVoiceprintEngine.verifyPcm16Bytes(
+                                                pcmBytes = capturedPcm,
+                                                context = context,
+                                                strictness = currentSettings.ownerVoiceStrictness,
+                                                isExternalMediaPlaying = mediaOnSpeaker,
+                                                alreadyHighPassFiltered = true
+                                            )
+                                            when {
+                                                mediaOnSpeaker -> verification.isHumanVoice && verification.isOwner
+                                                lockActive -> !verification.isHumanVoice || verification.isOwner || verification.similarity >= 0.24f
+                                                else -> true
+                                            }
+                                        } else {
+                                            true
+                                        }
+
+                                        if (!allowed) {
+                                            Log.i(TAG, "Pilot voice shield blocked external speaker / non-owner voice")
+                                            _partialTranscript.value = ""
+                                            com.example.core.accessibility.JarvisAccessibilityBridge.updatePilotOrbState("পাইলট চালু • বলুন", false)
+                                            rejectedCooldownUntilMs = nowMs + 260L
+                                            continue
+                                        }
+
+                                        val rawKeys = currentSettings.geminiApiKey.trim()
+                                            .ifBlank { PermanentKeyStore.getGeminiApiKey(context).trim() }
+                                        val (isOfflineNow, isSlowNetNow) = checkNetworkCondition()
+                                        if (!isOfflineNow && GeminiKeyRotator.hasAnyConfiguredKeys(rawKeys)) {
+                                            isTranscribingPilotTurn = true
+                                            val langSnapshot = currentSettings.languageMode
+                                            val verifiedOwnerForTurn = true
+                                            val busyLabel = if (langSnapshot == "EN") "Understanding..." else "বুঝছি..."
+                                            _partialTranscript.value = busyLabel
+                                            com.example.core.accessibility.JarvisAccessibilityBridge.updatePilotOrbState(busyLabel, true)
+                                            pilotSttJob?.cancel()
+                                            pilotSttJob = scope.launch(Dispatchers.IO) {
+                                                try {
+                                                    val sttRes = transcribePilotPcmWithGemini(
+                                                        pcm16Bytes = capturedPcm,
+                                                        rawGeminiKeys = rawKeys,
+                                                        languageMode = langSnapshot,
+                                                        isSlowNetwork = isSlowNetNow
+                                                    )
+                                                    when (sttRes) {
+                                                        is PilotSttOutcome.Transcript -> {
+                                                            Log.i(TAG, "Pilot Zero-Loss Gemini STT heard: ${sttRes.text}")
+                                                            _partialTranscript.value = ""
+                                                            com.example.core.accessibility.JarvisAccessibilityBridge.updatePilotOrbState(sttRes.text.take(28), false)
+                                                            mainHandler.post {
+                                                                if (pilotContinuousMode && !pilotPausedForTask && !isSpeakSynthesizing && _voiceState.value != VoiceState.SPEAKING) {
+                                                                    lastPilotVoiceVerifiedOwner = verifiedOwnerForTurn
+                                                                    handleTranscript(sttRes.text, forWakeWord = false)
+                                                                }
+                                                            }
+                                                        }
+                                                        is PilotSttOutcome.SilenceOrNoise -> {
+                                                            _partialTranscript.value = ""
+                                                            com.example.core.accessibility.JarvisAccessibilityBridge.updatePilotOrbState("পাইলট চালু • বলুন", false)
+                                                        }
+                                                        is PilotSttOutcome.ApiUnavailable -> {
+                                                            Log.w(TAG, "Pilot Gemini STT unavailable (${sttRes.reason}) — switching cleanly to SpeechRecognizer")
+                                                            _partialTranscript.value = ""
+                                                            com.example.core.accessibility.JarvisAccessibilityBridge.updatePilotOrbState("শুনছি...", true)
+                                                            stopPilotAcousticGuard()
+                                                            mainHandler.post {
+                                                                if (pilotContinuousMode && !pilotPausedForTask && !isSpeakSynthesizing && _voiceState.value != VoiceState.SPEAKING) {
+                                                                    startRecognitionInternal(forWakeWord = false, silentMode = true)
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                } finally {
+                                                    isTranscribingPilotTurn = false
+                                                }
+                                            }
+                                        } else {
+                                            // Offline / no Gemini key -> fall back seamlessly to Android SpeechRecognizer
+                                            lastPilotVoiceVerifiedOwner = true
+                                            triggeredSpeechRecognizer = true
+                                            break
+                                        }
+                                    } else {
+                                        _partialTranscript.value = ""
+                                        com.example.core.accessibility.JarvisAccessibilityBridge.updatePilotOrbState("পাইলট চালু • বলুন", false)
+                                    }
+                                }
+                                continue
+                            }
+
+                            // ---- ULTRA-SENSITIVE STANDBY VOICE DETECTION (Zero quiet-voice misses!) ----
+                            if (nowMs < rejectedCooldownUntilMs) {
                                 onsetFrames.clear()
-                                triggeredSpeechRecognizer = true
-                                break
+                                pushPreRoll(chunk)
+                                continue
+                            }
+
+                            val triggerFloor = if (mediaOnSpeaker) {
+                                maxOf(ambientFloor * 1.80f, 0.024f)
+                            } else {
+                                maxOf(ambientFloor * 1.48f, 0.0042f)
+                            }
+
+                            val passesEnergy = rms >= triggerFloor
+                            val isSpeechOnset = if (mediaOnSpeaker) {
+                                passesEnergy && OwnerVoiceprintEngine.isGenuineHumanSpeechFrame(
+                                    pcmBytes = chunk,
+                                    isExternalMediaPlaying = true,
+                                    alreadyHighPassFiltered = true
+                                )
+                            } else {
+                                passesEnergy
+                            }
+
+                            if (isSpeechOnset) {
+                                onsetFrames.add(chunk)
+                                if (onsetFrames.size >= 2) { // Crisp 160ms trigger -> immediately capture FULL utterance!
+                                    val rawKeys = currentSettings.geminiApiKey.trim()
+                                        .ifBlank { PermanentKeyStore.getGeminiApiKey(context).trim() }
+                                    val (isOfflineNow, _) = checkNetworkCondition()
+                                    val canUseDirectGeminiStt = !isOfflineNow && GeminiKeyRotator.hasAnyConfiguredKeys(rawKeys)
+
+                                    if (canUseDirectGeminiStt) {
+                                        utteranceStream.reset()
+                                        for (f in preRollQueue) utteranceStream.write(f)
+                                        for (f in onsetFrames) utteranceStream.write(f)
+                                        captureFrames = preRollQueue.size + onsetFrames.size
+                                        silentAfterSpeechFrames = 0
+                                        peakSpeechRms = rms
+                                        isCapturingUtterance = true
+                                        preRollQueue.clear()
+                                        onsetFrames.clear()
+                                        _voiceState.value = VoiceState.LISTENING
+                                        val listenLabel = if (currentSettings.languageMode == "EN") "Listening..." else "শুনছি..."
+                                        _partialTranscript.value = listenLabel
+                                        com.example.core.accessibility.JarvisAccessibilityBridge.updatePilotOrbState(listenLabel, true)
+                                        _audioLevel.value = (rms * 6.4f).coerceIn(0.18f, 1f)
+                                    } else {
+                                        onsetFrames.clear()
+                                        triggeredSpeechRecognizer = true
+                                        break
+                                    }
+                                }
+                            } else {
+                                if (onsetFrames.isNotEmpty() && rms < triggerFloor * 0.65f) {
+                                    onsetFrames.clear()
+                                }
+                                pushPreRoll(chunk)
+                                if (onsetFrames.isEmpty()) {
+                                    ambientFloor = (ambientFloor * 0.92f + rms * 0.08f).coerceIn(0.0012f, 0.016f)
+                                }
                             }
                         }
-                    } else {
-                        if (onsetFrames.isNotEmpty() && rms < triggerFloor * 0.65f) {
-                            onsetFrames.clear()
-                        }
-                        pushPreRoll(chunk)
-                        if (onsetFrames.isEmpty()) {
-                            ambientFloor = (ambientFloor * 0.92f + rms * 0.08f).coerceIn(0.002f, 0.020f)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Pilot acoustic guard loop exited safely", e)
+                } finally {
+                    runCatching { ns?.release() }
+                    runCatching { agc?.release() }
+                    runCatching {
+                        if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                            recorder.stop()
                         }
                     }
+                    runCatching { recorder.release() }
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "Pilot acoustic guard loop exited safely", e)
-            } finally {
-                runCatching { aec?.release() }
-                runCatching { ns?.release() }
-                runCatching { agc?.release() }
-                runCatching {
-                    if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                        recorder.stop()
-                    }
+
+                if (retryNextSource) {
+                    sourceIndex++
+                    delay(80L)
+                } else {
+                    break
                 }
-                runCatching { recorder.release() }
-                pilotGuardJob = null
             }
 
+            if (sourceIndex >= sources.size) {
+                triggeredSpeechRecognizer = true
+            }
+            pilotGuardJob = null
+
             if (triggeredSpeechRecognizer && pilotContinuousMode && !pilotPausedForTask && !isSpeakSynthesizing && _voiceState.value != VoiceState.SPEAKING) {
-                delay(35L)
+                delay(45L)
                 mainHandler.post {
                     if (pilotContinuousMode && !pilotPausedForTask && !isSpeakSynthesizing && _voiceState.value != VoiceState.SPEAKING) {
                         startRecognitionInternal(forWakeWord = false, silentMode = true)
@@ -1132,15 +1230,22 @@ class VoiceEngine(
         pcm16Bytes: ByteArray,
         rawGeminiKeys: String,
         languageMode: String,
-        isSlowNetwork: Boolean
+        isSlowNetwork: Boolean,
+        forceWavFallback: Boolean = false
     ): PilotSttOutcome {
         val candidateKeys = GeminiKeyRotator.acquireCandidateOrder(rawGeminiKeys)
         if (candidateKeys.isEmpty()) return PilotSttOutcome.ApiUnavailable("All Gemini keys resting")
 
-        val (audioBytes, mimeType) = encodeBestGeminiSttAudio(
-            pcm16Bytes = pcm16Bytes,
-            isSlowNetwork = isSlowNetwork
-        )
+        val (audioBytes, mimeType) = if (forceWavFallback) {
+            val enhanced = enhanceVoicePcm16ForClarity(pcm16Bytes)
+            if (enhanced.isEmpty()) return PilotSttOutcome.SilenceOrNoise
+            encodeNormalizedPilotWav(enhanced, downsampleTo8kHz = isSlowNetwork, alreadyEnhanced = true) to "audio/wav"
+        } else {
+            encodeBestGeminiSttAudio(
+                pcm16Bytes = pcm16Bytes,
+                isSlowNetwork = isSlowNetwork
+            )
+        }
         if (audioBytes.size <= 44) return PilotSttOutcome.SilenceOrNoise
 
         val audioBase64 = Base64.encodeToString(audioBytes, Base64.NO_WRAP)
@@ -1190,6 +1295,7 @@ class VoiceEngine(
                     lastErrorReason = "Network timeout"
                     continue
                 }
+                var shouldRetryAsWav = false
                 response.use { res ->
                     val bodyStr = runCatching { res.body?.string().orEmpty() }.getOrDefault("")
                     if (res.isSuccessful) {
@@ -1205,6 +1311,12 @@ class VoiceEngine(
                         return PilotSttOutcome.Transcript(parsed)
                     }
                     lastErrorReason = "HTTP ${res.code}"
+                    // If hardware AAC-ADTS triggers HTTP 400 on any OEM codec quirk, seamlessly retry as normalized WAV!
+                    if (res.code == 400 && mimeType == "audio/aac" && !forceWavFallback) {
+                        Log.w(TAG, "Gemini rejected AAC-ADTS (HTTP 400) — retrying immediately with normalized WAV")
+                        shouldRetryAsWav = true
+                        return@use
+                    }
                     if (GeminiKeyRotator.isRotatableErrorDetail(res.code, bodyStr)) {
                         GeminiKeyRotator.markKeyCooldown(apiKey, res.code, bodyStr)
                         rotatedKey = true
@@ -1214,6 +1326,15 @@ class VoiceEngine(
                         return@use
                     }
                     return PilotSttOutcome.ApiUnavailable("HTTP ${res.code}")
+                }
+                if (shouldRetryAsWav) {
+                    return transcribePilotPcmWithGemini(
+                        pcm16Bytes = pcm16Bytes,
+                        rawGeminiKeys = rawGeminiKeys,
+                        languageMode = languageMode,
+                        isSlowNetwork = isSlowNetwork,
+                        forceWavFallback = true
+                    )
                 }
                 if (rotatedKey) break
             }
@@ -2065,9 +2186,29 @@ class VoiceEngine(
      * error banners while another key is available (or when all keys are temporarily resting).
      */
     fun speak(rawText: String, forceSpeak: Boolean = false) {
-        if (!currentSettings.ttsEnabled && !forceSpeak) return
+        if (!currentSettings.ttsEnabled && !forceSpeak) {
+            if (listenAfterSpeechOnce && !pilotContinuousMode) {
+                listenAfterSpeechOnce = false
+                mainHandler.postDelayed({ startOneShotListening(silentMode = true, preferSilentAudioRecord = true) }, 160L)
+            } else if (pilotContinuousMode && !pilotPausedForTask) {
+                schedulePilotRearm(180L)
+            } else {
+                mainHandler.postDelayed({ if (!isActivelyBusy()) onVoiceIdle() }, 200L)
+            }
+            return
+        }
         val cleanText = GeminiStudioTtsClient.sanitizeTextForTts(rawText)
-        if (cleanText.isBlank()) return
+        if (cleanText.isBlank()) {
+            if (listenAfterSpeechOnce && !pilotContinuousMode) {
+                listenAfterSpeechOnce = false
+                mainHandler.postDelayed({ startOneShotListening(silentMode = true, preferSilentAudioRecord = true) }, 160L)
+            } else if (pilotContinuousMode && !pilotPausedForTask) {
+                schedulePilotRearm(180L)
+            } else {
+                mainHandler.postDelayed({ if (!isActivelyBusy()) onVoiceIdle() }, 200L)
+            }
+            return
+        }
 
         _currentSpokenText.value = cleanText
         restoreAllBeepStreamsNow()
@@ -2379,8 +2520,11 @@ class VoiceEngine(
                             else -> " • Direct Audio"
                         }
 
+                        // CRITICAL MIC SAFETY: Skip Visualizer (which opens a RECORD_AUDIO AudioFlinger
+                        // capture session!) whenever Hands-Free Pilot is active OR wavEnvelope already provides
+                        // exact frame-accurate lip-sync. Prevents AudioFlinger HAL mic locking after TTS!
                         val sessionId = runCatching { mp.audioSessionId }.getOrDefault(0)
-                        val vizAttached = if (sessionId > 0) {
+                        val vizAttached = if (!pilotContinuousMode && wavEnvelope == null && sessionId > 0) {
                             runCatching {
                                 audioFxController.attachRealtimeVisualizer(
                                     context = context,
@@ -2577,6 +2721,7 @@ class VoiceEngine(
         pilotContinuousMode = false
         pilotPausedForTask = false
         cancelPilotRearm()
+        stopPilotWatchdog()
         stopListening()
         restoreAllBeepStreamsNow()
         stopSpeaking()

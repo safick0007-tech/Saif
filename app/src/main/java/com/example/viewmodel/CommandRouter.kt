@@ -69,6 +69,10 @@ sealed interface ParsedCommand {
         val rawInput: String,
         val startSpokenEnglish: Boolean = false
     ) : ParsedCommand
+    data class OpenIslamicDeenHub(
+        val tab: com.example.core.islamic.IslamicHubTab,
+        val rawInput: String
+    ) : ParsedCommand
     data class ScanUserMood(val rawInput: String) : ParsedCommand
     data class OpenYouTubeStudio(
         val subTab: com.example.core.ytstudio.StudioSubTab,
@@ -283,6 +287,15 @@ object CommandRouter {
                 enable = !turnOff,
                 rawInput = text,
                 startSpokenEnglish = asksSpokenEnglish
+            )
+        }
+
+        // 0e-2. Islamic Deen Hub inside Girlfriend Mode ("কোরআন শরীফ খোলো" / "বুখারী শরীফ দেখাও" / "নামাজ শিক্ষা ওপেন করো" / "ইসলামের ইতিহাস দেখাও")
+        val islamicHubTab = com.example.core.islamic.GirlfriendIslamicGuideCoach.detectHubOpenTab(text)
+        if (islamicHubTab != null) {
+            return ParsedCommand.OpenIslamicDeenHub(
+                tab = islamicHubTab,
+                rawInput = text
             )
         }
 

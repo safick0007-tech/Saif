@@ -957,7 +957,8 @@ fun MoodSensorSettingsCard(
 fun GirlfriendModeSettingsCard(
     settings: AssistantSettings,
     onToggleGirlfriendMode: (Boolean) -> Unit,
-    onUpdateSettings: ((AssistantSettings) -> AssistantSettings) -> Unit = {}
+    onUpdateSettings: ((AssistantSettings) -> AssistantSettings) -> Unit = {},
+    onOpenIslamicHub: (com.example.core.islamic.IslamicHubTab) -> Unit = {}
 ) {
     val isActive = settings.assistantPersonality == "GIRLFRIEND"
     val accent = if (isActive) JarvisGoldBright else ArcCyanBright
@@ -989,8 +990,8 @@ fun GirlfriendModeSettingsCard(
                         )
                     )
                     Text(
-                        text = if (isActive) "সক্রিয় • মিষ্টি গল্প + ভালোবাসায় সহজ স্পোকেন ইংলিশ (Leda)"
-                        else "বন্ধ আছে • চালু করলেই মিষ্টি কথা ও ভালোবেসে ইংরেজি শেখাবে",
+                        text = if (isActive) "সক্রিয় • মিষ্টি গল্প + স্পোকেন ইংলিশ + কুরআন, বুখারী ও নামাজ গাইড"
+                        else "বন্ধ আছে • চালু করলেই মিষ্টি কথা, ইংরেজি ও ইসলামিক শিক্ষা দেবে",
                         style = MaterialTheme.typography.labelSmall.copy(
                             color = if (isActive) HudTextPrimary else HudTextSecondary
                         )
@@ -1009,6 +1010,65 @@ fun GirlfriendModeSettingsCard(
                 ),
                 modifier = Modifier.testTag("girlfriend_mode_settings_switch")
             )
+        }
+
+        Spacer(Modifier.height(8.dp))
+
+        // Complete Islamic Deen Hub inside Girlfriend Mode (Quran 114, Sahih Bukhari 97 Books, 5-Waqt Namaz, History)
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = Color(0xFF071E19),
+            border = BorderStroke(1.dp, Color(0xFF34D399).copy(alpha = 0.72f)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "দ্বীনি গাইড (A to Z): কুরআন • সহীহ বুখারী • নামাজ শিক্ষা • ইতিহাস",
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        color = JarvisGoldBright,
+                        fontWeight = FontWeight.Bold
+                    )
+                )
+                Text(
+                    text = "• পবিত্র কুরআনের সম্পূর্ণ ১১৪ সূরা ও আয়াত (আরবি, উচ্চারণ ও বাংলা অর্থ)\n• সহীহ বুখারী শরীফের সম্পূর্ণ ৯৭টি কিতাব ও হাদীস (১–৭৫৬৩)\n• ৫ ওয়াক্ত নামাজ, ওযু-গোসল-তায়াম্মুম ও ধাপে ধাপে ১২টি নামাজের নিয়ম\n• মুসলিম শরীয়াহ, নবীজীর সীরাত, খুলাফায়ে রাশেদীন ও ইসলামের ইতিহাস",
+                    style = MaterialTheme.typography.bodySmall.copy(color = HudTextPrimary)
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    com.example.core.islamic.IslamicHubTab.entries.forEach { tab ->
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = Color(0xFF10B981).copy(alpha = 0.22f),
+                            border = BorderStroke(1.dp, Color(0xFF34D399).copy(alpha = 0.65f)),
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable { onOpenIslamicHub(tab) }
+                                .testTag("settings_islamic_${tab.name.lowercase()}_btn")
+                        ) {
+                            Text(
+                                text = when (tab) {
+                                    com.example.core.islamic.IslamicHubTab.QURAN -> "কুরআন"
+                                    com.example.core.islamic.IslamicHubTab.BUKHARI -> "বুখারী"
+                                    com.example.core.islamic.IslamicHubTab.NAMAZ -> "নামাজ"
+                                    com.example.core.islamic.IslamicHubTab.HISTORY -> "ইতিহাস"
+                                },
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    color = JarvisGoldBright,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 11.sp
+                                ),
+                                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                modifier = Modifier.padding(vertical = 8.dp)
+                            )
+                        }
+                    }
+                }
+            }
         }
 
         Spacer(Modifier.height(8.dp))
@@ -1068,7 +1128,7 @@ fun GirlfriendModeSettingsCard(
                 }
 
                 Text(
-                    text = "ভয়েস কমান্ড: \"গার্লফ্রেন্ড মোড ওপেন করো\" / \"আমাকে ইংরেজি শেখাও\" / \"আবার বুঝিয়ে দাও\"",
+                    text = "ভয়েস কমান্ড: \"কোরআন শরীফ খোলো\" / \"বুখারী শরীফ দেখাও\" / \"নামাজ শিক্ষা ওপেন করো\" / \"ইসলামের ইতিহাস\"",
                     style = MaterialTheme.typography.labelSmall.copy(
                         color = ArcCyanBright,
                         fontWeight = FontWeight.SemiBold

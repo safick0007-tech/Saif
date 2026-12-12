@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -179,6 +180,7 @@ fun HudHomeScreen(
     onAttachMoodPreview: (androidx.lifecycle.LifecycleOwner, androidx.camera.core.Preview.SurfaceProvider) -> Unit = { _, _ -> },
     onDetachMoodPreview: () -> Unit = {},
     onToggleGirlfriendMode: (Boolean) -> Unit = {},
+    onOpenIslamicHub: (com.example.core.islamic.IslamicHubTab) -> Unit = {},
     onStartLiveSoul: () -> Unit,
     onStopLiveSoul: () -> Unit,
     onToggleLiveSoulPiano: (Boolean) -> Unit,
@@ -481,6 +483,37 @@ fun HudHomeScreen(
                                     fontSize = 10.sp
                                 )
                             )
+                        }
+                    }
+                }
+            }
+
+            if (isGirlfriendActive) {
+                item(key = "girlfriend_islamic_deen_quick_bar") {
+                    LazyRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentPadding = PaddingValues(horizontal = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(com.example.core.islamic.IslamicHubTab.entries) { islamicTab ->
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = Color(0xFF0A261F),
+                                border = BorderStroke(1.dp, Color(0xFF34D399).copy(alpha = 0.72f)),
+                                modifier = Modifier
+                                    .clickable { onOpenIslamicHub(islamicTab) }
+                                    .testTag("hud_islamic_${islamicTab.name.lowercase()}_chip")
+                            ) {
+                                Text(
+                                    text = islamicTab.titleBn,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        color = Color(0xFFF5C451),
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 11.sp
+                                    ),
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                                )
+                            }
                         }
                     }
                 }

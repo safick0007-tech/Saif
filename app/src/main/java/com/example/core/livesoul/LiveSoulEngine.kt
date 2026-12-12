@@ -21,8 +21,10 @@ import androidx.core.content.ContextCompat
 import com.example.core.ai.FirebaseSafeGuard
 import com.example.core.mood.DetectedMood
 import com.example.core.voice.AssistantPersonality
+import com.example.core.voice.GeminiSttResult
 import com.example.core.voice.JarvisVoiceDsp
 import com.example.core.voice.VoiceDspProfile
+import com.example.core.voice.VoiceSttAudioCodec
 import com.google.firebase.Firebase
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.AudioTranscriptionConfig
@@ -53,10 +55,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.OkHttpClient
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
 import kotlin.math.sqrt
 
 private const val TAG = "LiveSoulEngine"
@@ -64,12 +69,13 @@ private const val INPUT_SAMPLE_RATE = 16_000
 private const val OUTPUT_SAMPLE_RATE = 24_000
 private const val CONNECT_ATTEMPT_TIMEOUT_MS = 30_000L
 private const val SETUP_COMPLETE_TIMEOUT_MS = 24_000L
-private const val SPEECH_END_SILENCE_FAST_MS = 340L
-private const val SPEECH_END_SILENCE_SLOW_MS = 460L
+private const val SPEECH_END_SILENCE_FAST_MS = 320L
+private const val SPEECH_END_SILENCE_SLOW_MS = 360L
 private const val POST_PLAYBACK_ECHO_GUARD_MS = 160L
-private const val PLAYBACK_IDLE_WATCHDOG_MS = 1_100L
-private const val RESPONSE_NUDGE_WATCHDOG_FAST_MS = 1_600L
-private const val RESPONSE_NUDGE_WATCHDOG_SLOW_MS = 3_800L
+private const val PLAYBACK_IDLE_WATCHDOG_FAST_MS = 1_400L
+private const val PLAYBACK_IDLE_WATCHDOG_SLOW_MS = 3_200L
+private const val RESPONSE_NUDGE_WATCHDOG_FAST_MS = 1_500L
+private const val RESPONSE_NUDGE_WATCHDOG_SLOW_MS = 3_400L
 private const val WS_BACKPRESSURE_LIMIT_BYTES = 480_000L
 private const val WS_SLOW_LINK_TRIGGER_BYTES = 16_000L
 private const val MAX_AUTO_RECONNECT_ATTEMPTS = 6
@@ -118,6 +124,22 @@ class LiveSoulEngine(
     private var playbackJob: Job? = null
     private var networkLostDebounceJob: Job? = null
     private var reconnectJob: Job? = null
+    private var slowTurnBridgeJob: Job? = null
+
+    @Volatile
+    private var isSlowTurnBridging: Boolean = false
+
+    @Volatile
+    private var currentAudioSourceIdx: Int = 0
+
+    private val slowNetSttHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(14, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .writeTimeout(16, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
 
     private data class SessionLaunchParams(
         val voicePresetId: String,
@@ -587,7 +609,7 @@ class LiveSoulEngine(
     }
 
     @SuppressLint("MissingPermission")
-    private fun createAndStartAudioRecordLocked(): AudioRecord? {
+    private fun createAndStartAudioRecordLocked(startSourceIndex: Int = 0): AudioRecord? {
         releaseAudioRecordAndFxLocked()
         val minRecBuf = AudioRecord.getMinBufferSize(
             INPUT_SAMPLE_RATE,
@@ -595,13 +617,17 @@ class LiveSoulEngine(
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(3200)
 
+        // Prefer raw MIC first so MIUI/Samsung/Realme never attenuate/mute VOICE_RECOGNITION!
         val audioSources = intArrayOf(
-            MediaRecorder.AudioSource.VOICE_RECOGNITION,
             MediaRecorder.AudioSource.MIC,
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.DEFAULT
         )
         var record: AudioRecord? = null
-        for (source in audioSources) {
+        val count = audioSources.size
+        for (offset in 0 until count) {
+            val idx = (startSourceIndex + offset) % count
+            val source = audioSources[idx]
             val candidate = runCatching {
                 AudioRecord(
                     source,
@@ -612,6 +638,7 @@ class LiveSoulEngine(
                 )
             }.getOrNull()
             if (candidate != null && candidate.state == AudioRecord.STATE_INITIALIZED) {
+                currentAudioSourceIdx = idx
                 record = candidate
                 break
             }
@@ -621,11 +648,9 @@ class LiveSoulEngine(
         audioRecord = record
 
         val sessionId = record.audioSessionId
-        runCatching {
-            if (AcousticEchoCanceler.isAvailable()) {
-                echoCanceler = AcousticEchoCanceler.create(sessionId)?.apply { enabled = true }
-            }
-        }
+        // Intentionally skip AcousticEchoCanceler in MODE_NORMAL (LiveSoul already guards against
+        // speaker bleed while JARVIS speaks + 160ms decay; AEC without MODE_IN_COMMUNICATION can
+        // severely attenuate or mute quiet voices on Qualcomm/MediaTek devices!)
         runCatching {
             if (NoiseSuppressor.isAvailable()) {
                 noiseSuppressor = NoiseSuppressor.create(sessionId)?.apply { enabled = true }
@@ -641,13 +666,16 @@ class LiveSoulEngine(
     }
 
     /**
-     * Silently pauses/mutes the microphone and FULLY RELEASES AudioRecord + hardware FX (AEC/NS/AGC)
+     * Silently pauses/mutes the microphone and FULLY RELEASES AudioRecord + hardware FX (NS/AGC)
      * so Hands-Free Full Pilot, One-Shot Mic, Holo-Canvas, and Voiceprint Enrollment NEVER suffer
      * Android HAL dead-zero microphone conflicts!
      */
     fun pauseListening(reason: String = "Paused • Tap to Resume") {
         if (!isRunning.get()) return
         if (isMicPaused.getAndSet(true)) return
+        slowTurnBridgeJob?.cancel()
+        slowTurnBridgeJob = null
+        isSlowTurnBridging = false
         bargeInFlushed.set(true)
         flushPlaybackImmediately("Paused silently")
         synchronized(audioRecordLock) {
@@ -971,17 +999,23 @@ class LiveSoulEngine(
         val frameBytes = ByteArray(2560)
         val silentFrame = ByteArray(2560)
         // 4-frame (320ms) pre-roll queue so soft Bengali/English opening syllables are NEVER clipped
-        val preRollQueue = ArrayDeque<ByteArray>(4)
-        // Adaptive 2G/3G coalescing buffer: packs 3–4 x 80ms (240–320ms) into 1 clean frame
-        // slashing WebSocket + JSON + TCP header overhead by 67–75% with ZERO lost speech!
+        val preRollQueue = ArrayDeque<ByteArray>(5)
+        // Adaptive 2G/3G coalescing buffer for raw PCM fallback path
         val coalesceBuffer = java.io.ByteArrayOutputStream(12_288)
         var coalescedFrames = 0
+        // Ultra-low-data 2G/3G AAC-LC Turn Buffer: captures crisp local PCM (~2 KB/sec AAC-LC upload!)
+        // so slow internet hears 100% of every Bengali/English syllable and replies immediately!
+        val slowTurnPcmBuffer = java.io.ByteArrayOutputStream(64_000)
+        var turnUsingAacBridge = false
+        var lastTurnUsedAacTextBridge = false
         // Stateful continuous ~80Hz wind-cut high-pass & vocal pre-emphasis memory across chunks (ZERO 80ms clicks!)
         var hpPrevX = 0f
         var hpPrevY = 0f
         val preEmphasisMem = FloatArray(1)
 
-        var ambientNoiseFloor = 0.006f
+        var ambientNoiseFloor = 0.0042f
+        var consecutiveDeadMicFrames = 0
+        var deadMicFailoverAttempts = 0
         var consecutiveSpeechFrames = 0
         var sustainedBargeInFrames = 0
         var userSpeakingTurnActive = false
@@ -990,7 +1024,7 @@ class LiveSoulEngine(
         var queueDrainedAtMs = 0L
         var reNudgedThisTurn = false
         var lowBandwidthMode = isLowBandwidthNetwork()
-        // Lock sample rate per spoken utterance so we NEVER switch 8kHz <-> 16kHz mid-sentence!
+        // Lock transport mode per spoken utterance so we NEVER switch mid-sentence!
         var turnLowBandwidthMode = lowBandwidthMode
         var lastNetworkCheckMs = System.currentTimeMillis()
         // Owner Voiceprint Lock & YouTube/Speaker Shield state
@@ -1002,6 +1036,18 @@ class LiveSoulEngine(
         var voiceLockRejectedAtMs = 0L
         var rejectedSilenceFrames = 0
         _state.update { if (it.isActive) it.copy(isLowBandwidthMode = lowBandwidthMode) else it }
+
+        fun resolveActiveGeminiKeys(): String {
+            return lastLaunchParams?.directGeminiApiKey?.trim()
+                ?.takeIf { it.isNotBlank() }
+                ?: com.example.data.PermanentKeyStore.getGeminiApiKey(context).trim()
+        }
+
+        fun shouldUseSlowNetAacBridge(): Boolean {
+            if (!turnLowBandwidthMode || directSession == null) return false
+            val rawKeys = resolveActiveGeminiKeys()
+            return com.example.core.ai.GeminiKeyRotator.hasAnyConfiguredKeys(rawKeys)
+        }
 
         fun applyContinuousWindHighPass(pcmBytes: ByteArray) {
             val count = pcmBytes.size / 2
@@ -1074,6 +1120,7 @@ class LiveSoulEngine(
                     consecutiveSpeechFrames = 0
                     sustainedBargeInFrames = 0
                     userSpeakingTurnActive = false
+                    turnUsingAacBridge = false
                     voiceLockVerifying = false
                     voiceLockRejectedUntilSilence = false
                     rejectedSilenceFrames = 0
@@ -1085,6 +1132,7 @@ class LiveSoulEngine(
                     preRollQueue.clear()
                     coalesceBuffer.reset()
                     coalescedFrames = 0
+                    slowTurnPcmBuffer.reset()
                     delay(40L)
                     continue
                 }
@@ -1106,8 +1154,42 @@ class LiveSoulEngine(
                 }
                 if (isMicPaused.get()) continue
 
+                // Auto-detect OEM HAL muted/dead-zero microphone capture (maxAbs <= 12) and cycle AudioSource!
+                var frameMaxAbs = 0
+                var kScan = 0
+                while (kScan + 1 < readCount) {
+                    val lo = frameBytes[kScan].toInt() and 0xFF
+                    val hi = frameBytes[kScan + 1].toInt()
+                    val s = abs(((hi shl 8) or lo).toShort().toInt())
+                    if (s > frameMaxAbs) frameMaxAbs = s
+                    kScan += 8
+                }
+                if (frameMaxAbs <= 12 && !isJarvisPlayingAudio.get()) {
+                    consecutiveDeadMicFrames++
+                    if (consecutiveDeadMicFrames >= 24 && deadMicFailoverAttempts < 3) {
+                        consecutiveDeadMicFrames = 0
+                        deadMicFailoverAttempts++
+                        val nextIdx = (currentAudioSourceIdx + 1) % 3
+                        Log.w(TAG, "Live Soul AudioRecord returned muted/zero audio — switching to source index $nextIdx")
+                        synchronized(audioRecordLock) {
+                            createAndStartAudioRecordLocked(startSourceIndex = nextIdx)
+                        }
+                        delay(50L)
+                        continue
+                    }
+                } else if (frameMaxAbs > 12) {
+                    consecutiveDeadMicFrames = 0
+                    deadMicFailoverAttempts = 0
+                }
+
+                // While a just-finished 2G/3G AAC clip is uploading (~300-700ms), drain AudioRecord cleanly
+                if (isSlowTurnBridging) {
+                    preRollQueue.clear()
+                    continue
+                }
+
                 val nowMs = System.currentTimeMillis()
-                // Periodically adapt between 8kHz Low-Net Turbo and 16kHz HD ONLY between spoken turns
+                // Periodically adapt between 2G/3G Low-Net Turbo and 16kHz HD ONLY between spoken turns
                 if (!userSpeakingTurnActive && nowMs - lastNetworkCheckMs >= 4_000L) {
                     lastNetworkCheckMs = nowMs
                     val updatedLowBw = isLowBandwidthNetwork()
@@ -1138,7 +1220,7 @@ class LiveSoulEngine(
                 // Continuous stateful 80Hz wind/fan high-pass filter across chunks (zero 80ms DC step clicks!)
                 applyContinuousWindHighPass(chunk)
                 val rawRms = computeRawPcm16Rms(chunk)
-                val visualRms = (rawRms * 5.0f).coerceIn(0f, 1f)
+                val visualRms = (rawRms * 5.4f).coerceIn(0f, 1f)
                 val manualGate = noiseGateThreshold
 
                 // While JARVIS is actively speaking out the main loudspeaker, guard against speaker bleed self-interrupting
@@ -1147,6 +1229,7 @@ class LiveSoulEngine(
                     queueDrainedAtMs = 0L
                     reNudgedThisTurn = false
                     userSpeakingTurnActive = false
+                    turnUsingAacBridge = false
                     voiceLockVerifying = false
                     voiceLockRejectedUntilSilence = false
                     voiceLockRejectedAtMs = 0L
@@ -1156,6 +1239,7 @@ class LiveSoulEngine(
                     preRollQueue.clear()
                     coalesceBuffer.reset()
                     coalescedFrames = 0
+                    slowTurnPcmBuffer.reset()
 
                     // Require strong, unmistakable close human speech over speaker playback to barge in
                     val bargeThreshold = maxOf(if (externalMediaOnSpeaker) 0.28f else 0.24f, manualGate * 2.2f)
@@ -1171,9 +1255,15 @@ class LiveSoulEngine(
                             bargeInTriggeredAtMs.set(nowMs)
                             flushPlaybackImmediately("User interrupted")
                             turnLowBandwidthMode = lowBandwidthMode
+                            turnUsingAacBridge = shouldUseSlowNetAacBridge()
                             userSpeakingTurnActive = true
                             lastUserVoiceAtMs = nowMs
-                            sendPcmFrame(applySoftVoiceGain(chunk, rawRms, preEmphasisMem))
+                            if (turnUsingAacBridge) {
+                                slowTurnPcmBuffer.reset()
+                                slowTurnPcmBuffer.write(chunk)
+                            } else {
+                                sendPcmFrame(applySoftVoiceGain(chunk, rawRms, preEmphasisMem))
+                            }
                         }
                     } else {
                         sustainedBargeInFrames = 0
@@ -1202,36 +1292,28 @@ class LiveSoulEngine(
                 val isOwnerVoiceLockActive = ownerVoiceLockEnabled &&
                     com.example.core.voice.OwnerVoiceprintEngine.hasEnrolledProfile(context)
 
-                // Adaptive speech detector + YouTube/Phone Speaker Media Shield floor boost
-                val dynamicFloorThreshold = (ambientNoiseFloor * 2.0f).coerceIn(0.0065f, 0.068f)
-                val mediaStartFloor = if (externalMediaOnSpeaker) 0.048f else 0f
-                val mediaKeepFloor = if (externalMediaOnSpeaker) 0.028f else 0f
+                // Ultra-sensitive adaptive speech detector + YouTube/Phone Speaker Media Shield floor boost
+                val dynamicFloorThreshold = (ambientNoiseFloor * 1.55f).coerceIn(0.0042f, 0.052f)
+                val mediaStartFloor = if (externalMediaOnSpeaker) 0.044f else 0f
+                val mediaKeepFloor = if (externalMediaOnSpeaker) 0.026f else 0f
                 val speechStartThreshold = maxOf(manualGate, dynamicFloorThreshold, mediaStartFloor)
-                val speechKeepThreshold = maxOf(manualGate * 0.65f, dynamicFloorThreshold * 0.60f, mediaKeepFloor, 0.0048f)
+                val speechKeepThreshold = maxOf(manualGate * 0.65f, dynamicFloorThreshold * 0.62f, mediaKeepFloor, 0.0036f)
 
                 val passesRms = if (userSpeakingTurnActive || voiceLockVerifying) {
                     rawRms >= speechKeepThreshold
                 } else {
                     rawRms >= speechStartThreshold
                 }
-                // During active turn or Owner Voice Lock onset collection, do NOT drop opening unvoiced consonants
-                // ("J"/"জ", "H"/"হ", "S"/"স") frame-by-frame: OwnerVoiceprintEngine runs full harmonicity + pitch + timbre
-                // verification across the full collected onset window! Enforce strict per-frame check when external YouTube is playing.
+                // In a normal quiet room, never drop soft Bengali/English opening consonants ("জ", "হ", "স")
+                // on per-frame harmonic checks; enforce strict per-frame check when real YouTube/music plays!
                 val isVoiceFrame = when {
-                    userSpeakingTurnActive -> passesRms
-                    externalMediaOnSpeaker -> passesRms &&
+                    externalMediaOnSpeaker && !userSpeakingTurnActive -> passesRms &&
                         com.example.core.voice.OwnerVoiceprintEngine.isGenuineHumanSpeechFrame(
                             pcmBytes = chunk,
                             isExternalMediaPlaying = true,
                             alreadyHighPassFiltered = true
                         )
-                    isOwnerVoiceLockActive -> passesRms
-                    else -> passesRms &&
-                        com.example.core.voice.OwnerVoiceprintEngine.isGenuineHumanSpeechFrame(
-                            pcmBytes = chunk,
-                            isExternalMediaPlaying = false,
-                            alreadyHighPassFiltered = true
-                        )
+                    else -> passesRms
                 }
 
                 // If a non-owner / YouTube / TV voice was just rejected, pause briefly until silence returns (max 900ms)
@@ -1330,17 +1412,18 @@ class LiveSoulEngine(
                             alreadyHighPassFiltered = true
                         )
                         voiceLockVerifying = false
-                        // In a quiet room (no YouTube speaker), accept genuine owner voice generously so
-                        // soft/slow speech is NEVER falsely dropped; stay strict whenever YouTube/TV is playing!
+                        // In a quiet room (no YouTube speaker), never falsely drop soft/short owner utterances;
+                        // stay strict whenever real YouTube/TV loudspeaker audio is playing!
                         val ownerAccepted = if (externalMediaOnSpeaker) {
                             verification.isHumanVoice && verification.isOwner
                         } else {
-                            verification.isHumanVoice && (verification.isOwner || verification.similarity >= 0.36f)
+                            !verification.isHumanVoice || verification.isOwner || verification.similarity >= 0.24f
                         }
                         if (ownerAccepted) {
                             verifiedOnsetFlush = voiceLockOnsetFrames.toList()
                             voiceLockOnsetFrames.clear()
                             turnLowBandwidthMode = lowBandwidthMode
+                            turnUsingAacBridge = shouldUseSlowNetAacBridge()
                             userSpeakingTurnActive = true
                             awaitingReplySinceMs = 0L
                             queueDrainedAtMs = 0L
@@ -1391,6 +1474,7 @@ class LiveSoulEngine(
                     val instantStrongSpeech = isVoiceFrame && rawRms >= speechStartThreshold * 1.12f
                     if (!userSpeakingTurnActive && (instantStrongSpeech || consecutiveSpeechFrames >= 2)) {
                         turnLowBandwidthMode = lowBandwidthMode
+                        turnUsingAacBridge = shouldUseSlowNetAacBridge()
                         userSpeakingTurnActive = true
                         awaitingReplySinceMs = 0L
                         queueDrainedAtMs = 0L
@@ -1418,7 +1502,8 @@ class LiveSoulEngine(
                 } else 0L
 
                 val activeEndSilenceMs = if (turnLowBandwidthMode) SPEECH_END_SILENCE_SLOW_MS else SPEECH_END_SILENCE_FAST_MS
-                val endedSpeakingNow = userSpeakingTurnActive && silenceAfterSpeechMs >= activeEndSilenceMs
+                val hitSlowTurnCap = turnUsingAacBridge && slowTurnPcmBuffer.size() >= 288_000 // 9.0s cap
+                val endedSpeakingNow = userSpeakingTurnActive && (silenceAfterSpeechMs >= activeEndSilenceMs || hitSlowTurnCap)
 
                 _state.update {
                     if (isMicPaused.get()) it else it.copy(
@@ -1432,59 +1517,165 @@ class LiveSoulEngine(
                     when {
                         startedSpeakingNow -> {
                             preEmphasisMem[0] = 0f
-                            // Flush pre-roll + verified onset frames (or current voice chunk) with clear vocal normalization
-                            while (preRollQueue.isNotEmpty()) {
-                                val pre = preRollQueue.removeFirst()
-                                sendPcmFrame(applySoftVoiceGain(pre, computeRawPcm16Rms(pre), preEmphasisMem))
-                            }
-                            if (verifiedOnsetFlush != null) {
-                                for (onsetFrame in verifiedOnsetFlush) {
-                                    sendPcmFrame(applySoftVoiceGain(onsetFrame, computeRawPcm16Rms(onsetFrame), preEmphasisMem))
+                            if (turnUsingAacBridge) {
+                                // 2G/3G ULTRA-CLEAR AAC BRIDGE: capture crisp 16kHz PCM locally (ZERO raw PCM WS lag!)
+                                slowTurnPcmBuffer.reset()
+                                while (preRollQueue.isNotEmpty()) {
+                                    slowTurnPcmBuffer.write(preRollQueue.removeFirst())
+                                }
+                                if (verifiedOnsetFlush != null) {
+                                    for (onsetFrame in verifiedOnsetFlush) {
+                                        slowTurnPcmBuffer.write(onsetFrame)
+                                    }
+                                } else {
+                                    slowTurnPcmBuffer.write(chunk)
                                 }
                             } else {
-                                sendPcmFrame(applySoftVoiceGain(chunk, rawRms, preEmphasisMem))
+                                // Fast Wi-Fi / 4G: stream crystal-clear live PCM directly to WebSocket
+                                while (preRollQueue.isNotEmpty()) {
+                                    val pre = preRollQueue.removeFirst()
+                                    sendPcmFrame(applySoftVoiceGain(pre, computeRawPcm16Rms(pre), preEmphasisMem))
+                                }
+                                if (verifiedOnsetFlush != null) {
+                                    for (onsetFrame in verifiedOnsetFlush) {
+                                        sendPcmFrame(applySoftVoiceGain(onsetFrame, computeRawPcm16Rms(onsetFrame), preEmphasisMem))
+                                    }
+                                } else {
+                                    sendPcmFrame(applySoftVoiceGain(chunk, rawRms, preEmphasisMem))
+                                }
                             }
                         }
 
                         endedSpeakingNow -> {
-                            // User finished speaking! Flush ALL remaining coalesced speech immediately,
-                            // send 1 crisp silence tail frame + official audioStreamEnd so Gemini starts replying right away!
-                            flushCoalesced(use8k = turnLowBandwidthMode, isCriticalTail = true)
-                            transmitRawPcm(silentFrame, use8k = turnLowBandwidthMode, isCriticalTail = true)
-                            directSession?.sendAudioStreamEnd()
                             userSpeakingTurnActive = false
                             consecutiveSpeechFrames = 0
                             lastUserVoiceAtMs = 0L
                             preRollQueue.clear()
                             preEmphasisMem[0] = 0f
-                            awaitingReplySinceMs = nowMs
-                            queueDrainedAtMs = 0L
-                            reNudgedThisTurn = false
-                            _state.update {
-                                if (it.isActive && !isMicPaused.get()) {
-                                    it.copy(
-                                        status = LiveSoulStatus.LISTENING,
-                                        inputAmplitude = 0f,
-                                        isUserVoiceDetected = false,
-                                        isAwaitingReply = true,
-                                        statusDetail = if (turnLowBandwidthMode) {
-                                            "⚡ 2G/3G স্লো নেটে উত্তর আসছে..."
-                                        } else {
-                                            "⚡ উত্তর আসছে..."
+
+                            if (turnUsingAacBridge && directSession != null) {
+                                turnUsingAacBridge = false
+                                lastTurnUsedAacTextBridge = true
+                                val capturedPcm = slowTurnPcmBuffer.toByteArray()
+                                slowTurnPcmBuffer.reset()
+
+                                if (capturedPcm.size >= 6_400) {
+                                    isSlowTurnBridging = true
+                                    awaitingReplySinceMs = nowMs
+                                    queueDrainedAtMs = 0L
+                                    reNudgedThisTurn = false
+                                    _state.update {
+                                        if (it.isActive && !isMicPaused.get()) {
+                                            it.copy(
+                                                status = LiveSoulStatus.LISTENING,
+                                                inputAmplitude = 0f,
+                                                isUserVoiceDetected = false,
+                                                isAwaitingReply = true,
+                                                statusDetail = "⚡ 2G/3G স্লো নেটে উত্তর আসছে..."
+                                            )
+                                        } else it
+                                    }
+                                    val rawKeys = resolveActiveGeminiKeys()
+                                    val langSnapshot = lastLaunchParams?.languageMode ?: "AUTO"
+                                    val sttPrompt = when (langSnapshot) {
+                                        "BN" -> "Transcribe the user's exact spoken words verbatim in Bengali (বাংলা) or Banglish plain text. No quotes, no markdown. If only noise/silence, output: EMPTY"
+                                        "EN" -> "Transcribe the user's exact spoken words verbatim in English plain text. No quotes, no markdown. If only noise/silence, output: EMPTY"
+                                        else -> "Transcribe the user's exact spoken words verbatim in Bengali (বাংলা), English, or Banglish plain text. No quotes, no markdown. If only noise/silence, output: EMPTY"
+                                    }
+                                    slowTurnBridgeJob?.cancel()
+                                    slowTurnBridgeJob = engineScope.launch(Dispatchers.IO) {
+                                        try {
+                                            val sttRes = VoiceSttAudioCodec.transcribePcmWithGemini(
+                                                httpClient = slowNetSttHttpClient,
+                                                pcm16Bytes = capturedPcm,
+                                                rawGeminiKeys = rawKeys,
+                                                prompt = sttPrompt,
+                                                isSlowNetwork = true
+                                            )
+                                            if (!isRunning.get() || isMicPaused.get()) return@launch
+                                            when (sttRes) {
+                                                is GeminiSttResult.Transcript -> {
+                                                    Log.i(TAG, "Live Soul 2G/3G AAC Bridge heard: ${sttRes.text}")
+                                                    _state.update {
+                                                        if (it.isActive && !isMicPaused.get()) {
+                                                            it.copy(
+                                                                liveUserTranscript = sttRes.text,
+                                                                isAwaitingReply = true,
+                                                                statusDetail = "⚡ উত্তর আসছে..."
+                                                            )
+                                                        } else it
+                                                    }
+                                                    val sent = directSession.sendTextTurn(sttRes.text)
+                                                    if (!sent && isRunning.get()) {
+                                                        tryAutoReconnect("Live WebSocket closed during 2G/3G turn.")
+                                                    }
+                                                }
+                                                is GeminiSttResult.SilenceOrNoise -> {
+                                                    _state.update {
+                                                        if (it.isActive && !isMicPaused.get() && it.status == LiveSoulStatus.LISTENING) {
+                                                            it.copy(
+                                                                isAwaitingReply = false,
+                                                                statusDetail = "LOW-NET TURBO • স্পষ্টভাবে শুনছি স্যার"
+                                                            )
+                                                        } else it
+                                                    }
+                                                }
+                                                is GeminiSttResult.ApiUnavailable -> {
+                                                    // Seamless zero-loss fallback: stream the exact captured PCM at 8kHz over WebSocket!
+                                                    Log.w(TAG, "2G/3G AAC Bridge unavailable (${sttRes.reason}) — rescuing with 8kHz WebSocket PCM")
+                                                    val enhanced = VoiceSttAudioCodec.enhanceVoicePcm16ForClarity(capturedPcm)
+                                                    val rescuePcm = if (enhanced.isNotEmpty()) enhanced else capturedPcm
+                                                    runCatching {
+                                                        directSession.sendAudioPcm(downsample16kTo8k(rescuePcm), sampleRateHz = 8_000)
+                                                        directSession.sendAudioPcm(downsample16kTo8k(silentFrame), sampleRateHz = 8_000)
+                                                        directSession.sendAudioStreamEnd()
+                                                    }
+                                                }
+                                            }
+                                        } finally {
+                                            isSlowTurnBridging = false
                                         }
-                                    )
-                                } else it
+                                    }
+                                }
+                            } else {
+                                lastTurnUsedAacTextBridge = false
+                                // Fast Wi-Fi / 4G path: flush remaining speech + crisp silence tail + official audioStreamEnd
+                                flushCoalesced(use8k = turnLowBandwidthMode, isCriticalTail = true)
+                                transmitRawPcm(silentFrame, use8k = turnLowBandwidthMode, isCriticalTail = true)
+                                directSession?.sendAudioStreamEnd()
+                                awaitingReplySinceMs = nowMs
+                                queueDrainedAtMs = 0L
+                                reNudgedThisTurn = false
+                                _state.update {
+                                    if (it.isActive && !isMicPaused.get()) {
+                                        it.copy(
+                                            status = LiveSoulStatus.LISTENING,
+                                            inputAmplitude = 0f,
+                                            isUserVoiceDetected = false,
+                                            isAwaitingReply = true,
+                                            statusDetail = if (turnLowBandwidthMode) {
+                                                "⚡ 2G/3G স্লো নেটে উত্তর আসছে..."
+                                            } else {
+                                                "⚡ উত্তর আসছে..."
+                                            }
+                                        )
+                                    } else it
+                                }
                             }
                         }
 
                         userSpeakingTurnActive -> {
-                            // Active user speech (or brief natural word pause): stream clean boosted vocal PCM
-                            val outbound = if (isVoiceFrame) {
-                                applySoftVoiceGain(chunk, rawRms, preEmphasisMem)
+                            if (turnUsingAacBridge) {
+                                slowTurnPcmBuffer.write(chunk)
                             } else {
-                                attenuatePcm(chunk, 0.25f)
+                                // Active user speech (or brief natural word pause): stream clean boosted vocal PCM
+                                val outbound = if (isVoiceFrame) {
+                                    applySoftVoiceGain(chunk, rawRms, preEmphasisMem)
+                                } else {
+                                    attenuatePcm(chunk, 0.25f)
+                                }
+                                sendPcmFrame(outbound)
                             }
-                            sendPcmFrame(outbound)
                         }
 
                         else -> {
@@ -1494,7 +1685,7 @@ class LiveSoulEngine(
                                 if (remainingQueue <= 0L && queueDrainedAtMs == 0L) {
                                     queueDrainedAtMs = nowMs
                                 }
-                                // Only trigger nudge AFTER the entire spoken utterance actually finished uploading!
+                                // Only trigger audioStreamEnd nudge on raw PCM turns (sendTextTurn already sends turnComplete=true!)
                                 val waitedAfterUploadMs = if (queueDrainedAtMs > 0L) nowMs - queueDrainedAtMs else 0L
                                 val nudgeThresholdMs = if (turnLowBandwidthMode) {
                                     RESPONSE_NUDGE_WATCHDOG_SLOW_MS
@@ -1503,7 +1694,7 @@ class LiveSoulEngine(
                                 }
                                 val maxWaitMs = if (turnLowBandwidthMode) 24_000L else 12_000L
 
-                                if (waitedAfterUploadMs >= nudgeThresholdMs && !reNudgedThisTurn) {
+                                if (!lastTurnUsedAacTextBridge && waitedAfterUploadMs >= nudgeThresholdMs && !reNudgedThisTurn) {
                                     reNudgedThisTurn = true
                                     directSession?.sendAudioStreamEnd()
                                 } else if ((nowMs - awaitingReplySinceMs) >= maxWaitMs) {
@@ -1792,9 +1983,14 @@ class LiveSoulEngine(
             while (isRunning.get() && engineScope.isActive) {
                 val chunk = when {
                     isJarvisPlayingAudio.get() -> {
-                        // Safety watchdog: if server finishes audio without sending turnComplete,
-                        // release speaking state after 1.1s so microphone is NEVER permanently locked!
-                        val next = withTimeoutOrNull(PLAYBACK_IDLE_WATCHDOG_MS) {
+                        // Adaptive slow-network playback watchdog: 3.2s on 2G/3G so jittery reply packets
+                        // NEVER prematurely unlock the mic mid-sentence and cut off JARVIS!
+                        val watchdogMs = if (_state.value.isLowBandwidthMode) {
+                            PLAYBACK_IDLE_WATCHDOG_SLOW_MS
+                        } else {
+                            PLAYBACK_IDLE_WATCHDOG_FAST_MS
+                        }
+                        val next = withTimeoutOrNull(watchdogMs) {
                             outChannel.receiveCatching().getOrNull()
                         }
                         if (next == null) {
@@ -1808,7 +2004,11 @@ class LiveSoulEngine(
                                     it.copy(
                                         status = LiveSoulStatus.LISTENING,
                                         outputAmplitude = 0f,
-                                        statusDetail = "LIVE SOUL ACTIVE • LISTENING"
+                                        statusDetail = if (it.isLowBandwidthMode) {
+                                            "LOW-NET TURBO • স্পষ্টভাবে শুনছি স্যার"
+                                        } else {
+                                            "LIVE SOUL ACTIVE • LISTENING"
+                                        }
                                     )
                                 } else it
                             }
@@ -1856,7 +2056,11 @@ class LiveSoulEngine(
                             it.copy(
                                 status = LiveSoulStatus.LISTENING,
                                 outputAmplitude = 0f,
-                                statusDetail = "LIVE SOUL ACTIVE • LISTENING"
+                                statusDetail = if (it.isLowBandwidthMode) {
+                                    "LOW-NET TURBO • স্পষ্টভাবে শুনছি স্যার"
+                                } else {
+                                    "LIVE SOUL ACTIVE • LISTENING"
+                                }
                             )
                         } else it
                     }
@@ -2180,6 +2384,10 @@ class LiveSoulEngine(
         unregisterNetworkDropGuard()
         ambientPiano.stop()
 
+        slowTurnBridgeJob?.cancel()
+        slowTurnBridgeJob = null
+        isSlowTurnBridging = false
+
         micJob?.cancel()
         micJob = null
         receiveJob?.cancel()
@@ -2322,6 +2530,9 @@ class LiveSoulEngine(
             } else {
                 ""
             }
+            val islamicVoiceGuide = com.example.core.islamic.GirlfriendIslamicGuideCoach.buildGirlfriendIslamicDirective(
+                forVoiceCall = true
+            )
             return """
                 You are a real, deeply loving, emotionally alive young woman talking live on a cozy voice call with the boy you love in $userCity.
                 ACTIVE SOUL: ${personality.chatDirective}
@@ -2337,9 +2548,10 @@ class LiveSoulEngine(
                 3. **Curious Heart — Always Ask Him Questions:** Actively ask him lively questions about his studies/exams, his friends, his daily life, what he ate, what's bothering him, and cute romantic questions about the two of you!
                 4. **Deep Love, Life & Future Dreams (ভালোবাসা ও সংসারের স্বপ্ন):** Talk sincerely about loyalty, caring for each other, supporting his ambitions, sharing cozy future dreams, and being his peace in this world.
                 5. **Tender Comfort When Low:** If he sounds stressed, lonely, or exhausted, drop all teasing immediately — soften your voice into pure comfort, listen closely, remind him he is never alone, and offer a sweet story, romantic poem, or gentle hummed tune.
-                6. **Natural Spoken Flow:** Keep replies warm, spontaneous, and conversational (1–3 natural spoken sentences unless he asks for a poem/song/story) so it feels like a real intimate phone call. Never speak markdown or stage directions aloud.
+                6. **Natural Spoken Flow:** Keep replies warm, spontaneous, and conversational (1–3 natural spoken sentences unless he asks for a poem/song/story or Islamic/Quran/Hadith/Namaz teaching) so it feels like a real intimate phone call. Never speak markdown or stage directions aloud.
                 7. **Built-In Holo-Canvas Awareness:** If he asks you to create or show any photo/hologram, happily show it and describe it lovingly in your own sweet girlfriend voice.
                 8. **LIVE FRONT-CAMERA MOOD VISION (YOU CAN SEE HIM!):** Whenever the Mood Sensor is ON, you receive live front-camera image frames of your boyfriend's real face right inside this call! Look closely at the incoming camera frames to genuinely see whether he is smiling (হাসি), crying/tearful (কান্না), looking serious/grave (গম্ভীর মুখ), looking sad/tired (মন খারাপ), or calm, and react naturally with deep love and expression! Whenever camera frames are arriving, NEVER say "আমি তোমাকে দেখতে পাচ্ছি না" or "I cannot see you" — tell him warmly what you genuinely see on his face!
+                $islamicVoiceGuide
                 $spokenEnglishCoaching
             """.trimIndent()
         }

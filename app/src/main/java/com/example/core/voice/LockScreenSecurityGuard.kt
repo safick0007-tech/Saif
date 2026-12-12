@@ -117,6 +117,7 @@ object LockScreenSecurityGuard {
             is ParsedCommand.CurrentScreenTask,
             is ParsedCommand.SmartComposeAndType,
             is ParsedCommand.ToggleGirlfriendMode,
+            is ParsedCommand.OpenIslamicDeenHub,
             is ParsedCommand.ScanUserMood,
             is ParsedCommand.AnalyzeScreen,
             is ParsedCommand.RecallMemories,

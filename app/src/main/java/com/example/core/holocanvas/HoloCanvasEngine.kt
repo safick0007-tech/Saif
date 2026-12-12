@@ -68,10 +68,14 @@ class HoloCanvasEngine {
             val lower = rawText.trim().lowercase()
             if (lower.isBlank()) return false
             val wakePhrases = listOf(
-                "hey jarvis", "hello jarvis", "hi jarvis", "jarvis",
-                "হে জার্ভিস", "হে জারভিস", "হে জার্জিস", "হে সার্ভিস",
-                "হ্যালো জার্ভিস", "হ্যালো জারভিস", "হ্যালো জার্জিস",
-                "হাই জার্ভিস", "জার্ভিস", "জারভিস", "জার্জিস"
+                "hey jarvis", "hay jarvis", "hello jarvis", "hi jarvis", "ok jarvis",
+                "jarvis", "jarvish", "jarbis", "jarpis", "jarves", "jarvez", "charvis", "zarvis",
+                "হে জার্ভিস", "হে জারভিস", "হে জারবিস", "হে জারপিস", "হে জার্জিস", "হে সার্ভিস",
+                "হে যার বীজ", "হে যার বিজ", "হে যারভিস", "হেই জার্ভিস", "হেই জারভিস", "হেই জারবিস",
+                "হ্যালো জার্ভিস", "হ্যালো জারভিস", "হ্যালো জারবিস", "হ্যালো জার্জিস",
+                "হাই জার্ভিস", "হাই জারভিস", "ওহে জার্ভিস", "ওহে জারভিস",
+                "জার্ভিস", "জারভিস", "জারবিস", "জারপিস", "জার্জিস", "জার্ভিশ", "জারভিশ",
+                "যার বীজ", "যার বিজ", "যারভিস", "জার্বেস", "জারভেস", "জার্ভেস"
             )
             return wakePhrases.any { lower.contains(it) }
         }
@@ -80,10 +84,12 @@ class HoloCanvasEngine {
             return rawText
                 .replace(
                     Regex(
-                        "(?i)\\b(hey\\s+jarvis|hello\\s+jarvis|hi\\s+jarvis|jarvis)\\b|হে\\s*জার্ভিস|হে\\s*জারভিস|হে\\s*জার্জিস|হে\\s*সার্ভিস|হ্যালো\\s*জার্ভিস|হ্যালো\\s*জারভিস|হ্যালো\\s*জার্জিস|হাই\\s*জার্ভিস|জার্ভিস|জারভিস|জার্জিস"
+                        "(?i)\\b((?:hey|hay|hi|hello|ok|okay)\\s+)?(?:jarvis|jarvish|jarbis|jarpis|jarves|jarvez|charvis|zarvis)\\b|" +
+                            "(?:হে|হেই|হ্যালো|হাই|ওহে|ওই)?\\s*(?:জার্ভিস|জারভিস|জারবিস|জারপিস|জার্জিস|জার্ভিশ|জারভিশ|জার্বেস|জারভেস|জার্ভেস|যার\\s*বীজ|যার\\s*বিজ|যারভিস|সার্ভিস)"
                     ),
                     ""
                 )
+                .replace(Regex("\\s+"), " ")
                 .trim(' ', ',', '.', '!', '?', '।', ':', '-')
         }
 

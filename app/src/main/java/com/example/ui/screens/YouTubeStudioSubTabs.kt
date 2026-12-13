@@ -65,6 +65,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.core.ytstudio.PeakPublishSlot
 import com.example.core.ytstudio.StudioVideoFormat
+import com.example.core.ytstudio.VideoViralRemakePack
 import com.example.data.YouTubeScheduledUploadEntity
 import com.example.ui.components.HudGlassCard
 import com.example.ui.theme.ArcCyan
@@ -94,6 +95,8 @@ internal fun VideoCriticTabContent(
     onVideoPicked: (Uri) -> Unit,
     onUpdateGoalNote: (String) -> Unit,
     onAnalyzeVideo: () -> Unit,
+    onGenerateViralRemake: () -> Unit,
+    onOpenRemakeInBlueprint: (VideoViralRemakePack) -> Unit,
     onTransferToScheduler: () -> Unit,
     onSpeakText: (String) -> Unit
 ) {
@@ -114,14 +117,14 @@ internal fun VideoCriticTabContent(
             HudGlassCard(modifier = Modifier.fillMaxWidth()) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "🎥 AI ভিডিও রিভিউয়ার (ভুল-ঠিক ও ভিউ গাইডলাইন)",
+                        text = "🎥 AI ভিডিও রিভিউ ও ভাইরাল প্রম্পট মেকার",
                         style = MaterialTheme.typography.titleSmall.copy(
                             color = HudTextPrimary,
                             fontWeight = FontWeight.Bold
                         )
                     )
                     Text(
-                        text = "আপনার বানানো ভিডিও গ্যালারি থেকে সিলেক্ট করুন—Jarvis ভিডিওর দৃশ্য, প্রথম ৩ সেকেন্ডের হুক, লাইটিং ও পেসিং চেক করে কোথায় ভুল হচ্ছে তা বাংলায় বলে দেবে।",
+                        text = "যেকোনো ভিডিও গ্যালারি থেকে সিলেক্ট করুন—Jarvis ১০০%-এর মধ্যে স্কোর ও ভুল-সংশোধন দেখাবে এবং আরও বেশি ভিউ পেতে নতুন সাজানো স্ক্রিপ্ট ও AI ভিডিও প্রম্পট তৈরি করে দেবে।",
                         style = MaterialTheme.typography.bodySmall.copy(
                             color = HudTextSecondary,
                             fontSize = 11.5.sp
@@ -191,6 +194,47 @@ internal fun VideoCriticTabContent(
                             Text("ভিডিও চেক করে ভুল-ঠিক ও গাইডলাইন দিন", fontWeight = FontWeight.Bold)
                         }
                     }
+
+                    if (uiState.pickedVideoUri.isNotBlank() && report == null) {
+                        OutlinedButton(
+                            onClick = onGenerateViralRemake,
+                            enabled = !uiState.isReviewingVideo && !uiState.isGeneratingVideoRemake,
+                            border = BorderStroke(1.dp, JarvisGold),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("yt_critic_direct_remake_button")
+                        ) {
+                            if (uiState.isGeneratingVideoRemake) {
+                                CircularProgressIndicator(
+                                    color = JarvisGold,
+                                    strokeWidth = 2.2.dp,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = "ভিডিও যাচাই ও নতুন প্রম্পট সাজানো হচ্ছে...",
+                                    color = JarvisGold,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Default.RocketLaunch,
+                                    contentDescription = null,
+                                    tint = JarvisGold,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = "সরাসরি ভিডিও যাচাই + নতুন ভাইরাল প্রম্পট বানান",
+                                    color = JarvisGold,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -257,6 +301,26 @@ internal fun VideoCriticTabContent(
                             }
                         }
                     }
+                }
+            }
+
+            item(key = "critic_viral_remake_cta") {
+                ViralRemakeCtaCard(
+                    report = report,
+                    isGenerating = uiState.isGeneratingVideoRemake,
+                    hasRemakeReady = uiState.activeVideoRemake != null,
+                    onGenerateRemake = onGenerateViralRemake
+                )
+            }
+
+            val remakePack = uiState.activeVideoRemake
+            if (remakePack != null) {
+                item(key = "critic_viral_remake_result") {
+                    VideoViralRemakeResultSection(
+                        remake = remakePack,
+                        onOpenInBlueprintTab = onOpenRemakeInBlueprint,
+                        onSpeakText = onSpeakText
+                    )
                 }
             }
 

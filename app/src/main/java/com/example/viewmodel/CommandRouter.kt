@@ -73,6 +73,10 @@ sealed interface ParsedCommand {
         val tab: com.example.core.islamic.IslamicHubTab,
         val rawInput: String
     ) : ParsedCommand
+    data class OpenNewsSportsHub(
+        val tab: com.example.core.news.NewsSportsHubTab,
+        val rawInput: String
+    ) : ParsedCommand
     data class ScanUserMood(val rawInput: String) : ParsedCommand
     data class OpenYouTubeStudio(
         val subTab: com.example.core.ytstudio.StudioSubTab,
@@ -295,6 +299,15 @@ object CommandRouter {
         if (islamicHubTab != null) {
             return ParsedCommand.OpenIslamicDeenHub(
                 tab = islamicHubTab,
+                rawInput = text
+            )
+        }
+
+        // 0e-3. Live News & Sports Hub inside Girlfriend Mode ("দেশের খবর দেখাও" / "বিদেশের নিউজ খোলো" / "লাইভ ক্রিকেট স্কোর দেখাও" / "খেলাধুলার খবর দেখাও")
+        val newsSportsTab = com.example.core.news.GirlfriendNewsSportsCoach.detectHubOpenTab(text)
+        if (newsSportsTab != null) {
+            return ParsedCommand.OpenNewsSportsHub(
+                tab = newsSportsTab,
                 rawInput = text
             )
         }

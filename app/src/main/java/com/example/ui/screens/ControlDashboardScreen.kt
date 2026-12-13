@@ -135,6 +135,7 @@ fun ControlDashboardScreen(
     onScanMoodNow: () -> Unit = {},
     onToggleGirlfriendMode: (Boolean) -> Unit = {},
     onOpenIslamicHub: (com.example.core.islamic.IslamicHubTab) -> Unit = {},
+    onOpenNewsSportsHub: (com.example.core.news.NewsSportsHubTab) -> Unit = {},
     onToggleNotificationReader: (Boolean) -> Unit,
     onOpenNotificationAccessSettings: () -> Unit,
     onOpenDndPolicySettings: () -> Unit,
@@ -202,7 +203,8 @@ fun ControlDashboardScreen(
                 settings = settings,
                 onToggleGirlfriendMode = onToggleGirlfriendMode,
                 onUpdateSettings = onUpdateSettings,
-                onOpenIslamicHub = onOpenIslamicHub
+                onOpenIslamicHub = onOpenIslamicHub,
+                onOpenNewsSportsHub = onOpenNewsSportsHub
             )
         }
 
@@ -685,7 +687,7 @@ fun ControlDashboardScreen(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Default.RecordVoiceOver, contentDescription = null, tint = JarvisGold, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("VOICE, WAKE WORD & LANGUAGE", style = MaterialTheme.typography.labelLarge.copy(color = JarvisGoldBright))
+                    Text("VOICE & LANGUAGE", style = MaterialTheme.typography.labelLarge.copy(color = JarvisGoldBright))
                 }
                 Spacer(Modifier.height(8.dp))
 
@@ -701,24 +703,6 @@ fun ControlDashboardScreen(
                                 selectedLabelColor = ArcCyanBright
                             )
                         )
-                    }
-                }
-
-                Spacer(Modifier.height(8.dp))
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = wakeWordInput,
-                        onValueChange = { wakeWordInput = it },
-                        label = { Text("Wake Word Phrase") },
-                        singleLine = true,
-                        colors = hudTextFieldColors(),
-                        modifier = Modifier.weight(1f)
-                    )
-                    Button(
-                        onClick = { onUpdateSettings { it.copy(wakeWord = wakeWordInput) } },
-                        colors = ButtonDefaults.buttonColors(containerColor = ArcCyan, contentColor = HudDeepSpace)
-                    ) {
-                        Text("Save", fontWeight = FontWeight.Bold)
                     }
                 }
 

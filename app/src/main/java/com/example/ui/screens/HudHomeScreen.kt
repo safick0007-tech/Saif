@@ -181,6 +181,7 @@ fun HudHomeScreen(
     onDetachMoodPreview: () -> Unit = {},
     onToggleGirlfriendMode: (Boolean) -> Unit = {},
     onOpenIslamicHub: (com.example.core.islamic.IslamicHubTab) -> Unit = {},
+    onOpenNewsSportsHub: (com.example.core.news.NewsSportsHubTab) -> Unit = {},
     onStartLiveSoul: () -> Unit,
     onStopLiveSoul: () -> Unit,
     onToggleLiveSoulPiano: (Boolean) -> Unit,
@@ -495,6 +496,26 @@ fun HudHomeScreen(
                         contentPadding = PaddingValues(horizontal = 16.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        items(com.example.core.news.NewsSportsHubTab.entries) { newsTab ->
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = Color(0xFF280C1B),
+                                border = BorderStroke(1.dp, Color(0xFFFF5C8A).copy(alpha = 0.78f)),
+                                modifier = Modifier
+                                    .clickable { onOpenNewsSportsHub(newsTab) }
+                                    .testTag("hud_news_${newsTab.name.lowercase()}_chip")
+                            ) {
+                                Text(
+                                    text = newsTab.titleBn,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        color = Color(0xFFFFE082),
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 11.sp
+                                    ),
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                                )
+                            }
+                        }
                         items(com.example.core.islamic.IslamicHubTab.entries) { islamicTab ->
                             Surface(
                                 shape = RoundedCornerShape(18.dp),

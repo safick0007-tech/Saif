@@ -344,6 +344,182 @@ class YouTubeViralStudioEngine(
         )
     }
 
+    /**
+     * Takes ANY analyzed video (frames + mistakes + improvement steps + format) and re-engineers
+     * it into a high-viral remake pack: projected view boost, rewritten Bengali script,
+     * master English AI video prompt & shot-by-shot prompts for Veo / Sora / Kling / Runway / Pika.
+     */
+    suspend fun generateViralRemakeFromVideo(
+        report: VideoCriticReport,
+        userGoalNote: String = "",
+        settings: AssistantSettings? = null
+    ): VideoViralRemakePack = withContext(Dispatchers.IO) {
+        val aspectText = if (report.isVerticalShorts) {
+            "Vertical 9:16 YouTube Shorts (fast-paced, 30-50 seconds, mobile-first safe zones)"
+        } else {
+            "Horizontal 16:9 YouTube Widescreen Video (cinematic storytelling, high retention)"
+        }
+        val targetScore = (report.overallScore + 22).coerceIn(88, 97)
+        val mistakesText = report.mistakesWithTimestamps.joinToString("\n- ", prefix = "- ")
+            .ifBlank { "- Weak opening 3-second hook and flat visual pacing" }
+        val goodText = report.whatIsGood.joinToString("\n- ", prefix = "- ")
+            .ifBlank { "- Core subject has strong audience curiosity potential" }
+        val fixesText = report.improvementSteps.joinToString("\n- ", prefix = "- ")
+            .ifBlank { "- Add strong pattern-interrupt hook, cinematic lighting, and tighter scene transitions" }
+
+        val prompt = """
+            You are JARVIS, an elite YouTube Viral Video Director, Retention Scriptwriter, and AI Video Prompt Engineer (for Veo 3, Sora, Kling, Runway Gen-3, Pika, Hailuo, CapCut AI).
+            
+            The creator uploaded their existing video and wants to REMAKE it from scratch using an external AI video generator so it gets MUCH MORE VIEWS and higher retention than the original!
+            
+            ORIGINAL VIDEO ANALYSIS:
+            - File Name: "${report.videoName}"
+            - Duration: ${report.durationSec} seconds
+            - Format: $aspectText
+            - Current Viral Score: ${report.overallScore}/100 (Hook: ${report.hookScore}%, Visual: ${report.visualScore}%, Pacing: ${report.pacingScore}%)
+            - Creator Goal / Note: "${userGoalNote.ifBlank { "Recreate this exact video concept in a much more viral, high-view version" }}"
+            - What worked well in original:
+            $goodText
+            - Mistakes hurting views in original:
+            $mistakesText
+            - Recommended fixes:
+            $fixesText
+            ${if (report.sampledFrames.isNotEmpty()) "- Attached ${report.sampledFrames.size} actual keyframes from the user's video — preserve the core topic/subject/story the user was trying to show, while upgrading visuals, hook, pacing, lighting, and storytelling to 10/10 viral quality!" else ""}
+            
+            Produce a complete, ready-to-use VIRAL REMAKE PROMPT & SCRIPT PACK.
+            Return ONLY valid JSON with these exact keys:
+            {
+              "projectedViralScore": $targetScore,
+              "estimatedViewBoostBn": "Short realistic Bengali boost estimate, e.g. '৩x – ৭x বেশি ভিউ ও ওয়াচ-টাইম সম্ভাবনা'",
+              "whyMoreViewsBn": "2-3 clear Bengali sentences explaining specifically how this upgraded version fixes the original video's mistakes to skyrocket CTR, watch time, and shares",
+              "videoConceptTitleBn": "Upgraded viral Bengali title/concept for the remade video",
+              "viralHook3SecBn": "Ultra-strong spoken + on-screen 0:00-0:03 Bengali opening hook that stops viewers from scrolling",
+              "fullRemakeScriptBn": "Complete rewritten Bengali voiceover/narration script with exact timestamps like [0:00-0:03], [0:03-0:12], [0:12-0:28], [0:28-0:42] fixing every flaw from the original video and ending with a natural loop/subscribe CTA",
+              "masterAiVideoPrompt": "One comprehensive, ultra-detailed English prompt (including aspect ratio ${if (report.isVerticalShorts) "9:16 vertical" else "16:9 widescreen"}, cinematic camera work, dramatic lighting, visual style, pacing, subject consistency, 4K) ready to paste directly into Veo 3 / Sora / Kling / Runway / Pika to generate the upgraded viral video",
+              "sceneByScenePrompts": [
+                "Scene 1 (0:00-0:03 Hook): Detailed English AI video prompt for opening pattern-interrupt shot with camera movement, lighting, ${if (report.isVerticalShorts) "9:16 vertical" else "16:9"} framing",
+                "Scene 2 (0:03-0:12 Build-up): Detailed English AI video prompt continuing the story with dynamic motion and crisp focus",
+                "Scene 3 (0:12-0:25 Peak/Twist): Detailed English AI video prompt showing the main emotional/visual climax",
+                "Scene 4 (0:25-End Payoff & Loop): Detailed English AI video prompt for memorable finale with clean safe zone for Bengali text/CTA"
+              ],
+              "thumbnailPrompt": "Ultra-high-CTR English AI image prompt for the remade video's thumbnail with dramatic contrast, expressive focal subject, clean space for 2-3 bold Bengali words",
+              "bgmAndEditingTipsBn": "Practical Bengali tips on BGM mood/tempo, sound effects (whoosh/riser), subtitle font/color placement, and cut speed every 2-3 seconds",
+              "upgradedTitles": [
+                "Upgraded High-CTR Viral Bengali Title 1 (under 65 chars)",
+                "Curiosity-Gap Bengali Title 2",
+                "Search-Friendly Bengali + English Title 3"
+              ],
+              "seoDescription": "Upgraded SEO Bengali description ready to paste on YouTube with keywords and CTA",
+              "tags": ["tag1", "tag2", "tag3", "tag4", "tag5", "tag6", "tag7", "tag8"],
+              "voiceSummaryBn": "Warm 2-3 sentence spoken Bengali summary addressing the user as স্যার explaining the score jump from ${report.overallScore}% to the new target and confirming the new script & AI prompts are ready to copy"
+            }
+        """.trimIndent()
+
+        val parsed = runCatching {
+            val raw = aiEngine.runCreatorStudioJsonPrompt(
+                prompt = prompt,
+                bitmaps = report.sampledFrames,
+                settings = settings,
+                temperature = 0.6f,
+                timeoutMs = 60_000L
+            )
+            val json = extractJsonObject(raw)
+            val projected = json.optInt("projectedViralScore", targetScore)
+                .coerceIn((report.overallScore + 8).coerceAtMost(98), 99)
+            VideoViralRemakePack(
+                sourceVideoName = report.videoName,
+                isVerticalShorts = report.isVerticalShorts,
+                originalScore = report.overallScore,
+                projectedViralScore = projected,
+                estimatedViewBoostBn = json.optString(
+                    "estimatedViewBoostBn",
+                    "৩x – ৬x বেশি ভিউ ও রিটেনশন সম্ভাবনা"
+                ).ifBlank { "৩x – ৬x বেশি ভিউ ও রিটেনশন সম্ভাবনা" },
+                whyMoreViewsBn = json.optString("whyMoreViewsBn", ""),
+                videoConceptTitleBn = json.optString(
+                    "videoConceptTitleBn",
+                    report.suggestedTitles.firstOrNull().orEmpty().ifBlank { report.videoName }
+                ),
+                viralHook3SecBn = json.optString("viralHook3SecBn", ""),
+                fullRemakeScriptBn = json.optString("fullRemakeScriptBn", ""),
+                masterAiVideoPrompt = json.optString("masterAiVideoPrompt", ""),
+                sceneByScenePrompts = json.optJSONArray("sceneByScenePrompts").toStringList(),
+                thumbnailPrompt = json.optString("thumbnailPrompt", ""),
+                bgmAndEditingTipsBn = json.optString("bgmAndEditingTipsBn", ""),
+                upgradedTitles = json.optJSONArray("upgradedTitles").toStringList()
+                    .ifEmpty { report.suggestedTitles },
+                seoDescription = json.optString("seoDescription", report.seoDescription)
+                    .ifBlank { report.seoDescription },
+                tags = json.optJSONArray("tags").toStringList().ifEmpty { report.tags },
+                voiceSummaryBn = json.optString("voiceSummaryBn", "")
+            )
+        }.onFailure { err ->
+            Log.w(TAG, "Viral Remake AI fallback triggered: ${err.message}")
+        }.getOrNull()
+
+        if (parsed != null &&
+            parsed.masterAiVideoPrompt.isNotBlank() &&
+            parsed.fullRemakeScriptBn.isNotBlank()
+        ) {
+            return@withContext parsed
+        }
+
+        buildFallbackRemakePack(report, userGoalNote, targetScore)
+    }
+
+    private fun buildFallbackRemakePack(
+        report: VideoCriticReport,
+        userGoalNote: String,
+        targetScore: Int
+    ): VideoViralRemakePack {
+        val ratio = if (report.isVerticalShorts) "9:16 vertical YouTube Shorts" else "16:9 widescreen cinematic YouTube video"
+        val topicBase = userGoalNote.trim()
+            .ifBlank { report.suggestedTitles.firstOrNull().orEmpty() }
+            .ifBlank { report.videoName.substringBeforeLast('.') }
+        val mainFix = report.improvementSteps.firstOrNull()
+            ?: "প্রথম ৩ সেকেন্ডে শক্তিশালী ভিজ্যুয়াল হুক ও দ্রুত দৃশ্য পরিবর্তন"
+
+        return VideoViralRemakePack(
+            sourceVideoName = report.videoName,
+            isVerticalShorts = report.isVerticalShorts,
+            originalScore = report.overallScore,
+            projectedViralScore = targetScore,
+            estimatedViewBoostBn = "৩x – ৬x বেশি ভিউ ও ওয়াচ-টাইম সম্ভাবনা",
+            whyMoreViewsBn = "আগের ভিডিওর দুর্বল ওপেনিং ও ধীর গতি ঠিক করে প্রথম ৩ সেকেন্ডেই কৌতূহল তৈরি করা হয়েছে এবং প্রতি ৩–৪ সেকেন্ডে সিনেমাটিক দৃশ্য বদলের নির্দেশ দেওয়া হয়েছে, ফলে দর্শক শেষ পর্যন্ত দেখবে ও শেয়ার করবে।",
+            videoConceptTitleBn = "$topicBase — ভাইরাল আপগ্রেড ভার্সন",
+            viralHook3SecBn = "এক সেকেন্ড থামুন! $topicBase-এর এই বিষয়টা ৯৯% মানুষ একদম ভুলভাবে জানে—শেষের চমকটা মিস করবেন না!",
+            fullRemakeScriptBn = buildString {
+                append("[0:00–0:03 হুক]: এক সেকেন্ড থামুন! $topicBase নিয়ে যে জিনিসটা সবাই এড়িয়ে যায়, আজ ৩৫ সেকেন্ডে সেটাই দেখুন!\n\n")
+                append("[0:03–0:15 মূল বিষয়]: শুরুতেই দেখুন আসল ঘটনাটা কীভাবে ঘটে। আগের মতো সাধারণভাবে নয়—এখানে প্রতিটি মুহূর্তে রয়েছে দারুণ ভিজ্যুয়াল চমক। ($mainFix)\n\n")
+                append("[0:15–0:30 আসল টুইস্ট]: আর ঠিক এই জায়গাতেই ঘটে সবচেয়ে বড় পরিবর্তন—যা দেখলে দর্শক চোখ ফেরাতে পারবে না!\n\n")
+                append("[0:30–0:42 শেষ ও সাবস্ক্রাইব CTA]: আপনার মতামত কমেন্টে লিখে জানান, আর পরের দারুণ ভিডিও মিস না করতে এখনই সাবস্ক্রাইব করে রাখুন!")
+            },
+            masterAiVideoPrompt = "Ultra-engaging viral $ratio about '$topicBase', dramatic cinematic lighting, crisp 4K photorealistic textures, high visual contrast, energetic push-in opening hook shot within first 2 seconds, dynamic camera motion with smooth transitions every 3 seconds, vibrant color grading, expressive focal subject centered in safe zone with clean space for bold Bengali captions, high-retention social media documentary aesthetic, 60fps fluid motion",
+            sceneByScenePrompts = listOf(
+                "Scene 1 (0:00-0:03 Hook): Dramatic close-up push-in shot introducing '$topicBase', bold cinematic rim lighting, intense curiosity mood, high contrast, $ratio, 4K ultra sharp, eye-catching instant movement",
+                "Scene 2 (0:03-0:15 Build-up): Dynamic medium tracking shot showcasing the core action of '$topicBase', crisp depth of field, glowing atmospheric details, smooth energetic camera pan, $ratio",
+                "Scene 3 (0:15-0:30 Climax Reveal): Epic wide-to-close dramatic reveal moment for '$topicBase', bright light transition, vivid colors, cinematic depth, high visual impact, $ratio, 4K",
+                "Scene 4 (0:30-End Payoff & CTA): Clean visually stunning finale frame for '$topicBase', warm inspiring lighting, centered subject with clean upper/lower safe zone for subscribe callout, smooth loopable motion, $ratio"
+            ),
+            thumbnailPrompt = "Ultra high-CTR YouTube thumbnail for '$topicBase', vivid dramatic lighting with glowing cyan and crimson contrast, shocked expressive focal subject, crisp 4K photorealism, clean empty space on one side for 2-3 bold Bengali words, no clutter",
+            bgmAndEditingTipsBn = "• প্রথম ৩ সেকেন্ডে Whoosh + Riser সাউন্ড ইফেক্ট দিন।\n• হালকা সাসপেন্স বা আপবিট BGM (ভলিউম ১২–১৫%) রাখুন যেন ভয়েস পরিষ্কার শোনা যায়।\n• বড় হলুদ-সাদা বোল্ড বাংলা সাবটাইটেল স্ক্রিনের মাঝামাঝি রাখুন (নিচের ২০% Shorts বাটন থেকে উপরে)।\n• প্রতি ২.৫–৪ সেকেন্ডে জুম-ইন বা দৃশ্য পরিবর্তন করুন।",
+            upgradedTitles = report.suggestedTitles.ifEmpty {
+                listOf(
+                    "$topicBase — যা দেখলে চমকে যাবেন! 😱",
+                    "এই একটি পরিবর্তনেই ভিউ বাড়বে বহুগুণ | $topicBase",
+                    "$topicBase সম্পূর্ণ নতুন ভাইরাল ভার্সন (বাংলা)"
+                )
+            },
+            seoDescription = report.seoDescription.ifBlank {
+                "$topicBase নিয়ে সম্পূর্ণ নতুন ভাইরাল ভার্সন। ভিডিওটি শেষ পর্যন্ত দেখুন, লাইক দিন এবং নতুন আপডেটের জন্য সাবস্ক্রাইব করুন।"
+            },
+            tags = report.tags.ifEmpty {
+                listOf(topicBase, "bangla viral", "youtube shorts bangla", "trending bangla", "ai video")
+            },
+            voiceSummaryBn = "স্যার, আপনার ভিডিওর ভুলগুলো ঠিক করে স্কোর ${report.overallScore} থেকে প্রায় $targetScore পার্সেন্টে তোলার জন্য সম্পূর্ণ নতুন ভাইরাল স্ক্রিপ্ট এবং AI ভিডিও প্রম্পট সাজিয়ে দিয়েছি। এখনই কপি করে নতুন ভিডিও বানিয়ে নিতে পারবেন!"
+        )
+    }
+
     suspend fun generateChannelBrandingKit(
         niche: String,
         settings: AssistantSettings? = null

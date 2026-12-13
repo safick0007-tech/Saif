@@ -754,7 +754,24 @@ object JarvisAccessibilityBridge {
     }
 
     fun updatePilotOrbState(statusText: String, isListeningNow: Boolean) {
+        FloatingIronManBridge.updateVisual(
+            mode = if (isListeningNow) IronManOrbAnimMode.LISTENING else IronManOrbAnimMode.IDLE,
+            voiceLevel = if (isListeningNow) 0.35f else 0f,
+            statusText = statusText
+        )
         runCatching { serviceRef?.get()?.updatePilotOrbState(statusText, isListeningNow) }
+    }
+
+    fun updatePilotOrbVisual(
+        mode: IronManOrbAnimMode,
+        voiceLevel: Float,
+        statusText: String? = null
+    ) {
+        FloatingIronManBridge.updateVisual(
+            mode = mode,
+            voiceLevel = voiceLevel,
+            statusText = statusText
+        )
     }
 
     fun dismissAgentStopBanner() {

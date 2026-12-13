@@ -241,6 +241,16 @@ internal class DirectGeminiLiveSession private constructor(
                                     }
                                 )
                             )
+                            // Enable real-time Google Search grounding in Live Soul voice calls for
+                            // live national/international news, live cricket scores, and sports updates!
+                            // (If any fallback model rejects tools, DirectGeminiLiveSession automatically
+                            // retries with includeRealtimeInputConfig = false cleanly.)
+                            put(
+                                "tools",
+                                JSONArray().put(
+                                    JSONObject().put("google_search", JSONObject())
+                                )
+                            )
                         }
                         put(
                             "systemInstruction",

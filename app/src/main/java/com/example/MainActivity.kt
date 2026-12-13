@@ -529,6 +529,7 @@ private fun MarkLviiApp(
                                 onDetachMoodPreview = { viewModel.detachHudMoodMiniPreview() },
                                 onToggleGirlfriendMode = { viewModel.toggleGirlfriendMode(it, speakGreeting = true) },
                                 onOpenIslamicHub = { viewModel.openIslamicDeenHub(it) },
+                                onOpenNewsSportsHub = { viewModel.openNewsSportsHub(it) },
                                 onStartLiveSoul = { viewModel.startLiveSoulMode() },
                                 onStopLiveSoul = { viewModel.stopLiveSoulMode() },
                                 onToggleLiveSoulPiano = { viewModel.toggleLiveSoulAmbientPiano(it) },
@@ -633,6 +634,12 @@ private fun MarkLviiApp(
                                         speakCallback = { viewModel.speakText(it) }
                                     )
                                 },
+                                onGenerateViralRemake = {
+                                    studioViewModel.generateViralRemakePrompt(
+                                        speakCallback = { viewModel.speakText(it) }
+                                    )
+                                },
+                                onOpenRemakeInBlueprint = { studioViewModel.openRemakeInBlueprintTab(it) },
                                 onTransferBlueprintToScheduler = { studioViewModel.transferBlueprintToScheduler(it) },
                                 onTransferVideoReportToScheduler = {
                                     studioUiState.activeVideoReport?.let {
@@ -779,6 +786,7 @@ private fun MarkLviiApp(
                                 onScanMoodNow = { viewModel.triggerImmediateMoodScan(speakResult = true) },
                                 onToggleGirlfriendMode = { viewModel.toggleGirlfriendMode(it, speakGreeting = true) },
                                 onOpenIslamicHub = { viewModel.openIslamicDeenHub(it) },
+                                onOpenNewsSportsHub = { viewModel.openNewsSportsHub(it) },
                                 onToggleNotificationReader = { viewModel.toggleSmartNotificationReader(it) },
                                 onOpenNotificationAccessSettings = { viewModel.openNotificationListenerSettings() },
                                 onOpenDndPolicySettings = { viewModel.openDndPolicySettings() },
@@ -852,6 +860,15 @@ private fun MarkLviiApp(
                     onSpeakText = { viewModel.speakText(it) },
                     onAskGirlfriendToTeach = { prompt -> viewModel.askGirlfriendIslamicTopic(prompt) },
                     onDismiss = { viewModel.closeIslamicDeenHub() }
+                )
+            }
+
+            hudState.newsSportsHubOpenTab?.let { openNewsTab ->
+                com.example.ui.components.NewsAndSportsHubDialog(
+                    initialTab = openNewsTab,
+                    onSpeakText = { viewModel.speakText(it) },
+                    onAskGirlfriendLive = { prompt -> viewModel.askGirlfriendNewsSportsTopic(prompt) },
+                    onDismiss = { viewModel.closeNewsSportsHub() }
                 )
             }
             }

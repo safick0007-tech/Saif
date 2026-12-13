@@ -958,7 +958,8 @@ fun GirlfriendModeSettingsCard(
     settings: AssistantSettings,
     onToggleGirlfriendMode: (Boolean) -> Unit,
     onUpdateSettings: ((AssistantSettings) -> AssistantSettings) -> Unit = {},
-    onOpenIslamicHub: (com.example.core.islamic.IslamicHubTab) -> Unit = {}
+    onOpenIslamicHub: (com.example.core.islamic.IslamicHubTab) -> Unit = {},
+    onOpenNewsSportsHub: (com.example.core.news.NewsSportsHubTab) -> Unit = {}
 ) {
     val isActive = settings.assistantPersonality == "GIRLFRIEND"
     val accent = if (isActive) JarvisGoldBright else ArcCyanBright
@@ -1056,6 +1057,65 @@ fun GirlfriendModeSettingsCard(
                                     com.example.core.islamic.IslamicHubTab.BUKHARI -> "বুখারী"
                                     com.example.core.islamic.IslamicHubTab.NAMAZ -> "নামাজ"
                                     com.example.core.islamic.IslamicHubTab.HISTORY -> "ইতিহাস"
+                                },
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    color = JarvisGoldBright,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 11.sp
+                                ),
+                                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                modifier = Modifier.padding(vertical = 8.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(8.dp))
+
+        // Live National & International News + Live Cricket & All Sports Hub inside Girlfriend Mode
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = Color(0xFF210A16),
+            border = BorderStroke(1.dp, Color(0xFFFF5C8A).copy(alpha = 0.72f)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "লাইভ নিউজ ও খেলাধুলা: দেশ-বিদেশ • ক্রিকেট স্কোর • সব খেলা",
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        color = JarvisGoldBright,
+                        fontWeight = FontWeight.Bold
+                    )
+                )
+                Text(
+                    text = "• বাংলাদেশ, ভারত ও বিশ্বের সর্বশেষ তাজা খবর (দেশ-বিদেশের নিউজ)\n• লাইভ ক্রিকেট স্কোরবোর্ড (ICC, IPL, BPL, T20, ODI, Test)\n• ফুটবল, টেনিস, বাস্কেটবলসহ সব বিশ্ব খেলাধুলার লাইভ স্কোর ও আপডেট\n• Live Soul কল বা চ্যাটে জিজ্ঞেস করলেই মুখে পড়ে শোনাবে",
+                    style = MaterialTheme.typography.bodySmall.copy(color = HudTextPrimary)
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    com.example.core.news.NewsSportsHubTab.entries.forEach { tab ->
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = Color(0xFFFF5C8A).copy(alpha = 0.22f),
+                            border = BorderStroke(1.dp, Color(0xFFFF5C8A).copy(alpha = 0.65f)),
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable { onOpenNewsSportsHub(tab) }
+                                .testTag("settings_news_${tab.name.lowercase()}_btn")
+                        ) {
+                            Text(
+                                text = when (tab) {
+                                    com.example.core.news.NewsSportsHubTab.NATIONAL -> "দেশ"
+                                    com.example.core.news.NewsSportsHubTab.INTERNATIONAL -> "বিদেশ"
+                                    com.example.core.news.NewsSportsHubTab.CRICKET -> "ক্রিকেট"
+                                    com.example.core.news.NewsSportsHubTab.ALL_SPORTS -> "খেলাধুলা"
                                 },
                                 style = MaterialTheme.typography.labelSmall.copy(
                                     color = JarvisGoldBright,

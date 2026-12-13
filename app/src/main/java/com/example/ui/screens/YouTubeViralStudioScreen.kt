@@ -75,6 +75,7 @@ import coil.compose.AsyncImage
 import com.example.core.ytstudio.PeakPublishSlot
 import com.example.core.ytstudio.StudioSubTab
 import com.example.core.ytstudio.StudioVideoFormat
+import com.example.core.ytstudio.VideoViralRemakePack
 import com.example.core.ytstudio.ViralBlueprintPayload
 import com.example.core.ytstudio.ViralMessageType
 import com.example.core.ytstudio.ViralVideoTrendItem
@@ -119,6 +120,8 @@ fun YouTubeViralStudioScreen(
     onVideoPickedForCritic: (Uri) -> Unit,
     onUpdateVideoGoalNote: (String) -> Unit,
     onAnalyzePickedVideo: () -> Unit,
+    onGenerateViralRemake: () -> Unit,
+    onOpenRemakeInBlueprint: (VideoViralRemakePack) -> Unit,
     onTransferBlueprintToScheduler: (ViralBlueprintPayload) -> Unit,
     onTransferVideoReportToScheduler: () -> Unit,
     onVideoPickedForScheduler: (Uri) -> Unit,
@@ -305,6 +308,8 @@ fun YouTubeViralStudioScreen(
                 onVideoPicked = onVideoPickedForCritic,
                 onUpdateGoalNote = onUpdateVideoGoalNote,
                 onAnalyzeVideo = onAnalyzePickedVideo,
+                onGenerateViralRemake = onGenerateViralRemake,
+                onOpenRemakeInBlueprint = onOpenRemakeInBlueprint,
                 onTransferToScheduler = onTransferVideoReportToScheduler,
                 onSpeakText = onSpeakText
             )

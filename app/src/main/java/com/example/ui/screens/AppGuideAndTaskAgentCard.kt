@@ -52,7 +52,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
 import com.example.core.accessibility.AccessibilityShieldUiState
+import com.example.core.accessibility.AnimatedIronManOrbView
+import com.example.core.accessibility.IronManOrbAnimMode
 import com.example.core.appagent.AppGuideEntry
 import com.example.core.appagent.InAppAgentUiState
 import com.example.core.appagent.PhoneAppGuideUiState
@@ -148,13 +151,13 @@ internal fun AppGuideAndTaskAgentCard(
 
         Spacer(Modifier.height(6.dp))
         Text(
-            text = "ফোনে হাত না দিয়েই যেকোনো অ্যাপ খুলুন, লাইভ গাইডলাইন শুনুন এবং ভিতরের কাজ করিয়ে নিন। ব্যাংক, UPI, পেমেন্ট ও পাসওয়ার্ড স্ক্রিন সর্বদা ব্লক থাকবে।",
+            text = "ফ্লোটিং আয়রন-ম্যান লোগোতে ১ বার ট্যাপ করেই যেকোনো অ্যাপে (WhatsApp, YouTube, Chrome) সাইলেন্ট মাইকে মেসেজ গুছিয়ে টাইপ ও ফুল অ্যাপ কন্ট্রোল করুন। ব্যাংক, UPI ও পাসওয়ার্ড স্ক্রিন সর্বদা ব্লক থাকবে।",
             style = MaterialTheme.typography.bodySmall.copy(color = HudTextSecondary)
         )
 
         Spacer(Modifier.height(10.dp))
         Surface(
-            shape = RoundedCornerShape(12.dp),
+            shape = RoundedCornerShape(14.dp),
             color = if (inAppAgent.isHandsFreePilotActive) ArcCyan.copy(alpha = 0.14f) else HudDeepSpace,
             border = BorderStroke(
                 1.dp,
@@ -165,13 +168,30 @@ internal fun AppGuideAndTaskAgentCard(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
+                AndroidView(
+                    factory = { ctx ->
+                        AnimatedIronManOrbView(ctx).apply {
+                            contentDescription = "Animated Iron Man Floating Button Preview"
+                        }
+                    },
+                    update = { orb ->
+                        orb.setOrbAnimationState(
+                            mode = if (inAppAgent.isHandsFreePilotActive) IronManOrbAnimMode.SPEAKING else IronManOrbAnimMode.IDLE,
+                            voiceLevel = if (inAppAgent.isHandsFreePilotActive) 0.45f else 0f
+                        )
+                    },
+                    modifier = Modifier
+                        .size(56.dp)
+                        .testTag("floating_iron_man_preview_orb")
+                )
+                Spacer(Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "হ্যান্ডস-ফ্রি ফুল-ফোন পাইলট",
+                        text = "ফ্লোটিং আয়রন-ম্যান কন্ট্রোল",
                         style = MaterialTheme.typography.titleSmall.copy(
                             color = if (inAppAgent.isHandsFreePilotActive) ArcCyanBright else HudTextPrimary,
                             fontWeight = FontWeight.Bold
@@ -179,9 +199,9 @@ internal fun AppGuideAndTaskAgentCard(
                     )
                     Text(
                         text = if (inAppAgent.isHandsFreePilotActive) {
-                            "চালু — অ্যাপ খুললেই গাইডলাইন বলবে ও পরের নির্দেশ শুনবে"
+                            "চালু — ভাসমান আয়রন-ম্যান লোগোতে ১ বার ট্যাপ করলেই সাইলেন্ট মাইক খুলবে (বন্ধ করতে লং-প্রেস)"
                         } else {
-                            "অন করলে ফোনে হাত না দিয়েই শুধু মুখে বলে সব অ্যাপ চালাতে পারবেন"
+                            "অন করলে মিডিয়াম সাইজ অ্যানিমেটেড আয়রন-ম্যান বাটন সব অ্যাপের ওপরে ভাসবে (কোনো বিপ শব্দ নেই)"
                         },
                         style = MaterialTheme.typography.labelSmall.copy(color = HudTextSecondary)
                     )

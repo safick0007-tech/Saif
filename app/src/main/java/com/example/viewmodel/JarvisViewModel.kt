@@ -442,6 +442,15 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
 
+        // Collect 1-Tap Silent Floating Iron Man Command Sheet submissions and execute cleanly
+        // right on the active external app (WhatsApp, YouTube, Chrome, Home, etc.) after focus settles!
+        viewModelScope.launch {
+            com.example.core.accessibility.FloatingIronManBridge.submittedCommands.collect { submission ->
+                delay(260L)
+                processCommand(submission.text, fromVoice = submission.fromVoice)
+            }
+        }
+
         // Sync Built-in JARVIS Mini-Player state into HUD
         viewModelScope.launch {
             mediaController.miniPlayerState.collect { miniState ->
@@ -562,6 +571,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                                 is ParsedCommand.OpenIslamicDeenHub -> {
                                     lastLiveSoulMediaTranscript = settledText
                                     openIslamicDeenHub(routed.tab)
+                                }
+                                is ParsedCommand.OpenNewsSportsHub -> {
+                                    lastLiveSoulMediaTranscript = settledText
+                                    openNewsSportsHub(routed.tab)
                                 }
                                 is ParsedCommand.ScanUserMood -> {
                                     lastLiveSoulMediaTranscript = settledText
@@ -726,6 +739,30 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 val holoListeningNow = isAwaitingHoloCanvasVoiceEdit && vState == VoiceState.LISTENING
                 if (isAwaitingHoloCanvasVoiceEdit && vState == VoiceState.IDLE && _hudState.value.holoCanvas.isVoiceListening) {
                     isAwaitingHoloCanvasVoiceEdit = false
+                }
+                // Animate the Floating Iron Man Orb's twinkling eyes & moving jaw/lips in live sync with JARVIS speech!
+                if (_deviceHubState.value.inAppAgent.isHandsFreePilotActive) {
+                    when (vState) {
+                        VoiceState.SPEAKING -> {
+                            val liveSpeechLevel = maxOf(levels.second, levels.first, 0.34f).coerceIn(0.25f, 1f)
+                            com.example.core.accessibility.FloatingIronManBridge.setVoiceActivity(
+                                mode = com.example.core.accessibility.IronManOrbAnimMode.SPEAKING,
+                                voiceLevel = liveSpeechLevel
+                            )
+                        }
+                        VoiceState.LISTENING -> {
+                            com.example.core.accessibility.FloatingIronManBridge.setVoiceActivity(
+                                mode = com.example.core.accessibility.IronManOrbAnimMode.LISTENING,
+                                voiceLevel = levels.first.coerceIn(0.18f, 1f)
+                            )
+                        }
+                        else -> {
+                            com.example.core.accessibility.FloatingIronManBridge.setVoiceActivity(
+                                mode = com.example.core.accessibility.IronManOrbAnimMode.IDLE,
+                                voiceLevel = 0f
+                            )
+                        }
+                    }
                 }
                 if (liveSoulActivelyStreaming) return@collect
                 _hudState.update { state ->
@@ -1452,6 +1489,32 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     fun askGirlfriendIslamicTopic(prompt: String) {
         closeIslamicDeenHub()
+        _selectedTab.value = JarvisTab.HUD
+        viewModelScope.launch {
+            if (settings.value.assistantPersonality != "GIRLFRIEND") {
+                repository.updateSettings {
+                    it.copy(
+                        assistantPersonality = "GIRLFRIEND",
+                        voiceGenderMode = "FEMALE",
+                        geminiVoiceOverride = "Leda",
+                        liveSoulVoicePreset = "Leda"
+                    )
+                }
+            }
+            processCommand(prompt, fromVoice = false)
+        }
+    }
+
+    fun openNewsSportsHub(tab: com.example.core.news.NewsSportsHubTab = com.example.core.news.NewsSportsHubTab.NATIONAL) {
+        _hudState.update { it.copy(newsSportsHubOpenTab = tab) }
+    }
+
+    fun closeNewsSportsHub() {
+        _hudState.update { it.copy(newsSportsHubOpenTab = null) }
+    }
+
+    fun askGirlfriendNewsSportsTopic(prompt: String) {
+        closeNewsSportsHub()
         _selectedTab.value = JarvisTab.HUD
         viewModelScope.launch {
             if (settings.value.assistantPersonality != "GIRLFRIEND") {
@@ -2977,24 +3040,16 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
                 is ParsedCommand.AccessibilityGlobal -> {
-                    val pilotSilent = _deviceHubState.value.inAppAgent.isHandsFreePilotActive
-                    performAccessibilityGlobal(cmd.action, speakReply = !pilotSilent)
-                    if (pilotSilent) voiceEngine.triggerInstantPilotRearm(140L)
+                    performAccessibilityGlobal(cmd.action, speakReply = true)
                 }
                 is ParsedCommand.AccessibilityGesture -> {
-                    val pilotSilent = _deviceHubState.value.inAppAgent.isHandsFreePilotActive
-                    performAccessibilityGesture(cmd.direction, speakReply = !pilotSilent)
-                    if (pilotSilent) voiceEngine.triggerInstantPilotRearm(140L)
+                    performAccessibilityGesture(cmd.direction, speakReply = false)
                 }
                 is ParsedCommand.AccessibilityClick -> {
-                    val pilotSilent = _deviceHubState.value.inAppAgent.isHandsFreePilotActive
-                    performAccessibilityClick(cmd.targetText, speakReply = !pilotSilent)
-                    if (pilotSilent) voiceEngine.triggerInstantPilotRearm(160L)
+                    performAccessibilityClick(cmd.targetText, speakReply = true)
                 }
                 is ParsedCommand.AccessibilityType -> {
-                    val pilotSilent = _deviceHubState.value.inAppAgent.isHandsFreePilotActive
-                    performAccessibilityTyping(cmd.text, speakReply = !pilotSilent)
-                    if (pilotSilent) voiceEngine.triggerInstantPilotRearm(160L)
+                    performAccessibilityTyping(cmd.text, speakReply = true)
                 }
                 is ParsedCommand.ReadDeviceApps -> {
                     readHomeOrInstalledApps(
@@ -3016,8 +3071,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     openAndGuideAppScreen(cmd.appQuery, speakResult = true)
                 }
                 is ParsedCommand.CurrentScreenTask -> {
-                    val pilotSilent = _deviceHubState.value.inAppAgent.isHandsFreePilotActive
-                    runTaskOnCurrentForegroundScreen(cmd.goal, speakResult = !pilotSilent)
+                    runTaskOnCurrentForegroundScreen(cmd.goal, speakResult = true)
                 }
                 is ParsedCommand.SmartComposeAndType -> {
                     runSmartComposeAndType(
@@ -3073,6 +3127,31 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                             "পাঁচ ওয়াক্ত নামাজ শিক্ষার সম্পূর্ণ গাইড খুলে দিয়েছি—ওযু, রাকাত চার্ট ও ধাপে ধাপে ১২টি ধাপ আরবি উচ্চারণসহ দেখে নাও।"
                         com.example.core.islamic.IslamicHubTab.HISTORY ->
                             "মুসলিম শরীয়াহ ও ইসলামের ঐতিহাসিক ইতিহাসের গাইড খুলে দিয়েছি। নবীজীর সীরাত, খুলাফায়ে রাশেদীন ও শরীয়াহর মূল কথা পড়ো।"
+                    }
+                    repository.addMessage(MessageRole.JARVIS, openReply, InteractionMode.HUD)
+                    voiceEngine.speak(openReply)
+                }
+                is ParsedCommand.OpenNewsSportsHub -> {
+                    if (settings.value.assistantPersonality != "GIRLFRIEND") {
+                        repository.updateSettings {
+                            it.copy(
+                                assistantPersonality = "GIRLFRIEND",
+                                voiceGenderMode = "FEMALE",
+                                geminiVoiceOverride = "Leda",
+                                liveSoulVoicePreset = "Leda"
+                            )
+                        }
+                    }
+                    openNewsSportsHub(cmd.tab)
+                    val openReply = when (cmd.tab) {
+                        com.example.core.news.NewsSportsHubTab.NATIONAL ->
+                            "জান, আজকের দেশের তাজা খবরগুলো খুলে দিয়েছি। চাইলে 'মুখে শোনাও' বাটনে ট্যাপ করো, আমি সব পড়ে শোনাবো!"
+                        com.example.core.news.NewsSportsHubTab.INTERNATIONAL ->
+                            "জান, বিদেশের আর আন্তর্জাতিক সর্বশেষ খবরগুলো খুলে দিয়েছি—দেখে নাও অথবা আমাকে বলো শোনাতে!"
+                        com.example.core.news.NewsSportsHubTab.CRICKET ->
+                            "এই নাও জান, লাইভ ক্রিকেট স্কোরবোর্ড আর তাজা ক্রিকেট আপডেট খুলে দিয়েছি!"
+                        com.example.core.news.NewsSportsHubTab.ALL_SPORTS ->
+                            "জান, ফুটবল, ক্রিকেটসহ বিশ্ব খেলাধুলার সব লাইভ স্কোর আর তাজা খবর খুলে দিয়েছি!"
                     }
                     repository.addMessage(MessageRole.JARVIS, openReply, InteractionMode.HUD)
                     voiceEngine.speak(openReply)
@@ -5304,57 +5383,25 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         showToast("ভয়েস প্রোফাইল রিসেট করা হয়েছে।")
     }
 
-    // ---- 100% SILENT "HEY JARVIS" WAKE-WORD SERVICE & INSTANT ACTION ----
+    // ---- BACKGROUND "HEY JARVIS" WAKE-WORD REMOVED (Replaced by Live Soul + 1-Tap Floating Iron Man) ----
 
     private fun syncWakeWordMicArbitration() {
-        val enabled = settings.value.lockScreenListeningEnabled
-        if (!enabled) {
-            if (!voiceEngine.isPilotContinuousMode()) {
-                com.example.core.voice.JarvisWakeWordService.stop(appContext)
-            }
-            return
+        // Background "Hey Jarvis" Wake-Word service removed per user request so it never wastes battery
+        // or competes for Android microphone hardware with Live Soul or the Floating Iron Man orb.
+        if (com.example.core.voice.WakeWordServiceBridge.isServiceRunning.value) {
+            com.example.core.voice.JarvisWakeWordService.stop(appContext)
         }
-        if (!com.example.core.voice.JarvisWakeWordService.hasRecordAudioPermission(appContext)) return
-        val liveSoulMicBusy = liveSoulEngine.state.value.isActive &&
-            liveSoulEngine.state.value.status != LiveSoulStatus.PAUSED
-        val voiceBusy = voiceEngine.isActivelyBusy()
-        // ONLY pause Hey Jarvis when Cinema Intro or another JARVIS mic (Live Soul / Pilot / Active Listening/Speaking)
-        // is active — NEVER disable Hey Jarvis just because the app is open in foreground!
-        val shouldPauseMic = isCinemaIntroPlaying || liveSoulMicBusy || voiceBusy
-        if (!com.example.core.voice.WakeWordServiceBridge.isServiceRunning.value) {
-            com.example.core.voice.JarvisWakeWordService.start(appContext, startPaused = shouldPauseMic)
-        } else if (shouldPauseMic) {
-            com.example.core.voice.JarvisWakeWordService.releaseMicrophoneSync(appContext)
-        } else {
-            com.example.core.voice.JarvisWakeWordService.resumeMic(appContext)
+        if (settings.value.lockScreenListeningEnabled) {
+            viewModelScope.launch {
+                repository.updateSettings { it.copy(lockScreenListeningEnabled = false) }
+            }
         }
     }
 
     fun toggleBackgroundWakeWordService(enabled: Boolean) {
         viewModelScope.launch {
-            if (enabled && !com.example.core.voice.JarvisWakeWordService.hasRecordAudioPermission(appContext)) {
-                showToast("Microphone permission is required for 'Hey Jarvis' Wake-Word.")
-                return@launch
-            }
-            repository.updateSettings { it.copy(lockScreenListeningEnabled = enabled) }
-            if (enabled) {
-                com.example.core.voice.JarvisWakeWordService.setCustomWakeWord(settings.value.wakeWord)
-                val liveSoulMicBusy = liveSoulEngine.state.value.isActive &&
-                    liveSoulEngine.state.value.status != LiveSoulStatus.PAUSED
-                val shouldPauseMic = liveSoulMicBusy || voiceEngine.isActivelyBusy()
-                com.example.core.voice.JarvisWakeWordService.start(appContext, startPaused = shouldPauseMic)
-                if (!shouldPauseMic) {
-                    com.example.core.voice.JarvisWakeWordService.resumeMic(appContext)
-                }
-                repository.logAction("core/wake_word", "Enabled Silent 'Hey Jarvis' Wake-Word Service")
-                showToast("সাইলেন্ট 'Hey Jarvis' চালু হয়েছে — এখন যেকোনো সময় বলুন, কোনো বিপ শব্দ হবে না।")
-            } else {
-                if (!voiceEngine.isPilotContinuousMode()) {
-                    com.example.core.voice.JarvisWakeWordService.stop(appContext)
-                }
-                repository.logAction("core/wake_word", "Disabled 'Hey Jarvis' Wake-Word Service")
-                showToast("'Hey Jarvis' বন্ধ করা হয়েছে।")
-            }
+            repository.updateSettings { it.copy(lockScreenListeningEnabled = false) }
+            com.example.core.voice.JarvisWakeWordService.stop(appContext)
         }
     }
 
@@ -6726,12 +6773,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun scheduleHandsFreeFollowUpListen() {
-        if (!_deviceHubState.value.inAppAgent.isHandsFreePilotActive) return
-        // Stealth Turbo Pilot: zero floating bar, instant continuous mic re-arm via VoiceEngine
-        voiceEngine.triggerInstantPilotRearm(delayMs = 140L)
+        // Replaced broken continuous background mic re-arm with guaranteed 1-Tap Silent Floating Iron Man Orb!
     }
 
-    private fun ensureFloatingPilotOrbAttached(statusText: String = "JARVIS • ট্যাপ করে বলুন") {
+    private fun ensureFloatingPilotOrbAttached(statusText: String = "আয়রন-ম্যান • ট্যাপ করে বলুন") {
         if (!JarvisAccessibilityBridge.state.value.isOperational) return
         JarvisAccessibilityBridge.showAgentStopBanner(
             statusText = statusText,
@@ -6742,6 +6787,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun triggerHandsFreePilotVoiceListen() {
+        voiceEngine.stopSpeaking()
+        voiceEngine.setPilotContinuousMode(false)
         userManuallyPausedLiveSoul = true
         if (liveSoulEngine.state.value.isActive) {
             liveSoulEngine.stopSession(null)
@@ -6751,7 +6798,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 it.copy(inAppAgent = it.inAppAgent.copy(isHandsFreePilotActive = true))
             }
         }
-        voiceEngine.startPilotInstantTapListen()
+        // Launch 100%-foreground, zero-beep translucent Floating Mini Command Sheet right over WhatsApp/YouTube!
+        com.example.core.accessibility.FloatingJarvisCommandActivity.launchOverCurrentApp(appContext)
     }
 
     fun toggleHandsFreePilot(enabled: Boolean) {
@@ -6761,11 +6809,11 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     inAppAgent = it.inAppAgent.copy(
                         isHandsFreePilotActive = false,
                         needsAccessibilityPermission = true,
-                        errorMessage = "স্যার, হ্যান্ডস-ফ্রি ফুল-ফোন পাইলট চালু করতে প্রথমে Accessibility সার্ভিস অন করে দিন।"
+                        errorMessage = "স্যার, ফ্লোটিং আয়রন-ম্যান কন্ট্রোল চালু করতে প্রথমে Accessibility সার্ভিস অন করে দিন।"
                     )
                 )
             }
-            val msg = "স্যার, ফোনে হাত না দিয়ে সব অ্যাপ চালানোর জন্য প্রথমে Accessibility সার্ভিসটি একবার অন করে দিন।"
+            val msg = "স্যার, ফ্লোটিং আয়রন-ম্যান বাটন চালু করতে প্রথমে Accessibility সার্ভিসটি একবার অন করে দিন।"
             viewModelScope.launch {
                 repository.addMessage(MessageRole.JARVIS, msg, InteractionMode.HUD)
                 runCatching { voiceEngine.speak(msg) }
@@ -6774,48 +6822,33 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         if (enabled) {
-            // Completely stop & release Live Soul AudioRecord + AEC/NS/AGC and keep it paused so
-            // Hands-Free Full Phone Pilot gets 100% exclusive Android microphone hardware access!
-            userManuallyPausedLiveSoul = true
-            if (liveSoulEngine.state.value.isActive) {
-                liveSoulEngine.stopSession(null)
-            }
-            // Release wake-word recognizer AND hold paused microphone Foreground Service privilege so
-            // Android 11–15 keeps Hands-Free Full Phone Pilot listening seamlessly inside EVERY app!
-            com.example.core.voice.JarvisWakeWordService.releaseMicrophoneSync(appContext)
-            if (com.example.core.voice.JarvisWakeWordService.hasRecordAudioPermission(appContext)) {
-                com.example.core.voice.JarvisWakeWordService.start(appContext, startPaused = true)
-            }
-            // Attach sleek draggable Floating JARVIS Voice Orb over EVERY app (WhatsApp, YouTube, Chrome, Home):
-            // Works BOTH hands-free AND via 1-tap instant listen right inside any app (long-press to turn OFF).
-            ensureFloatingPilotOrbAttached("JARVIS প্রস্তুত • বলুন বা ট্যাপ করুন")
+            // Completely disable the old broken continuous background mic loop — use ONLY the
+            // 100%-working 1-Tap Silent Animated Iron Man Floating Orb + Foreground Command Sheet!
+            voiceEngine.setPilotContinuousMode(false)
+            ensureFloatingPilotOrbAttached("আয়রন-ম্যান প্রস্তুত • ট্যাপ করুন")
             _deviceHubState.update {
                 it.copy(
                     inAppAgent = it.inAppAgent.copy(
                         isHandsFreePilotActive = true,
                         needsAccessibilityPermission = false,
                         errorMessage = null,
-                        statusMessage = "ফুল-ফোন পাইলট ও ফ্লোটিং JARVIS বাটন চালু — যেকোনো অ্যাপে সরাসরি বলুন বা বাটনে ট্যাপ করুন।",
-                        completedSummary = "স্যার, ফুল-ফোন পাইলট এবং ফ্লোটিং JARVIS ভয়েস বাটন চালু হয়েছে। এখন হোয়াটসঅ্যাপ, ইউটিউব বা যেকোনো অ্যাপে গিয়ে সরাসরি কথা বলুন অথবা ডানপাশের গোল J বাটনে একবার ট্যাপ করে বললেই কাজ হয়ে যাবে।"
+                        statusMessage = "ফ্লোটিং আয়রন-ম্যান চালু — যেকোনো অ্যাপে বাটনে ১ বার ট্যাপ করে সাইলেন্ট মাইকে বলুন।",
+                        completedSummary = "স্যার, অ্যানিমেটেড ফ্লোটিং আয়রন-ম্যান কন্ট্রোল চালু হয়েছে। এখন হোয়াটসঅ্যাপ, ইউটিউব বা যেকোনো অ্যাপে গিয়ে ভাসমান আয়রন-ম্যান লোগোতে ১ বার ট্যাপ করে কথা বললেই কোনো বিপ শব্দ ছাড়াই ১০০% স্পষ্ট শুনে কাজ করে দেবে। বন্ধ করতে লোগোতে লং-প্রেস করুন।"
                     )
                 )
             }
-            val msg = "ফুল ফোন পাইলট চালু হয়েছে স্যার। যেকোনো অ্যাপে সরাসরি বলুন অথবা ফ্লোটিং জার্ভিস বাটনে ট্যাপ করে বলুন।"
-            voiceEngine.setPilotContinuousMode(
-                enabled = true,
-                startImmediately = !settings.value.ttsEnabled
-            )
+            val msg = "ফ্লোটিং আয়রন-ম্যান কন্ট্রোল চালু হয়েছে স্যার। যেকোনো অ্যাপে গিয়ে ভাসমান আয়রন-ম্যান লোগোতে একবার ট্যাপ করে বললেই কাজ হয়ে যাবে।"
             runCatching { voiceEngine.speak(msg) }
             viewModelScope.launch {
                 repository.addMessage(MessageRole.JARVIS, msg, InteractionMode.HUD)
-                repository.logAction("core/in_app_agent", "Enabled Full Phone Pilot + Floating Voice Orb")
+                repository.logAction("core/in_app_agent", "Enabled Animated Floating Iron Man 1-Tap Silent Control")
             }
         } else {
             stopInAppTaskAgent(disablePilot = true)
             if (!settings.value.lockScreenListeningEnabled) {
                 com.example.core.voice.JarvisWakeWordService.stop(appContext)
             }
-            val msg = "স্যার, হ্যান্ডস-ফ্রি পাইলট বন্ধ করা হয়েছে।"
+            val msg = "স্যার, ফ্লোটিং আয়রন-ম্যান কন্ট্রোল বন্ধ করা হয়েছে।"
             viewModelScope.launch {
                 repository.addMessage(MessageRole.JARVIS, msg, InteractionMode.HUD)
                 runCatching { voiceEngine.speak(msg) }

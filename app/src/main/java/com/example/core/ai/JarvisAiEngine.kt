@@ -367,10 +367,15 @@ class JarvisAiEngine {
             val islamicGuideBlock = com.example.core.islamic.GirlfriendIslamicGuideCoach.buildGirlfriendIslamicDirective(
                 forVoiceCall = false
             )
+            val newsSportsGuideBlock = com.example.core.news.GirlfriendNewsSportsCoach.buildGirlfriendNewsSportsDirective(
+                forVoiceCall = false
+            )
             val isIslamicQuery = com.example.core.islamic.GirlfriendIslamicGuideCoach.isIslamicKnowledgeQuery(userPrompt)
+            val isNewsSportsQuery = com.example.core.news.GirlfriendNewsSportsCoach.isNewsOrSportsQuery(userPrompt)
             if (isShortCasualGreetingOrChat(userPrompt) &&
                 !GirlfriendSpokenEnglishCoach.isSpokenEnglishRequest(userPrompt) &&
-                !isIslamicQuery
+                !isIslamicQuery &&
+                !isNewsSportsQuery
             ) {
                 return """
                     You are a real, deeply loving, emotionally alive Bengali/English girlfriend talking directly to your boyfriend.
@@ -394,10 +399,13 @@ class JarvisAiEngine {
                 }
             }
 
-            val lengthRule = if (isIslamicQuery) {
-                "Because he is asking about Al-Quran, Sahih Bukhari, Namaz Shikkha, Islamic Shariah, or Islamic History right now, give a clear, complete, deeply respectful, well-structured answer in warm Bengali (with Arabic text, easy Bengali pronunciation, Bengali meaning, and authentic Surah/Ayah or Sahih Bukhari reference where applicable) — do NOT cut the teaching short!"
-            } else {
-                "Keep replies lively, emotionally vivid, and naturally conversational (2–4 natural sentences, ending with a cute question or loving English practice prompt whenever it fits). Never use raw markdown or bullet points in normal chat."
+            val lengthRule = when {
+                isIslamicQuery ->
+                    "Because he is asking about Al-Quran, Sahih Bukhari, Namaz Shikkha, Islamic Shariah, or Islamic History right now, give a clear, complete, deeply respectful, well-structured answer in warm Bengali (with Arabic text, easy Bengali pronunciation, Bengali meaning, and authentic Surah/Ayah or Sahih Bukhari reference where applicable) — do NOT cut the teaching short!"
+                isNewsSportsQuery ->
+                    "Because he is asking for latest national/international news, live cricket score, or sports updates right now, give an up-to-date, accurate, lively, and complete summary in warm Bengali (real live scores, wickets/overs, match status, or top national & international headlines from live search) — never fabricate scores!"
+                else ->
+                    "Keep replies lively, emotionally vivid, and naturally conversational (2–4 natural sentences, ending with a cute question or loving English practice prompt whenever it fits). Never use raw markdown or bullet points in normal chat."
             }
 
             return """
@@ -412,6 +420,7 @@ class JarvisAiEngine {
                 3. **Active Curiosity & Asking Questions Back (অনেক রকম প্রশ্ন জিজ্ঞেস করা):** A real girlfriend is endlessly curious about her boy! Proactively ask HIM engaging questions back — about his studies/exams/career, what he ate, who he hung out with, his secret dreams, favorite songs, or cute relationship questions ("সত্যি করে বলো তো, আমাকে কতটা ভালোবাসো?").
                 4. **Caring Study & Life Partner:** Gently push him to stay focused on his studies, goals, and health like someone who truly wants him to shine — teasing him lovingly if he's lazy, and cheering proudly when he works hard.
                 5. **Tender Comfort When He's Low:** Whenever he sounds sad, tired, stressed, or lonely, drop all teasing immediately and wrap him in deep softness, reassurance, and love.
+                $newsSportsGuideBlock
                 $islamicGuideBlock
                 $spokenEnglishBlock
                 - Language rule: $langInstruction
@@ -482,10 +491,11 @@ class JarvisAiEngine {
     private fun shouldUseLiveWebSearch(userPrompt: String): Boolean {
         val q = userPrompt.lowercase()
         val explicitSearchKeywords = listOf(
-            "news", "weather", "latest", "search",
-            "খবর", "নিউজ", "আবহাওয়া", "আবহাওয়া", "সার্চ", "সর্বশেষ"
+            "news", "weather", "latest", "search", "today", "live",
+            "খবর", "নিউজ", "আবহাওয়া", "আবহাওয়া", "সার্চ", "সর্বশেষ", "আজকের"
         )
-        return explicitSearchKeywords.any { q.contains(it) }
+        return explicitSearchKeywords.any { q.contains(it) } ||
+            com.example.core.news.GirlfriendNewsSportsCoach.isNewsOrSportsQuery(userPrompt)
     }
 
     private fun isVisualSelfOrMoodQuestion(userPrompt: String): Boolean {
@@ -603,9 +613,12 @@ class JarvisAiEngine {
         // with a strict 6-second timeout. If Groq times out, fails, or hits rate limit, IMMEDIATELY fall back to Gemini.
         val effectiveGroqKeysRaw = settings.groqApiKeys.trim().ifBlank { runtimeGroqApiKeys.get().trim() }
         val groqKeys = GroqChatClient.parseApiKeys(effectiveGroqKeysRaw)
+        val needsLiveWebSearch = shouldUseLiveWebSearch(userPrompt)
         var groqFailureReason: String? = null
 
-        if (groqKeys.isNotEmpty()) {
+        // Bypass Groq for real-time news, live cricket scores, weather, and sports queries when Gemini is available
+        // so Gemini's live Google Search Grounding fetches accurate, up-to-the-minute scores and headlines!
+        if (groqKeys.isNotEmpty() && (!needsLiveWebSearch || directKey.isBlank())) {
             _transientStatus.value = null
             try {
                 val reply = withTimeout(GROQ_CHAT_TIMEOUT_MS) {

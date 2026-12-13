@@ -151,6 +151,102 @@ data class VideoCriticReport(
     }.toString()
 }
 
+/**
+ * High-viral remake prompt & rewritten script pack generated directly from an analyzed user video.
+ * Designed so the creator can copy ready-made scripts & English AI video prompts (Veo/Sora/Kling/Runway/Pika)
+ * to recreate a higher-view version of ANY uploaded video.
+ */
+data class VideoViralRemakePack(
+    val sourceVideoName: String,
+    val isVerticalShorts: Boolean,
+    val originalScore: Int,
+    val projectedViralScore: Int,
+    val estimatedViewBoostBn: String,
+    val whyMoreViewsBn: String,
+    val videoConceptTitleBn: String,
+    val viralHook3SecBn: String,
+    val fullRemakeScriptBn: String,
+    val masterAiVideoPrompt: String,
+    val sceneByScenePrompts: List<String>,
+    val thumbnailPrompt: String,
+    val bgmAndEditingTipsBn: String,
+    val upgradedTitles: List<String>,
+    val seoDescription: String,
+    val tags: List<String>,
+    val voiceSummaryBn: String
+) {
+    fun buildCopyAllText(): String = buildString {
+        append("🚀 ভাইরাল রিমেক প্রম্পট ও স্ক্রিপ্ট প্যাক\n")
+        append("🎯 শিরোনাম: $videoConceptTitleBn\n")
+        append("📈 স্কোর উন্নতি: $originalScore% → $projectedViralScore% ($estimatedViewBoostBn)\n\n")
+        append("⚡ নতুন ৩-সেকেন্ড ভাইরাল হুক (বাংলা):\n$viralHook3SecBn\n\n")
+        append("📜 সম্পূর্ণ নতুন সাজানো স্ক্রিপ্ট (বাংলা):\n$fullRemakeScriptBn\n\n")
+        append("🎬 MASTER AI VIDEO PROMPT (Veo / Sora / Kling / Runway / Pika):\n$masterAiVideoPrompt\n\n")
+        if (sceneByScenePrompts.isNotEmpty()) {
+            append("🎞️ SCENE-BY-SCENE AI VIDEO PROMPTS:\n")
+            sceneByScenePrompts.forEachIndexed { idx, scene ->
+                append("Scene ${idx + 1}: $scene\n\n")
+            }
+        }
+        if (thumbnailPrompt.isNotBlank()) {
+            append("🖼️ THUMBNAIL AI PROMPT:\n$thumbnailPrompt\n\n")
+        }
+        if (bgmAndEditingTipsBn.isNotBlank()) {
+            append("🎵 BGM ও এডিটিং টিপস:\n$bgmAndEditingTipsBn\n\n")
+        }
+        if (upgradedTitles.isNotEmpty()) {
+            append("🔥 আপগ্রেডেড ভাইরাল টাইটেল:\n")
+            upgradedTitles.forEachIndexed { i, t -> append("${i + 1}. $t\n") }
+        }
+    }.trim()
+
+    fun toBlueprintPayload(bestTimeLabelBn: String): ViralBlueprintPayload {
+        val allPrompts = buildList {
+            if (masterAiVideoPrompt.isNotBlank()) add("MASTER PROMPT: $masterAiVideoPrompt")
+            addAll(sceneByScenePrompts)
+        }
+        return ViralBlueprintPayload(
+            topicTitle = videoConceptTitleBn.ifBlank { sourceVideoName },
+            format = if (isVerticalShorts) StudioVideoFormat.SHORTS else StudioVideoFormat.LONG,
+            whyViralBn = "$estimatedViewBoostBn — $whyMoreViewsBn",
+            hook3SecBn = viralHook3SecBn,
+            fullScriptBn = fullRemakeScriptBn,
+            aiVideoPrompts = allPrompts,
+            thumbnailPrompt = thumbnailPrompt,
+            titles = upgradedTitles,
+            seoDescription = seoDescription,
+            tags = tags,
+            hashtags = if (isVerticalShorts) {
+                listOf("#Shorts", "#BanglaViral", "#ViralRemake", "#TrendingBangla")
+            } else {
+                listOf("#BanglaVideo", "#YouTubeBangla", "#ViralRemake", "#Trending")
+            },
+            bestTimeLabelBn = bestTimeLabelBn,
+            voiceSummaryBn = voiceSummaryBn
+        )
+    }
+
+    fun toJson(): String = JSONObject().apply {
+        put("sourceVideoName", sourceVideoName)
+        put("isVerticalShorts", isVerticalShorts)
+        put("originalScore", originalScore)
+        put("projectedViralScore", projectedViralScore)
+        put("estimatedViewBoostBn", estimatedViewBoostBn)
+        put("whyMoreViewsBn", whyMoreViewsBn)
+        put("videoConceptTitleBn", videoConceptTitleBn)
+        put("viralHook3SecBn", viralHook3SecBn)
+        put("fullRemakeScriptBn", fullRemakeScriptBn)
+        put("masterAiVideoPrompt", masterAiVideoPrompt)
+        put("sceneByScenePrompts", JSONArray(sceneByScenePrompts))
+        put("thumbnailPrompt", thumbnailPrompt)
+        put("bgmAndEditingTipsBn", bgmAndEditingTipsBn)
+        put("upgradedTitles", JSONArray(upgradedTitles))
+        put("seoDescription", seoDescription)
+        put("tags", JSONArray(tags))
+        put("voiceSummaryBn", voiceSummaryBn)
+    }.toString()
+}
+
 data class ChannelBrandingKit(
     val niche: String,
     val channelNames: List<String>,

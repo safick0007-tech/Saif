@@ -16,6 +16,7 @@ import com.example.core.ytstudio.PeakPublishSlot
 import com.example.core.ytstudio.StudioSubTab
 import com.example.core.ytstudio.StudioVideoFormat
 import com.example.core.ytstudio.VideoCriticReport
+import com.example.core.ytstudio.VideoViralRemakePack
 import com.example.core.ytstudio.ViralBlueprintPayload
 import com.example.core.ytstudio.ViralMessageType
 import com.example.core.ytstudio.ViralVideoTrendItem
@@ -71,6 +72,8 @@ data class YouTubeStudioUiState(
     val pickedVideoName: String = "",
     val videoGoalNote: String = "",
     val activeVideoReport: VideoCriticReport? = null,
+    val isGeneratingVideoRemake: Boolean = false,
+    val activeVideoRemake: VideoViralRemakePack? = null,
     val isGeneratingChannelKit: Boolean = false,
     val channelNicheInput: String = "",
     val activeChannelKit: ChannelBrandingKit? = null,
@@ -454,7 +457,9 @@ class YouTubeStudioViewModel(application: Application) : AndroidViewModel(applic
             it.copy(
                 pickedVideoUri = uri.toString(),
                 pickedVideoName = name,
-                statusBanner = "ভিডিও সিলেক্ট হয়েছে: $name — এখন 'ভিডিও রিভিউ করুন' চাপুন।"
+                activeVideoReport = null,
+                activeVideoRemake = null,
+                statusBanner = "ভিডিও সিলেক্ট হয়েছে: $name — এখন 'ভিডিও চেক করে ভুল-ঠিক ও গাইডলাইন দিন' চাপুন।"
             )
         }
     }
@@ -472,7 +477,13 @@ class YouTubeStudioViewModel(application: Application) : AndroidViewModel(applic
         if (_uiState.value.isReviewingVideo) return
 
         viewModelScope.launch {
-            _uiState.update { it.copy(isReviewingVideo = true, statusBanner = null) }
+            _uiState.update {
+                it.copy(
+                    isReviewingVideo = true,
+                    activeVideoRemake = null,
+                    statusBanner = null
+                )
+            }
             try {
                 val settings = currentSettingsOrNull()
                 val report = studioEngine.reviewUserVideo(
@@ -519,6 +530,104 @@ class YouTubeStudioViewModel(application: Application) : AndroidViewModel(applic
                     )
                 }
             }
+        }
+    }
+
+    /**
+     * Generates a brand-new high-viral remake script + external AI video prompts (Veo/Sora/Kling/Runway)
+     * directly from the analyzed video report so the user can recreate ANY video for much higher views.
+     */
+    fun generateViralRemakePrompt(speakCallback: ((String) -> Unit)? = null) {
+        if (_uiState.value.isGeneratingVideoRemake) return
+        val existingReport = _uiState.value.activeVideoReport
+        val pickedUri = _uiState.value.pickedVideoUri
+        if (existingReport == null && pickedUri.isBlank()) {
+            _uiState.update {
+                it.copy(statusBanner = "প্রথমে গ্যালারি থেকে যেকোনো একটি ভিডিও সিলেক্ট ও রিভিউ করুন।")
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isGeneratingVideoRemake = true,
+                    statusBanner = "🚀 আপনার ভিডিওর ভুলগুলো ঠিক করে নতুন ভাইরাল স্ক্রিপ্ট ও AI প্রম্পট সাজানো হচ্ছে..."
+                )
+            }
+            try {
+                val settings = currentSettingsOrNull()
+                val report = existingReport ?: studioEngine.reviewUserVideo(
+                    context = appContext,
+                    videoUri = Uri.parse(pickedUri),
+                    userGoalNote = _uiState.value.videoGoalNote,
+                    settings = settings
+                ).also { freshlyReviewed ->
+                    _uiState.update {
+                        it.copy(
+                            pickedVideoName = freshlyReviewed.videoName,
+                            activeVideoReport = freshlyReviewed
+                        )
+                    }
+                }
+
+                val remake = studioEngine.generateViralRemakeFromVideo(
+                    report = report,
+                    userGoalNote = _uiState.value.videoGoalNote,
+                    settings = settings
+                )
+                val format = if (remake.isVerticalShorts) StudioVideoFormat.SHORTS else StudioVideoFormat.LONG
+                val topPeakSlot = studioEngine.recommendBestPeakSlots(format).firstOrNull()?.labelBn.orEmpty()
+                val blueprintEquivalent = remake.toBlueprintPayload(topPeakSlot)
+
+                repository.insertYouTubeViralMessage(
+                    YouTubeViralMessageEntity(
+                        messageType = ViralMessageType.BLUEPRINT.name,
+                        headline = "🚀 ভাইরাল রিমেক প্রম্পট (${remake.originalScore}% → ${remake.projectedViralScore}%): ${remake.videoConceptTitleBn.take(34)}",
+                        summaryBn = "${remake.estimatedViewBoostBn}। ${remake.whyMoreViewsBn}",
+                        bodyDetailBn = remake.buildCopyAllText(),
+                        topicQuery = remake.videoConceptTitleBn,
+                        payloadJson = blueprintEquivalent.toJson(),
+                        isRead = true
+                    )
+                )
+
+                _uiState.update {
+                    it.copy(
+                        isGeneratingVideoRemake = false,
+                        activeVideoRemake = remake,
+                        statusBanner = "✨ নতুন ভাইরাল রিমেক স্ক্রিপ্ট ও প্রম্পট রেডি! লক্ষ্য স্কোর: ${remake.projectedViralScore}/100"
+                    )
+                }
+                speakCallback?.invoke(
+                    remake.voiceSummaryBn.ifBlank {
+                        "স্যার, আপনার ভিডিওর ভুলগুলো ঠিক করে নতুন ভাইরাল স্ক্রিপ্ট এবং AI ভিডিও প্রম্পট সাজিয়ে দিয়েছি। কপি করে নতুন ভিডিও বানালেই ভিউ অনেক বাড়বে!"
+                    }
+                )
+            } catch (e: Exception) {
+                Log.e(TAG, "Viral remake generation failed: ${e.message}", e)
+                _uiState.update {
+                    it.copy(
+                        isGeneratingVideoRemake = false,
+                        statusBanner = "ভাইরাল প্রম্পট তৈরি করতে সমস্যা হয়েছে: ${e.message}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun openRemakeInBlueprintTab(remake: VideoViralRemakePack) {
+        val format = if (remake.isVerticalShorts) StudioVideoFormat.SHORTS else StudioVideoFormat.LONG
+        val topPeakSlot = studioEngine.recommendBestPeakSlots(format).firstOrNull()?.labelBn.orEmpty()
+        val blueprint = remake.toBlueprintPayload(topPeakSlot)
+        _uiState.update {
+            it.copy(
+                activeBlueprint = blueprint,
+                blueprintTopicInput = blueprint.topicTitle,
+                blueprintFormat = blueprint.format,
+                selectedSubTab = StudioSubTab.AI_PROMPT,
+                statusBanner = "নতুন ভাইরাল রিমেক প্রম্পট AI প্রম্পট ট্যাবে খোলা হয়েছে!"
+            )
         }
     }
 

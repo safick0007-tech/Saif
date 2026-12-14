@@ -18,6 +18,8 @@ private const val KEY_GEMINI_ENC = "gemini_api_key_enc"
 private const val KEY_GEMINI_PLAIN_FALLBACK = "gemini_api_key_fallback"
 private const val KEY_GEMINI_MODEL = "direct_gemini_model"
 private const val KEY_GEMINI_VERIFIED = "gemini_key_verified"
+private const val KEY_GROQ_ENC = "groq_api_keys_enc"
+private const val KEY_GROQ_PLAIN_FALLBACK = "groq_api_keys_fallback"
 private const val DEFAULT_MODEL = "gemini-3.8-flash"
 
 /**
@@ -102,6 +104,48 @@ object PermanentKeyStore {
             prefs.getBoolean(KEY_GEMINI_VERIFIED, false) && getGeminiApiKey(context).isNotBlank()
         } catch (_: Exception) {
             false
+        }
+    }
+
+    fun saveGroqApiKeys(context: Context, rawGroqKeys: String) {
+        val clean = rawGroqKeys.trim()
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val editor = prefs.edit()
+        if (clean.isBlank()) {
+            editor.remove(KEY_GROQ_ENC)
+            editor.remove(KEY_GROQ_PLAIN_FALLBACK)
+        } else {
+            val encrypted = encryptWithKeystore(clean)
+            if (encrypted != null) {
+                editor.putString(KEY_GROQ_ENC, encrypted)
+                editor.remove(KEY_GROQ_PLAIN_FALLBACK)
+            } else {
+                editor.putString(
+                    KEY_GROQ_PLAIN_FALLBACK,
+                    Base64.encodeToString(clean.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+                )
+            }
+        }
+        editor.apply()
+    }
+
+    fun getGroqApiKeys(context: Context): String {
+        return try {
+            val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val enc = prefs.getString(KEY_GROQ_ENC, null)
+            if (!enc.isNullOrBlank()) {
+                decryptWithKeystore(enc)?.trim().orEmpty()
+            } else {
+                val fallback = prefs.getString(KEY_GROQ_PLAIN_FALLBACK, null)
+                if (!fallback.isNullOrBlank()) {
+                    String(Base64.decode(fallback, Base64.DEFAULT), Charsets.UTF_8).trim()
+                } else {
+                    ""
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(STORE_TAG, "Could not read permanent Groq keys: ${e.message}")
+            ""
         }
     }
 

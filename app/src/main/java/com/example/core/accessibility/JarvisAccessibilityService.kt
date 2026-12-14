@@ -56,11 +56,16 @@ class JarvisAccessibilityService : AccessibilityService() {
 
     private var activeOverlayView: View? = null
     private var agentStopBannerView: View? = null
+    private var agentCaptionCard: LinearLayout? = null
+    private var agentCaptionBorder: GradientDrawable? = null
     private var agentStopStatusText: TextView? = null
+    private var agentUserCaptionText: TextView? = null
+    private var agentJarvisCaptionText: TextView? = null
     private var agentOrbButton: AnimatedIronManOrbView? = null
     private var agentOrbAutoHideRunnable: Runnable? = null
     private var agentStopCallback: (() -> Unit)? = null
     private var agentVoiceCallback: (() -> Unit)? = null
+    private var isCaptionPlacedRightOfOrb: Boolean = false
 
     @Volatile
     private var lastExternalSnapshotAtMs: Long = 0L
@@ -1537,9 +1542,11 @@ class JarvisAccessibilityService : AccessibilityService() {
      *
      * Floats over WhatsApp, YouTube, Chrome, Instagram, or Home Screen:
      * - Animated Iron Man helmet with glowing blinking/flickering eyes & moving articulated jaw/lips!
-     * - Single Tap: Launches 100% foreground, ZERO-BEEP FloatingJarvisCommandActivity right over the current app!
+     * - Single Tap: Triggers 100% ZERO-BEEP, ZERO-POPUP `FloatingIronManMicService` directly!
+     * - Live Side Caption Bubble: Displays both what the user spoke (`আপনি: ...`) and JARVIS's reply
+     *   (`JARVIS: ...`) cleanly right beside the floating Iron Man logo — auto-flipping left/right on drag.
      * - Drag anywhere: Smoothly reposition so it never covers WhatsApp's Send button or controls.
-     * - Long Press: Cleanly disables the Floating Iron Man Orb.
+     * - Long Press: Cleanly disables the Floating Iron Man Orb & stops mic service.
      * - Automatically hides on Banking/UPI/Password screens via Safety Shield.
      */
     fun showAgentStopBannerOverlay(
@@ -1571,20 +1578,63 @@ class JarvisAccessibilityService : AccessibilityService() {
                     gravity = Gravity.CENTER_VERTICAL
                 }
 
-                val statusPill = TextView(this).apply {
-                    text = statusText.take(36)
-                    setTextColor(Color.parseColor("#E6FCFF"))
-                    textSize = 11.5f
-                    typeface = Typeface.DEFAULT_BOLD
-                    setPadding(dp(11), dp(6), dp(11), dp(6))
-                    maxLines = 1
-                    background = GradientDrawable().apply {
-                        setColor(Color.parseColor("#EC061422"))
-                        cornerRadius = dp(18).toFloat()
-                        setStroke(dp(1), Color.parseColor("#00E5FF"))
+                val captionBg = GradientDrawable().apply {
+                    setColor(Color.parseColor("#F0071524"))
+                    cornerRadius = dp(16).toFloat()
+                    setStroke(dp(1), Color.parseColor("#00E5FF"))
+                }
+
+                val captionCard = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(12), dp(8), dp(12), dp(8))
+                    background = captionBg
+                    elevation = dp(6).toFloat()
+                    visibility = if (statusText.isNotBlank()) View.VISIBLE else View.GONE
+                    setOnClickListener {
+                        // Tap caption card anytime to tuck it neatly away while keeping the Iron Man logo visible
+                        FloatingIronManBridge.clearCaptionsOnly()
+                        this.visibility = View.GONE
                     }
+                }
+
+                val maxCaptionWidth = dp(224)
+
+                val statusLabel = TextView(this).apply {
+                    text = statusText.take(42)
+                    setTextColor(Color.parseColor("#6CEBFF"))
+                    textSize = 10.5f
+                    typeface = Typeface.DEFAULT_BOLD
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    maxWidth = maxCaptionWidth
                     visibility = if (statusText.isNotBlank()) View.VISIBLE else View.GONE
                 }
+
+                val userCaptionView = TextView(this).apply {
+                    setTextColor(Color.parseColor("#8CF6FF"))
+                    textSize = 12f
+                    typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                    maxLines = 3
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    maxWidth = maxCaptionWidth
+                    setPadding(0, dp(3), 0, 0)
+                    visibility = View.GONE
+                }
+
+                val jarvisCaptionView = TextView(this).apply {
+                    setTextColor(Color.parseColor("#FFF8DC"))
+                    textSize = 12f
+                    typeface = Typeface.SANS_SERIF
+                    maxLines = 6
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    maxWidth = maxCaptionWidth
+                    setPadding(0, dp(4), 0, 0)
+                    visibility = View.GONE
+                }
+
+                captionCard.addView(statusLabel)
+                captionCard.addView(userCaptionView)
+                captionCard.addView(jarvisCaptionView)
 
                 // Medium size (76dp) so the glowing Iron Man eyes & moving jaw/lips look vivid and awesome!
                 val orbSize = dp(76)
@@ -1596,14 +1646,36 @@ class JarvisAccessibilityService : AccessibilityService() {
                     )
                 }
 
-                val pillParams = LinearLayout.LayoutParams(
+                val captionParamsLeft = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { marginEnd = dp(6) }
+                ).apply { marginEnd = dp(8) }
                 val orbParams = LinearLayout.LayoutParams(orbSize, orbSize)
 
-                rootRow.addView(statusPill, pillParams)
+                isCaptionPlacedRightOfOrb = false
+                rootRow.addView(captionCard, captionParamsLeft)
                 rootRow.addView(orbView, orbParams)
+
+                fun placeCaptionSide(placeOnRight: Boolean) {
+                    if (isCaptionPlacedRightOfOrb == placeOnRight) return
+                    isCaptionPlacedRightOfOrb = placeOnRight
+                    rootRow.removeAllViews()
+                    if (placeOnRight) {
+                        val rightParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { marginStart = dp(8) }
+                        rootRow.addView(orbView, orbParams)
+                        rootRow.addView(captionCard, rightParams)
+                    } else {
+                        val leftParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { marginEnd = dp(8) }
+                        rootRow.addView(captionCard, leftParams)
+                        rootRow.addView(orbView, orbParams)
+                    }
+                }
 
                 val metrics = resources.displayMetrics
                 val params = WindowManager.LayoutParams(
@@ -1619,7 +1691,7 @@ class JarvisAccessibilityService : AccessibilityService() {
                     y = (metrics.heightPixels * 0.34f).toInt()
                 }
 
-                // Drag + Single-Tap (1-Tap Silent Foreground Command Sheet) + Long-Press (Turn Off Orb)
+                // Drag + Single-Tap (Zero-Beep Direct Mic Listen) + Long-Press (Turn Off Orb)
                 var downRawX = 0f
                 var downRawY = 0f
                 var startX = 0
@@ -1628,6 +1700,7 @@ class JarvisAccessibilityService : AccessibilityService() {
                 var longPressFired = false
                 val longPressRunnable = Runnable {
                     longPressFired = true
+                    FloatingIronManMicService.stop(this@JarvisAccessibilityService)
                     agentStopCallback?.invoke()
                 }
 
@@ -1653,6 +1726,9 @@ class JarvisAccessibilityService : AccessibilityService() {
                             if (moved) {
                                 params.x = (startX + dx).coerceIn(0, (metrics.widthPixels - orbSize).coerceAtLeast(0))
                                 params.y = (startY + dy).coerceIn(dp(40), (metrics.heightPixels - orbSize - dp(40)).coerceAtLeast(dp(40)))
+                                // Flip caption card to right side of orb if orb is dragged into left half of screen
+                                val orbCenterFromRight = params.x + orbSize / 2
+                                placeCaptionSide(orbCenterFromRight > metrics.widthPixels / 2)
                                 runCatching { wm.updateViewLayout(rootRow, params) }
                             }
                             true
@@ -1664,7 +1740,7 @@ class JarvisAccessibilityService : AccessibilityService() {
                                 if (cb != null) {
                                     cb.invoke()
                                 } else {
-                                    FloatingJarvisCommandActivity.launchOverCurrentApp(this@JarvisAccessibilityService)
+                                    FloatingIronManMicService.triggerSilentListen(this@JarvisAccessibilityService)
                                 }
                             }
                             true
@@ -1675,28 +1751,78 @@ class JarvisAccessibilityService : AccessibilityService() {
 
                 wm.addView(rootRow, params)
                 agentStopBannerView = rootRow
-                agentStopStatusText = statusPill
+                agentCaptionCard = captionCard
+                agentCaptionBorder = captionBg
+                agentStopStatusText = statusLabel
+                agentUserCaptionText = userCaptionView
+                agentJarvisCaptionText = jarvisCaptionView
                 agentOrbButton = orbView
-                scheduleStatusPillAutoFade(isListeningNow)
+                scheduleCaptionAutoFade(keepVisible = isListeningNow, delayMs = 3_200L)
 
-                // Drive 60fps Iron Man eyes twinkle & jaw/lips lip-sync live from FloatingIronManBridge
+                // Drive 60fps Iron Man eyes twinkle, moving lips & Live Side Captions from FloatingIronManBridge
                 orbVisualCollectJob?.cancel()
                 orbVisualCollectJob = overlayScope.launch {
                     FloatingIronManBridge.visualState.collect { vis ->
                         val orb = agentOrbButton ?: return@collect
-                        // Temporarily hide floating orb while the bottom sheet displays its own matching Iron Man avatar
-                        agentStopBannerView?.visibility = if (vis.isCommandSheetOpen) View.INVISIBLE else View.VISIBLE
+                        agentStopBannerView?.visibility = View.VISIBLE
                         orb.setOrbAnimationState(mode = vis.mode, voiceLevel = vis.voiceLevel)
-                        if (vis.statusText.isNotBlank() && !vis.isCommandSheetOpen) {
-                            agentStopStatusText?.let { pill ->
-                                pill.text = vis.statusText.take(36)
-                                pill.visibility = View.VISIBLE
+
+                        val borderColor = when (vis.mode) {
+                            IronManOrbAnimMode.LISTENING -> Color.parseColor("#00E676")
+                            IronManOrbAnimMode.THINKING -> Color.parseColor("#00E5FF")
+                            IronManOrbAnimMode.SPEAKING -> Color.parseColor("#FFD54F")
+                            IronManOrbAnimMode.IDLE -> Color.parseColor("#00B8D4")
+                        }
+                        agentCaptionBorder?.setStroke(dp(1), borderColor)
+
+                        val statusTextVal = vis.statusText.trim()
+                        val userTextVal = vis.userTranscript.trim()
+                        val jarvisTextVal = vis.jarvisReply.trim()
+
+                        agentStopStatusText?.let { st ->
+                            if (statusTextVal.isNotBlank()) {
+                                st.text = statusTextVal.take(44)
+                                st.setTextColor(borderColor)
+                                st.visibility = View.VISIBLE
+                            } else {
+                                st.visibility = View.GONE
                             }
-                            scheduleStatusPillAutoFade(
-                                keepVisible = vis.mode == IronManOrbAnimMode.LISTENING ||
-                                    vis.mode == IronManOrbAnimMode.SPEAKING ||
-                                    vis.mode == IronManOrbAnimMode.THINKING
-                            )
+                        }
+
+                        agentUserCaptionText?.let { uv ->
+                            if (userTextVal.isNotBlank()) {
+                                uv.text = "আপনি: $userTextVal"
+                                uv.visibility = View.VISIBLE
+                            } else {
+                                uv.visibility = View.GONE
+                            }
+                        }
+
+                        agentJarvisCaptionText?.let { jv ->
+                            if (jarvisTextVal.isNotBlank()) {
+                                jv.text = "JARVIS: $jarvisTextVal"
+                                jv.visibility = View.VISIBLE
+                            } else {
+                                jv.visibility = View.GONE
+                            }
+                        }
+
+                        val hasAnyCaption = statusTextVal.isNotBlank() ||
+                            userTextVal.isNotBlank() ||
+                            jarvisTextVal.isNotBlank()
+
+                        agentCaptionCard?.visibility = if (hasAnyCaption) View.VISIBLE else View.GONE
+
+                        if (hasAnyCaption) {
+                            val isActiveMode = vis.mode == IronManOrbAnimMode.LISTENING ||
+                                vis.mode == IronManOrbAnimMode.THINKING ||
+                                vis.mode == IronManOrbAnimMode.SPEAKING
+                            val fadeDelay = if (userTextVal.isNotBlank() || jarvisTextVal.isNotBlank()) {
+                                9_500L
+                            } else {
+                                3_200L
+                            }
+                            scheduleCaptionAutoFade(keepVisible = isActiveMode, delayMs = fadeDelay)
                         }
                     }
                 }
@@ -1714,19 +1840,27 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     private fun updateFloatingOrbVisuals(statusText: String, isListeningNow: Boolean) {
-        agentStopStatusText?.let { pill ->
+        val currentBridge = FloatingIronManBridge.visualState.value
+        val hasConversation = currentBridge.userTranscript.isNotBlank() || currentBridge.jarvisReply.isNotBlank()
+
+        agentStopStatusText?.let { st ->
             if (statusText.isNotBlank()) {
-                pill.text = statusText.take(36)
-                pill.visibility = View.VISIBLE
-            } else {
-                pill.visibility = View.GONE
+                st.text = statusText.take(44)
+                st.visibility = View.VISIBLE
+            } else if (!hasConversation) {
+                st.visibility = View.GONE
             }
         }
+        if (statusText.isNotBlank() || hasConversation) {
+            agentCaptionCard?.visibility = View.VISIBLE
+        } else {
+            agentCaptionCard?.visibility = View.GONE
+        }
         agentOrbButton?.let { orb ->
-            val currentBridge = FloatingIronManBridge.visualState.value
             val targetMode = when {
                 isListeningNow -> IronManOrbAnimMode.LISTENING
                 currentBridge.mode == IronManOrbAnimMode.SPEAKING -> IronManOrbAnimMode.SPEAKING
+                currentBridge.mode == IronManOrbAnimMode.THINKING -> IronManOrbAnimMode.THINKING
                 else -> IronManOrbAnimMode.IDLE
             }
             orb.setOrbAnimationState(
@@ -1734,18 +1868,23 @@ class JarvisAccessibilityService : AccessibilityService() {
                 voiceLevel = if (isListeningNow) maxOf(currentBridge.voiceLevel, 0.35f) else currentBridge.voiceLevel
             )
         }
-        scheduleStatusPillAutoFade(isListeningNow)
+        scheduleCaptionAutoFade(
+            keepVisible = isListeningNow ||
+                currentBridge.mode == IronManOrbAnimMode.SPEAKING ||
+                currentBridge.mode == IronManOrbAnimMode.THINKING,
+            delayMs = if (hasConversation) 9_500L else 3_200L
+        )
     }
 
-    private fun scheduleStatusPillAutoFade(keepVisible: Boolean) {
+    private fun scheduleCaptionAutoFade(keepVisible: Boolean, delayMs: Long = 3_200L) {
         agentOrbAutoHideRunnable?.let { mainHandler.removeCallbacks(it) }
         agentOrbAutoHideRunnable = null
         if (!keepVisible) {
             val r = Runnable {
-                agentStopStatusText?.visibility = View.GONE
+                agentCaptionCard?.visibility = View.GONE
             }
             agentOrbAutoHideRunnable = r
-            mainHandler.postDelayed(r, 2_800L)
+            mainHandler.postDelayed(r, delayMs)
         }
     }
 
@@ -1757,10 +1896,15 @@ class JarvisAccessibilityService : AccessibilityService() {
         FloatingIronManBridge.resetToIdle()
         val view = agentStopBannerView ?: return
         agentStopBannerView = null
+        agentCaptionCard = null
+        agentCaptionBorder = null
         agentStopStatusText = null
+        agentUserCaptionText = null
+        agentJarvisCaptionText = null
         agentOrbButton = null
         agentStopCallback = null
         agentVoiceCallback = null
+        isCaptionPlacedRightOfOrb = false
         mainHandler.post {
             try {
                 val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager

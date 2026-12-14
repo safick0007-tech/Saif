@@ -197,6 +197,14 @@ class VoiceEngine(
             tts = TextToSpeech(context.applicationContext) { status ->
                 if (status == TextToSpeech.SUCCESS) {
                     ttsReady = true
+                    runCatching {
+                        tts?.setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .build()
+                        )
+                    }
                     tts?.setPitch(currentSettings.ttsPitch.coerceIn(0.5f, 2.0f))
                     tts?.setSpeechRate(currentSettings.ttsSpeed.coerceIn(0.5f, 2.0f))
                     tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
@@ -2229,10 +2237,11 @@ class VoiceEngine(
                     .ifBlank { PermanentKeyStore.getGeminiApiKey(context).trim() }
 
                 if (!com.example.core.ai.GeminiKeyRotator.hasAnyConfiguredKeys(rawGeminiKeys)) {
-                    val missingMsg = "Gemini Studio Voice ($voiceName) requires your Gemini API Key in Control → Direct Gemini AI."
-                    _ttsEngineStatus.value = "Gemini API Key Required ($voiceName)"
-                    onVoiceStatusNotice(missingMsg)
-                    onSpeechCompleted()
+                    speakNativeAndroidTts(
+                        cleanText = cleanText,
+                        settings = settingsSnapshot,
+                        fallbackReason = "JARVIS Native Voice"
+                    )
                     return@launch
                 }
 
@@ -2258,56 +2267,57 @@ class VoiceEngine(
                             settings = settingsSnapshot,
                             statusLabel = "Gemini Voice • ${result.voiceName}",
                             wavEnvelope = envelope,
-                            onPlaybackFailed = { errDetail ->
+                            onPlaybackFailed = { _ ->
                                 scope.launch {
-                                    val err = "Gemini Voice playback interrupted: $errDetail"
-                                    _ttsEngineStatus.value = err
-                                    onVoiceStatusNotice(err)
-                                    onSpeechCompleted()
+                                    speakNativeAndroidTts(
+                                        cleanText = cleanText,
+                                        settings = settingsSnapshot,
+                                        fallbackReason = "JARVIS Native Voice (Fallback)"
+                                    )
                                 }
                             }
                         )
                         if (started) return@launch
-                        val err = "Gemini Studio Voice could not initialize audio output."
-                        _ttsEngineStatus.value = err
-                        onVoiceStatusNotice(err)
-                        onSpeechCompleted()
+                        speakNativeAndroidTts(
+                            cleanText = cleanText,
+                            settings = settingsSnapshot,
+                            fallbackReason = "JARVIS Native Voice (Fallback)"
+                        )
                     }
 
                     is GeminiTtsSynthesisResult.AllKeysExhausted -> {
-                        // Calm, non-intrusive status notice — NEVER a red HTTP 429 error popup!
-                        _ttsEngineStatus.value = result.reason
-                        onVoiceStatusNotice(result.reason)
-                        onSpeechCompleted()
+                        speakNativeAndroidTts(
+                            cleanText = cleanText,
+                            settings = settingsSnapshot,
+                            fallbackReason = "JARVIS Native Voice • Auto Fallback"
+                        )
                     }
 
                     is GeminiTtsSynthesisResult.HttpError -> {
-                        if (com.example.core.ai.GeminiKeyRotator.isRotatableHttpCode(result.httpCode) ||
-                            result.reason.contains("429", ignoreCase = true)
-                        ) {
-                            val restingMsg = com.example.core.ai.GeminiKeyRotator.ALL_KEYS_RESTING_MESSAGE
-                            _ttsEngineStatus.value = restingMsg
-                            onVoiceStatusNotice(restingMsg)
-                        } else {
-                            _ttsEngineStatus.value = result.reason
-                            onVoiceStatusNotice(result.reason)
-                        }
-                        onSpeechCompleted()
+                        speakNativeAndroidTts(
+                            cleanText = cleanText,
+                            settings = settingsSnapshot,
+                            fallbackReason = "JARVIS Native Voice • Auto Fallback"
+                        )
                     }
 
                     is GeminiTtsSynthesisResult.Failure -> {
-                        _ttsEngineStatus.value = result.reason
-                        onVoiceStatusNotice(result.reason)
-                        onSpeechCompleted()
+                        speakNativeAndroidTts(
+                            cleanText = cleanText,
+                            settings = settingsSnapshot,
+                            fallbackReason = "JARVIS Native Voice • Auto Fallback"
+                        )
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                val errText = "Gemini Voice link interrupted: ${e.localizedMessage ?: "Retrying soon"}"
-                _ttsEngineStatus.value = errText
-                onVoiceStatusNotice(errText)
-                onSpeechCompleted()
+                Log.w(TAG, "Gemini TTS failed, falling back to native Android TTS: ${e.message}")
+                speakNativeAndroidTts(
+                    cleanText = cleanText,
+                    settings = settingsSnapshot,
+                    fallbackReason = "JARVIS Native Voice • Auto Fallback"
+                )
             }
         }
     }
@@ -2320,9 +2330,10 @@ class VoiceEngine(
         if (!ttsReady) {
             _ttsEngineStatus.value = "Initializing Android TTS engine..."
             initTts()
-            delay(350L)
+            delay(480L)
             if (!ttsReady) {
                 _ttsEngineStatus.value = fallbackReason ?: "Android TTS engine unavailable"
+                onSpeechCompleted()
                 return
             }
         }
@@ -2448,16 +2459,21 @@ class VoiceEngine(
         settings: AssistantSettings,
         statusLabel: String
     ) {
-        if (!ttsReady) return
+        if (!ttsReady) {
+            onSpeechCompleted()
+            return
+        }
         mainHandler.post {
             runCatching {
                 configureNativeTtsLanguageAndTone(cleanText, settings)
                 _ttsEngineStatus.value = statusLabel
-                tts?.speak(cleanText, TextToSpeech.QUEUE_FLUSH, null, UUID.randomUUID().toString())
+                val res = tts?.speak(cleanText, TextToSpeech.QUEUE_FLUSH, null, UUID.randomUUID().toString())
+                if (res != TextToSpeech.SUCCESS) {
+                    onSpeechCompleted()
+                }
             }.onFailure { err ->
                 Log.e(TAG, "Direct native TTS speak failed", err)
-                stopVisemePulse()
-                _voiceState.value = VoiceState.IDLE
+                onSpeechCompleted()
             }
         }
     }

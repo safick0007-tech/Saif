@@ -417,6 +417,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             settings.collect { current ->
                 aiEngine.updateRuntimeConfig(current)
                 voiceEngine.updateSettings(current)
+                if (current.groqApiKeys.isNotBlank()) {
+                    PermanentKeyStore.saveGroqApiKeys(appContext, current.groqApiKeys)
+                }
                 liveSoulEngine.updateNoiseGateThreshold(current.liveSoulNoiseGateThreshold)
                 liveSoulEngine.updateVoiceShieldSettings(
                     ownerVoiceLockEnabled = current.ownerVoiceLockEnabled,
@@ -442,11 +445,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
 
-        // Collect 1-Tap Silent Floating Iron Man Command Sheet submissions and execute cleanly
-        // right on the active external app (WhatsApp, YouTube, Chrome, Home, etc.) after focus settles!
+        // Collect 1-Tap Zero-Beep Floating Iron Man Mic submissions and execute immediately!
+        com.example.core.accessibility.FloatingIronManBridge.setViewModelCollectorActive(true)
         viewModelScope.launch {
             com.example.core.accessibility.FloatingIronManBridge.submittedCommands.collect { submission ->
-                delay(260L)
                 processCommand(submission.text, fromVoice = submission.fromVoice)
             }
         }
@@ -741,10 +743,11 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     isAwaitingHoloCanvasVoiceEdit = false
                 }
                 // Animate the Floating Iron Man Orb's twinkling eyes & moving jaw/lips in live sync with JARVIS speech!
-                if (_deviceHubState.value.inAppAgent.isHandsFreePilotActive) {
+                if (shouldSyncFloatingCaptions()) {
+                    val currentOrbMode = com.example.core.accessibility.FloatingIronManBridge.visualState.value.mode
                     when (vState) {
                         VoiceState.SPEAKING -> {
-                            val liveSpeechLevel = maxOf(levels.second, levels.first, 0.34f).coerceIn(0.25f, 1f)
+                            val liveSpeechLevel = maxOf(levels.second, levels.first, 0.36f).coerceIn(0.25f, 1f)
                             com.example.core.accessibility.FloatingIronManBridge.setVoiceActivity(
                                 mode = com.example.core.accessibility.IronManOrbAnimMode.SPEAKING,
                                 voiceLevel = liveSpeechLevel
@@ -757,10 +760,15 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                             )
                         }
                         else -> {
-                            com.example.core.accessibility.FloatingIronManBridge.setVoiceActivity(
-                                mode = com.example.core.accessibility.IronManOrbAnimMode.IDLE,
-                                voiceLevel = 0f
-                            )
+                            // Only transition orb back to IDLE after SPEAKING finishes; never overwrite
+                            // FloatingIronManMicService's active LISTENING / THINKING capture state!
+                            if (currentOrbMode == com.example.core.accessibility.IronManOrbAnimMode.SPEAKING) {
+                                com.example.core.accessibility.FloatingIronManBridge.updateVisual(
+                                    mode = com.example.core.accessibility.IronManOrbAnimMode.IDLE,
+                                    voiceLevel = 0f,
+                                    statusText = ""
+                                )
+                            }
                         }
                     }
                 }
@@ -2756,9 +2764,16 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     // ---- PRIMARY COMMAND DISPATCHER ----
 
+    private fun shouldSyncFloatingCaptions(): Boolean =
+        _deviceHubState.value.inAppAgent.isHandsFreePilotActive ||
+            com.example.core.accessibility.FloatingIronManBridge.isRecentFloatingInteraction()
+
     fun processCommand(rawInput: String, fromVoice: Boolean = false) {
         val trimmed = rawInput.trim()
         if (trimmed.isBlank()) return
+        if (shouldSyncFloatingCaptions()) {
+            com.example.core.accessibility.FloatingIronManBridge.showUserTranscript(trimmed)
+        }
         updateMoodFromUserText(trimmed)
 
         // Close inline Holo-Canvas immediately if user says/types "বন্ধ করো" / "close hologram" while open
@@ -2930,16 +2945,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 is ParsedCommand.OpenApp -> {
                     val res = deviceActions.openAppByQuery(cmd.appQuery)
                     repository.logAction("actions/open_app", res.message)
-                    if (_deviceHubState.value.inAppAgent.isHandsFreePilotActive) {
-                        // Stealth Turbo Pilot: launch immediately without blocking the mic with a long speech
-                        if (!res.success) {
-                            replyAndSpeak(res.message)
-                        } else {
-                            voiceEngine.triggerInstantPilotRearm(320L)
-                        }
-                    } else {
-                        replyAndSpeak(res.message)
-                    }
+                    replyAndSpeak(res.message)
                 }
                 is ParsedCommand.ToggleFlashlight -> toggleFlashlight(cmd.enable, speakReply = true)
                 is ParsedCommand.SetRingerMode -> handleSetRingerMode(cmd.target, cmd.isBangla)
@@ -3194,6 +3200,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     fun refreshAccessibilityStatus() {
         JarvisAccessibilityBridge.refreshSystemEnabledStatus(appContext)
+        if (_deviceHubState.value.inAppAgent.isHandsFreePilotActive) {
+            com.example.core.accessibility.FloatingIronManMicService.armInStandby(appContext)
+        }
     }
 
     fun openAccessibilitySettings() {
@@ -3693,6 +3702,14 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     if (update.error != null) {
                         val safeErr = sanitizeHudError(update.error) ?: update.error
                         if (isQuotaOrRestingNotice(safeErr)) {
+                            val restingReply = "স্যার, AI সার্ভার এখন একটু ব্যস্ত আছে—কয়েক সেকেন্ড পর আবার বলুন।"
+                            if (shouldSyncFloatingCaptions()) {
+                                com.example.core.accessibility.FloatingIronManBridge.showJarvisReply(
+                                    text = restingReply,
+                                    isSpeakingNow = true
+                                )
+                                viewModelScope.launch { voiceEngine.speak(restingReply) }
+                            }
                             _hudState.update {
                                 it.copy(
                                     isAiThinking = false,
@@ -3703,6 +3720,13 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                                 )
                             }
                         } else {
+                            if (shouldSyncFloatingCaptions()) {
+                                com.example.core.accessibility.FloatingIronManBridge.showJarvisReply(
+                                    text = safeErr,
+                                    isSpeakingNow = true
+                                )
+                                viewModelScope.launch { voiceEngine.speak(safeErr) }
+                            }
                             _hudState.update {
                                 it.copy(
                                     isAiThinking = false,
@@ -3713,6 +3737,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                             }
                         }
                     } else if (!update.isFinal) {
+                        if (update.partialText.isNotBlank() && shouldSyncFloatingCaptions()) {
+                            com.example.core.accessibility.FloatingIronManBridge.showJarvisReply(
+                                text = update.partialText,
+                                isSpeakingNow = false
+                            )
+                        }
                         _hudState.update {
                             it.copy(
                                 streamingReply = update.partialText,
@@ -3724,6 +3754,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     } else {
                         val finalText = update.partialText.trim()
                         if (finalText.isNotBlank()) {
+                            if (shouldSyncFloatingCaptions()) {
+                                com.example.core.accessibility.FloatingIronManBridge.showJarvisReply(
+                                    text = finalText,
+                                    isSpeakingNow = true
+                                )
+                            }
                             // Render text reply on the HUD immediately BEFORE TTS audio generation starts
                             _hudState.update {
                                 it.copy(
@@ -3748,6 +3784,14 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                                 voiceEngine.speak(finalText)
                             }
                         } else {
+                            val emptyMsg = "স্যার, সার্ভার থেকে উত্তর আসেনি—আবার একবার বলুন।"
+                            if (shouldSyncFloatingCaptions()) {
+                                com.example.core.accessibility.FloatingIronManBridge.showJarvisReply(
+                                    text = emptyMsg,
+                                    isSpeakingNow = true
+                                )
+                                viewModelScope.launch { voiceEngine.speak(emptyMsg) }
+                            }
                             _hudState.update {
                                 it.copy(
                                     isAiThinking = false,
@@ -3765,6 +3809,14 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 Log.e(TAG, "Typed chat request failed unexpectedly", e)
                 val errMsg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "AI request failed. Please retry."
                 if (isQuotaOrRestingNotice(errMsg)) {
+                    val restingReply = "স্যার, AI সার্ভার এখন একটু ব্যস্ত আছে—কয়েক সেকেন্ড পর আবার বলুন।"
+                    if (shouldSyncFloatingCaptions()) {
+                        com.example.core.accessibility.FloatingIronManBridge.showJarvisReply(
+                            text = restingReply,
+                            isSpeakingNow = true
+                        )
+                        viewModelScope.launch { voiceEngine.speak(restingReply) }
+                    }
                     _hudState.update {
                         it.copy(
                             isAiThinking = false,
@@ -3775,11 +3827,19 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                         )
                     }
                 } else {
+                    val safe = sanitizeHudError(errMsg) ?: errMsg
+                    if (shouldSyncFloatingCaptions()) {
+                        com.example.core.accessibility.FloatingIronManBridge.showJarvisReply(
+                            text = safe,
+                            isSpeakingNow = true
+                        )
+                        viewModelScope.launch { voiceEngine.speak(safe) }
+                    }
                     _hudState.update {
                         it.copy(
                             isAiThinking = false,
                             streamingReply = "",
-                            errorBanner = sanitizeHudError(errMsg) ?: errMsg,
+                            errorBanner = safe,
                             activeTaskLabel = "ERROR // RETRY READY"
                         )
                     }
@@ -3790,6 +3850,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     private suspend fun replyAndSpeak(text: String, citations: List<GroundingCitation> = emptyList()) {
         if (text.isNotBlank()) {
+            if (shouldSyncFloatingCaptions()) {
+                com.example.core.accessibility.FloatingIronManBridge.showJarvisReply(
+                    text = text,
+                    isSpeakingNow = true
+                )
+            }
             _hudState.update {
                 it.copy(
                     spokenCaptionText = text,
@@ -6787,19 +6853,23 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun triggerHandsFreePilotVoiceListen() {
+        // Release ALL competing audio/mic pipelines immediately so FloatingIronManMicService connects cleanly!
         voiceEngine.stopSpeaking()
+        voiceEngine.stopListening()
         voiceEngine.setPilotContinuousMode(false)
         userManuallyPausedLiveSoul = true
         if (liveSoulEngine.state.value.isActive) {
             liveSoulEngine.stopSession(null)
         }
+        com.example.core.voice.JarvisWakeWordService.releaseMicrophoneSync(appContext)
         if (!_deviceHubState.value.inAppAgent.isHandsFreePilotActive) {
             _deviceHubState.update {
                 it.copy(inAppAgent = it.inAppAgent.copy(isHandsFreePilotActive = true))
             }
         }
-        // Launch 100%-foreground, zero-beep translucent Floating Mini Command Sheet right over WhatsApp/YouTube!
-        com.example.core.accessibility.FloatingJarvisCommandActivity.launchOverCurrentApp(appContext)
+        com.example.core.accessibility.FloatingIronManBridge.markFloatingInteractionNow()
+        // 100% ZERO-POPUP, ZERO-BEEP live microphone capture right beside the Floating Iron Man Logo!
+        com.example.core.accessibility.FloatingIronManMicService.triggerSilentListen(appContext)
     }
 
     fun toggleHandsFreePilot(enabled: Boolean) {
@@ -6822,9 +6892,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         if (enabled) {
-            // Completely disable the old broken continuous background mic loop — use ONLY the
-            // 100%-working 1-Tap Silent Animated Iron Man Floating Orb + Foreground Command Sheet!
             voiceEngine.setPilotContinuousMode(false)
+            // Arm microphone foreground service right now while MainActivity is in foreground
+            // so Android 12–15 / Xiaomi NEVER blocks mic access when tapping the floating logo in other apps!
+            com.example.core.accessibility.FloatingIronManMicService.armInStandby(appContext)
             ensureFloatingPilotOrbAttached("আয়রন-ম্যান প্রস্তুত • ট্যাপ করুন")
             _deviceHubState.update {
                 it.copy(
@@ -6832,16 +6903,16 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                         isHandsFreePilotActive = true,
                         needsAccessibilityPermission = false,
                         errorMessage = null,
-                        statusMessage = "ফ্লোটিং আয়রন-ম্যান চালু — যেকোনো অ্যাপে বাটনে ১ বার ট্যাপ করে সাইলেন্ট মাইকে বলুন।",
-                        completedSummary = "স্যার, অ্যানিমেটেড ফ্লোটিং আয়রন-ম্যান কন্ট্রোল চালু হয়েছে। এখন হোয়াটসঅ্যাপ, ইউটিউব বা যেকোনো অ্যাপে গিয়ে ভাসমান আয়রন-ম্যান লোগোতে ১ বার ট্যাপ করে কথা বললেই কোনো বিপ শব্দ ছাড়াই ১০০% স্পষ্ট শুনে কাজ করে দেবে। বন্ধ করতে লোগোতে লং-প্রেস করুন।"
+                        statusMessage = "ফ্লোটিং আয়রন-ম্যান চালু — যেকোনো স্ক্রিনে লোগোতে ট্যাপ করে সরাসরি কথা বলুন।",
+                        completedSummary = "স্যার, অ্যানিমেটেড ফ্লোটিং আয়রন-ম্যান কন্ট্রোল চালু হয়েছে। এখন হোয়াটসঅ্যাপ, ইউটিউব বা যেকোনো স্ক্রিনে ভাসমান আয়রন-ম্যান লোগোতে ১ বার ট্যাপ করে বললেই কোনো পপআপ বা বিপ শব্দ ছাড়াই পাশে লাইভ লেখা উঠবে এবং জার্ভিস কথা বলে কাজ করে দেবে।"
                     )
                 )
             }
-            val msg = "ফ্লোটিং আয়রন-ম্যান কন্ট্রোল চালু হয়েছে স্যার। যেকোনো অ্যাপে গিয়ে ভাসমান আয়রন-ম্যান লোগোতে একবার ট্যাপ করে বললেই কাজ হয়ে যাবে।"
+            val msg = "ফ্লোটিং আয়রন-ম্যান কন্ট্রোল চালু হয়েছে স্যার। যেকোনো স্ক্রিনে লোগোতে একবার ট্যাপ করে বললেই আমি শুনব এবং কাজ করে দেব।"
             runCatching { voiceEngine.speak(msg) }
             viewModelScope.launch {
                 repository.addMessage(MessageRole.JARVIS, msg, InteractionMode.HUD)
-                repository.logAction("core/in_app_agent", "Enabled Animated Floating Iron Man 1-Tap Silent Control")
+                repository.logAction("core/in_app_agent", "Enabled Zero-Popup Floating Iron Man Voice & Live Caption Orb")
             }
         } else {
             stopInAppTaskAgent(disablePilot = true)
@@ -6903,6 +6974,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 )
                 val summary = finalState.completedSummary ?: finalState.errorMessage
                 if (!summary.isNullOrBlank()) {
+                    if (shouldSyncFloatingCaptions()) {
+                        com.example.core.accessibility.FloatingIronManBridge.showJarvisReply(
+                            text = summary,
+                            isSpeakingNow = speakResult
+                        )
+                    }
                     repository.addMessage(MessageRole.JARVIS, summary, InteractionMode.HUD)
                     repository.logAction("core/in_app_agent", "Guideline (${finalState.targetAppLabel}): $summary")
                     if (speakResult) {
@@ -6962,9 +7039,16 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 )
                 val summary = finalState.completedSummary ?: finalState.errorMessage
                 if (!summary.isNullOrBlank()) {
+                    val willSpeak = speakResult || finalState.errorMessage != null
+                    if (shouldSyncFloatingCaptions()) {
+                        com.example.core.accessibility.FloatingIronManBridge.showJarvisReply(
+                            text = summary,
+                            isSpeakingNow = willSpeak
+                        )
+                    }
                     repository.addMessage(MessageRole.JARVIS, summary, InteractionMode.HUD)
                     repository.logAction("core/in_app_agent", "Smart Compose & Type: $summary")
-                    if (speakResult || finalState.errorMessage != null) {
+                    if (willSpeak) {
                         runCatching { voiceEngine.speak(summary) }
                     }
                 }
@@ -7023,11 +7107,16 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 )
                 val summary = finalState.completedSummary ?: finalState.errorMessage
                 if (!summary.isNullOrBlank()) {
+                    val willSpeak = speakResult || finalState.errorMessage != null
+                    if (shouldSyncFloatingCaptions()) {
+                        com.example.core.accessibility.FloatingIronManBridge.showJarvisReply(
+                            text = summary,
+                            isSpeakingNow = willSpeak
+                        )
+                    }
                     repository.addMessage(MessageRole.JARVIS, summary, InteractionMode.HUD)
                     repository.logAction("core/in_app_agent", "${finalState.targetAppLabel}: $summary")
-                    // In Stealth Turbo mode, stay silent on fast successes so mic re-arms in 120ms;
-                    // only speak aloud when requested or if Safety Shield / error intervened.
-                    if (speakResult || finalState.errorMessage != null) {
+                    if (willSpeak) {
                         runCatching { voiceEngine.speak(summary) }
                     }
                 }
@@ -7092,9 +7181,16 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 )
                 val summary = finalState.completedSummary ?: finalState.errorMessage
                 if (!summary.isNullOrBlank()) {
+                    val willSpeak = speakResult || finalState.errorMessage != null
+                    if (shouldSyncFloatingCaptions()) {
+                        com.example.core.accessibility.FloatingIronManBridge.showJarvisReply(
+                            text = summary,
+                            isSpeakingNow = willSpeak
+                        )
+                    }
                     repository.addMessage(MessageRole.JARVIS, summary, InteractionMode.HUD)
                     repository.logAction("core/in_app_agent", "${finalState.targetAppLabel}: $summary")
-                    if (speakResult || finalState.errorMessage != null) {
+                    if (willSpeak) {
                         runCatching { voiceEngine.speak(summary) }
                     }
                 }
@@ -7110,6 +7206,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         inAppAgentJob = null
         if (disablePilot) {
             voiceEngine.setPilotContinuousMode(false)
+            com.example.core.accessibility.FloatingIronManMicService.stop(appContext)
         } else {
             voiceEngine.setPilotTaskBusy(false)
         }
@@ -7129,6 +7226,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     override fun onCleared() {
         super.onCleared()
+        com.example.core.accessibility.FloatingIronManBridge.setViewModelCollectorActive(false)
         holoCanvasJob?.cancel()
         holoCanvasIdleJob?.cancel()
         appGuideJob?.cancel()

@@ -6,7 +6,9 @@ import android.media.MediaFormat
 import android.util.Base64
 import android.util.Log
 import com.example.core.ai.GeminiKeyRotator
+import com.example.core.ai.GroqChatClient
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -404,6 +406,99 @@ internal object VoiceSttAudioCodec {
             }
         }
         return GeminiSttResult.ApiUnavailable(lastErrorReason)
+    }
+
+    /**
+     * Ultra-fast, zero-beep Groq Whisper STT (`whisper-large-v3-turbo` -> `whisper-large-v3`)
+     * supporting Bengali (বাংলা), English & Banglish cleanly even when Gemini keys are resting.
+     */
+    fun transcribePcmWithGroqWhisper(
+        httpClient: OkHttpClient,
+        pcm16Bytes: ByteArray,
+        rawGroqKeys: String,
+        isSlowNetwork: Boolean
+    ): GeminiSttResult {
+        val keys = GroqChatClient.parseApiKeys(rawGroqKeys)
+        if (keys.isEmpty()) return GeminiSttResult.ApiUnavailable("No Groq API keys configured")
+
+        val enhanced = enhanceVoicePcm16ForClarity(pcm16Bytes)
+        if (enhanced.isEmpty()) return GeminiSttResult.SilenceOrNoise
+        val wavBytes = encodeNormalizedWav(
+            pcm16Bytes = enhanced,
+            downsampleTo8kHz = isSlowNetwork,
+            alreadyEnhanced = true
+        )
+        if (wavBytes.size <= 44) return GeminiSttResult.SilenceOrNoise
+
+        val models = listOf("whisper-large-v3-turbo", "whisper-large-v3")
+        var lastReason = "Groq Whisper unavailable"
+
+        for (apiKey in keys) {
+            var keyFailed = false
+            for (model in models) {
+                val body = MultipartBody.Builder()
+                    .setType(MultipartBody.FORM)
+                    .addFormDataPart(
+                        "file",
+                        "command.wav",
+                        wavBytes.toRequestBody("audio/wav".toMediaType())
+                    )
+                    .addFormDataPart("model", model)
+                    .addFormDataPart("response_format", "json")
+                    .addFormDataPart("temperature", "0")
+                    .addFormDataPart(
+                        "prompt",
+                        "বাংলা বা English Android ভয়েস কমান্ড (হোয়াটসঅ্যাপ, ইউটিউব, গান, খবর, ক্রিকেট, কল, মেসেজ, প্রশ্ন)।"
+                    )
+                    .build()
+
+                val req = Request.Builder()
+                    .url("https://api.groq.com/openai/v1/audio/transcriptions")
+                    .addHeader("Authorization", "Bearer $apiKey")
+                    .post(body)
+                    .build()
+
+                val response = runCatching { httpClient.newCall(req).execute() }.getOrNull()
+                if (response == null) {
+                    lastReason = "Groq network timeout"
+                    continue
+                }
+                response.use { res ->
+                    val respBody = runCatching { res.body?.string().orEmpty() }.getOrDefault("")
+                    if (res.isSuccessful) {
+                        val text = runCatching {
+                            JSONObject(respBody).optString("text", "")
+                        }.getOrDefault("")
+                            .replace("\n", " ")
+                            .trim(' ', '"', '\'', '\u200B')
+                            .trim()
+
+                        // Filter classic Whisper silence hallucinations
+                        val lower = text.lowercase()
+                        val isHallucination = text.length < 2 ||
+                            lower == "thank you" ||
+                            lower == "thank you." ||
+                            lower == "thanks for watching." ||
+                            lower == "you" ||
+                            lower == "bye." ||
+                            text == "ধন্যবাদ।" ||
+                            text == "সাবস্ক্রাইব করুন।"
+                        return if (isHallucination) {
+                            GeminiSttResult.SilenceOrNoise
+                        } else {
+                            GeminiSttResult.Transcript(text)
+                        }
+                    }
+                    lastReason = "Groq HTTP ${res.code}"
+                    if (res.code == 401 || res.code == 403 || res.code == 429) {
+                        keyFailed = true
+                        return@use
+                    }
+                }
+                if (keyFailed) break
+            }
+        }
+        return GeminiSttResult.ApiUnavailable(lastReason)
     }
 
     private fun parseGeminiTranscriptText(jsonStr: String): String {

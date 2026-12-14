@@ -111,14 +111,11 @@
             </intent-filter>
         </activity>
 
-        <activity
-            android:name=".core.accessibility.FloatingJarvisCommandActivity"
+        <service
+            android:name=".core.accessibility.FloatingIronManMicService"
+            android:enabled="true"
             android:exported="false"
-            android:excludeFromRecents="true"
-            android:launchMode="singleTop"
-            android:taskAffinity=""
-            android:windowSoftInputMode="adjustResize"
-            android:theme="@style/Theme.MarkLvii.FloatingOverlay" />
+            android:foregroundServiceType="microphone" />
 
         <receiver
             android:name=".core.ReminderAlarmReceiver"

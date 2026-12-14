@@ -51,6 +51,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -277,12 +278,14 @@ internal fun AppGuideAndTaskAgentCard(
                     }
 
                     if (screenCastState.isCasting) {
+                        val cardContext = LocalContext.current
                         OutlinedButton(
                             onClick = onToggleScreenCastMute,
                             border = BorderStroke(
                                 1.dp,
                                 if (screenCastState.isMuted) JarvisGold else ArcCyan
                             ),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                             modifier = Modifier
                                 .heightIn(min = 48.dp)
                                 .testTag("ai_master_screen_cast_mute_button")
@@ -302,6 +305,66 @@ internal fun AppGuideAndTaskAgentCard(
                                 text = if (screenCastState.isMuted) "আনমিউট" else "মিউট",
                                 color = if (screenCastState.isMuted) JarvisGoldBright else ArcCyanBright,
                                 fontWeight = FontWeight.Bold
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                com.example.core.screencast.ScreenCastForegroundService.restartMic(cardContext)
+                            },
+                            border = BorderStroke(1.dp, HudEmerald.copy(alpha = 0.75f)),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("ai_master_screen_cast_reset_mic_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = "Reset Live Mic",
+                                tint = HudEmerald,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+
+                if (screenCastState.isCasting) {
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (screenCastState.isMuted) Icons.Default.MicOff else Icons.Default.Mic,
+                            contentDescription = "Live Mic Signal",
+                            tint = when {
+                                screenCastState.isMuted -> JarvisGold
+                                screenCastState.isVoiceListening -> HudEmerald
+                                else -> ArcCyanBright
+                            },
+                            modifier = Modifier.size(15.dp)
+                        )
+                        LinearProgressIndicator(
+                            progress = {
+                                if (screenCastState.isMuted || !screenCastState.isVoiceListening) {
+                                    0f
+                                } else {
+                                    screenCastState.voiceLevel.coerceIn(0.05f, 1f)
+                                }
+                            },
+                            color = if (screenCastState.voiceLevel > 0.35f) HudEmerald else ArcCyanBright,
+                            trackColor = HudPanelDark,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(6.dp)
+                        )
+                        if (screenCastState.activeMicSource.isNotBlank()) {
+                            Text(
+                                text = screenCastState.activeMicSource,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    color = HudTextSecondary,
+                                    fontWeight = FontWeight.SemiBold
+                                )
                             )
                         }
                     }

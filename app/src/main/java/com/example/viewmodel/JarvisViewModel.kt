@@ -746,8 +746,13 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     isAwaitingHoloCanvasVoiceEdit = false
                 }
                 // Keep AI Master Live Screen Casting mic echo-safe: pause mic while JARVIS speaks, resume right after!
-                if (com.example.core.screencast.ScreenCastBridge.state.value.isCasting) {
-                    com.example.core.screencast.ScreenCastBridge.setJarvisSpeaking(vState == VoiceState.SPEAKING)
+                val castActiveNow = com.example.core.screencast.ScreenCastBridge.state.value.let {
+                    it.isCasting || it.isConnecting
+                }
+                if (castActiveNow) {
+                    com.example.core.screencast.ScreenCastBridge.setJarvisSpeaking(
+                        vState == VoiceState.SPEAKING || voiceEngine.isSpeakingOrSynthesizing()
+                    )
                 }
                 if (liveSoulActivelyStreaming) return@collect
                 _hudState.update { state ->
@@ -6767,22 +6772,32 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         if (liveSoulEngine.state.value.isActive) {
             liveSoulEngine.stopSession(null)
         }
+        inAppCallMonitor.setJarvisOwnMicActive(true)
         com.example.core.voice.JarvisWakeWordService.releaseMicrophoneSync(appContext)
         aiMasterScreenController.clearSessionMemory()
 
         com.example.core.screencast.ScreenCastForegroundService.start(appContext, resultCode, data)
 
-        val welcome = "স্যার, এআই মাস্টার লাইভ স্ক্রিন শেয়ারিং চালু হয়েছে। এখন আপনি ফোনের যেকোনো অ্যাপে গিয়ে সরাসরি কথা বলুন—আমি আপনার পুরো স্ক্রিন দেখছি, শুনছি এবং সব কাজ করে দেব।"
+        val welcome = "স্যার, এআই মাস্টার লাইভ স্ক্রিন শেয়ারিং চালু হয়েছে। এখন আপনি যেকোনো অ্যাপে সরাসরি কথা বলুন—আমি স্পষ্ট শুনছি এবং আপনার পুরো স্ক্রিন দেখছি।"
         viewModelScope.launch {
             repository.addMessage(MessageRole.JARVIS, welcome, InteractionMode.HUD)
             repository.logAction("core/screen_cast", "Started AI Master Live Screen Sharing (MediaProjection + Voice)")
-            delay(450L)
-            com.example.core.screencast.ScreenCastBridge.setJarvisSpeaking(true, welcome)
-            runCatching { voiceEngine.speak(welcome) }
+            // Wait until the foreground service has acquired MediaProjection + persistent MIC in foreground
+            var waitedMs = 0L
+            while (!com.example.core.screencast.ScreenCastBridge.state.value.isCasting && waitedMs < 1_500L) {
+                delay(100L)
+                waitedMs += 100L
+            }
+            if (com.example.core.screencast.ScreenCastBridge.state.value.isCasting) {
+                com.example.core.screencast.ScreenCastBridge.setJarvisSpeaking(true, welcome)
+                runCatching { voiceEngine.speak(welcome, forceSpeak = true) }
+                    .onFailure { com.example.core.screencast.ScreenCastBridge.setJarvisSpeaking(false) }
+            }
         }
     }
 
     fun onScreenCastPermissionDenied() {
+        inAppCallMonitor.setJarvisOwnMicActive(false)
         com.example.core.screencast.ScreenCastBridge.resetStopped(
             "স্ক্রিন শেয়ারিংয়ের অনুমতি দেওয়া হয়নি—চালু করতে 'Start now' চাপুন।"
         )
@@ -6792,18 +6807,24 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     fun stopLiveScreenCast() {
         screenCastActionJob?.cancel()
         screenCastActionJob = null
+        inAppCallMonitor.setJarvisOwnMicActive(false)
         com.example.core.screencast.ScreenCastForegroundService.stop(appContext)
         aiMasterScreenController.clearSessionMemory()
         val msg = "স্যার, এআই মাস্টার লাইভ স্ক্রিন শেয়ারিং বন্ধ করা হয়েছে।"
         viewModelScope.launch {
             repository.addMessage(MessageRole.JARVIS, msg, InteractionMode.HUD)
             repository.logAction("core/screen_cast", "Stopped AI Master Live Screen Sharing")
-            runCatching { voiceEngine.speak(msg) }
+            runCatching { voiceEngine.speak(msg, forceSpeak = true) }
         }
     }
 
     fun toggleLiveScreenCastMute() {
         com.example.core.screencast.ScreenCastForegroundService.toggleMute(appContext)
+    }
+
+    fun restartLiveScreenCastMic() {
+        com.example.core.screencast.ScreenCastForegroundService.restartMic(appContext)
+        showToast("AI Master মাইক রিসেট করা হয়েছে — এখন বলুন")
     }
 
     private fun handleLiveScreenCastCommand(event: com.example.core.screencast.ScreenCastCommandEvent) {
@@ -6860,19 +6881,22 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 )
 
                 if (result.stopScreenCastRequested) {
+                    inAppCallMonitor.setJarvisOwnMicActive(false)
                     com.example.core.screencast.ScreenCastForegroundService.stop(appContext)
                     if (reply.isNotBlank()) {
-                        runCatching { voiceEngine.speak(reply) }
+                        runCatching { voiceEngine.speak(reply, forceSpeak = true) }
                     }
                     return@launch
                 }
 
                 if (reply.isNotBlank()) {
                     com.example.core.screencast.ScreenCastBridge.setJarvisSpeaking(true, reply)
-                    runCatching { voiceEngine.speak(reply) }
+                    runCatching { voiceEngine.speak(reply, forceSpeak = true) }
                         .onFailure {
                             com.example.core.screencast.ScreenCastBridge.setJarvisSpeaking(false)
                         }
+                } else {
+                    com.example.core.screencast.ScreenCastBridge.setJarvisSpeaking(false)
                 }
             } catch (e: CancellationException) {
                 com.example.core.screencast.ScreenCastBridge.setExecutingAction(false)
@@ -6882,7 +6906,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 val fallback = "স্যার, কাজটা করতে সাময়িক সমস্যা হয়েছে—আরেকবার বলুন।"
                 com.example.core.screencast.ScreenCastBridge.setExecutingAction(false, replyText = fallback)
                 com.example.core.screencast.ScreenCastBridge.setJarvisSpeaking(true, fallback)
-                runCatching { voiceEngine.speak(fallback) }
+                runCatching { voiceEngine.speak(fallback, forceSpeak = true) }
                     .onFailure { com.example.core.screencast.ScreenCastBridge.setJarvisSpeaking(false) }
             }
         }

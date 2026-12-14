@@ -823,55 +823,93 @@ fun HudHomeScreen(
                                     .padding(horizontal = 4.dp)
                                     .testTag("hud_active_screen_cast_bar")
                             ) {
-                                Row(
+                                Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
+                                        .padding(horizontal = 10.dp, vertical = 6.dp)
                                 ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = "AI MASTER LIVE CAST • ${screenCastState.liveStatusText}",
-                                            style = MaterialTheme.typography.labelSmall.copy(
-                                                color = HudEmerald,
-                                                fontWeight = FontWeight.Bold
-                                            ),
-                                            maxLines = 1
-                                        )
-                                        if (screenCastState.lastActionExecuted.isNotBlank()) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
                                             Text(
-                                                text = "⚡ ${screenCastState.lastActionExecuted}",
+                                                text = "AI MASTER LIVE • ${screenCastState.liveStatusText}",
                                                 style = MaterialTheme.typography.labelSmall.copy(
-                                                    color = ArcCyanBright
+                                                    color = HudEmerald,
+                                                    fontWeight = FontWeight.Bold
                                                 ),
                                                 maxLines = 1
                                             )
+                                            if (screenCastState.lastActionExecuted.isNotBlank()) {
+                                                Text(
+                                                    text = "⚡ ${screenCastState.lastActionExecuted}",
+                                                    style = MaterialTheme.typography.labelSmall.copy(
+                                                        color = ArcCyanBright
+                                                    ),
+                                                    maxLines = 1
+                                                )
+                                            }
                                         }
+                                        Spacer(Modifier.width(4.dp))
+                                        Text(
+                                            text = "রিসেট",
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                color = ArcCyanBright,
+                                                fontWeight = FontWeight.Bold
+                                            ),
+                                            modifier = Modifier
+                                                .clickable {
+                                                    com.example.core.screencast.ScreenCastForegroundService.restartMic(context)
+                                                }
+                                                .padding(horizontal = 6.dp, vertical = 6.dp)
+                                                .testTag("hud_screen_cast_reset_mic_btn")
+                                        )
+                                        Text(
+                                            text = if (screenCastState.isMuted) "আনমিউট" else "মিউট",
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                color = JarvisGoldBright,
+                                                fontWeight = FontWeight.Bold
+                                            ),
+                                            modifier = Modifier
+                                                .clickable { onToggleScreenCastMute() }
+                                                .padding(horizontal = 6.dp, vertical = 6.dp)
+                                                .testTag("hud_screen_cast_mute_btn")
+                                        )
+                                        Text(
+                                            text = "বন্ধ",
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                color = HudCrimsonAlert,
+                                                fontWeight = FontWeight.Bold
+                                            ),
+                                            modifier = Modifier
+                                                .clickable { onStopScreenCast() }
+                                                .padding(horizontal = 6.dp, vertical = 6.dp)
+                                                .testTag("hud_screen_cast_stop_btn")
+                                        )
                                     }
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(
-                                        text = if (screenCastState.isMuted) "আনমিউট" else "মিউট",
-                                        style = MaterialTheme.typography.labelSmall.copy(
-                                            color = JarvisGoldBright,
-                                            fontWeight = FontWeight.Bold
-                                        ),
+                                    Spacer(Modifier.height(4.dp))
+                                    Box(
                                         modifier = Modifier
-                                            .clickable { onToggleScreenCastMute() }
-                                            .padding(horizontal = 8.dp, vertical = 6.dp)
-                                            .testTag("hud_screen_cast_mute_btn")
-                                    )
-                                    Text(
-                                        text = "বন্ধ",
-                                        style = MaterialTheme.typography.labelSmall.copy(
-                                            color = HudCrimsonAlert,
-                                            fontWeight = FontWeight.Bold
-                                        ),
-                                        modifier = Modifier
-                                            .clickable { onStopScreenCast() }
-                                            .padding(horizontal = 8.dp, vertical = 6.dp)
-                                            .testTag("hud_screen_cast_stop_btn")
-                                    )
+                                            .fillMaxWidth()
+                                            .height(4.dp)
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(HudDeepSpace.copy(alpha = 0.65f))
+                                    ) {
+                                        val lvl = if (screenCastState.isMuted || !screenCastState.isVoiceListening) {
+                                            0f
+                                        } else {
+                                            screenCastState.voiceLevel.coerceIn(0.05f, 1f)
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth(lvl)
+                                                .height(4.dp)
+                                                .clip(RoundedCornerShape(4.dp))
+                                                .background(if (lvl > 0.35f) HudEmerald else ArcCyanBright)
+                                        )
+                                    }
                                 }
                             }
                         }

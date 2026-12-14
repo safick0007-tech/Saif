@@ -257,6 +257,7 @@ class VoiceEngine(
         lastOwnSpeechEndedAtMs = System.currentTimeMillis()
         stopVisemePulse()
         _voiceState.value = if (handsFreeActive) VoiceState.WAKE_STANDBY else VoiceState.IDLE
+        com.example.core.screencast.ScreenCastBridge.setJarvisSpeaking(false)
         if (listenAfterSpeechOnce && !pilotContinuousMode) {
             listenAfterSpeechOnce = false
             mainHandler.postDelayed({ startOneShotListening(silentMode = true, preferSilentAudioRecord = true) }, 200L)
@@ -272,6 +273,7 @@ class VoiceEngine(
         lastOwnSpeechEndedAtMs = System.currentTimeMillis()
         stopVisemePulse()
         _voiceState.value = VoiceState.IDLE
+        com.example.core.screencast.ScreenCastBridge.setJarvisSpeaking(false)
         if (listenAfterSpeechOnce && !pilotContinuousMode) {
             listenAfterSpeechOnce = false
             // Clean 200ms HAL release settle window, then open 100% ZERO-BEEP AudioRecord mic immediately!
@@ -282,6 +284,15 @@ class VoiceEngine(
         } else {
             mainHandler.postDelayed({ if (!isActivelyBusy()) onVoiceIdle() }, 240L)
         }
+    }
+
+    fun isSpeakingOrSynthesizing(): Boolean {
+        val playerPlaying = runCatching { mediaPlayer?.isPlaying == true }.getOrDefault(false)
+        val ttsSpeaking = runCatching { tts?.isSpeaking == true }.getOrDefault(false)
+        return isSpeakSynthesizing ||
+            _voiceState.value == VoiceState.SPEAKING ||
+            playerPlaying ||
+            ttsSpeaking
     }
 
     fun isActivelyBusy(): Boolean {
@@ -2195,6 +2206,7 @@ class VoiceEngine(
      */
     fun speak(rawText: String, forceSpeak: Boolean = false) {
         if (!currentSettings.ttsEnabled && !forceSpeak) {
+            com.example.core.screencast.ScreenCastBridge.setJarvisSpeaking(false)
             if (listenAfterSpeechOnce && !pilotContinuousMode) {
                 listenAfterSpeechOnce = false
                 mainHandler.postDelayed({ startOneShotListening(silentMode = true, preferSilentAudioRecord = true) }, 160L)
@@ -2207,6 +2219,7 @@ class VoiceEngine(
         }
         val cleanText = GeminiStudioTtsClient.sanitizeTextForTts(rawText)
         if (cleanText.isBlank()) {
+            com.example.core.screencast.ScreenCastBridge.setJarvisSpeaking(false)
             if (listenAfterSpeechOnce && !pilotContinuousMode) {
                 listenAfterSpeechOnce = false
                 mainHandler.postDelayed({ startOneShotListening(silentMode = true, preferSilentAudioRecord = true) }, 160L)
@@ -2542,7 +2555,10 @@ class VoiceEngine(
                         // capture session!) whenever Hands-Free Pilot is active OR wavEnvelope already provides
                         // exact frame-accurate lip-sync. Prevents AudioFlinger HAL mic locking after TTS!
                         val sessionId = runCatching { mp.audioSessionId }.getOrDefault(0)
-                        val vizAttached = if (!pilotContinuousMode && wavEnvelope == null && sessionId > 0) {
+                        val castActive = com.example.core.screencast.ScreenCastBridge.state.value.let {
+                            it.isCasting || it.isConnecting
+                        }
+                        val vizAttached = if (!pilotContinuousMode && !castActive && wavEnvelope == null && sessionId > 0) {
                             runCatching {
                                 audioFxController.attachRealtimeVisualizer(
                                     context = context,
@@ -2712,6 +2728,7 @@ class VoiceEngine(
     fun stopSpeaking() {
         val wasSpeaking = _voiceState.value == VoiceState.SPEAKING
         stopPlaybackResourcesOnly()
+        com.example.core.screencast.ScreenCastBridge.setJarvisSpeaking(false)
         if (wasSpeaking) {
             lastOwnSpeechEndedAtMs = System.currentTimeMillis()
             _voiceState.value = if (handsFreeActive) VoiceState.WAKE_STANDBY else VoiceState.IDLE

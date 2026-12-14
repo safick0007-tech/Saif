@@ -76,11 +76,11 @@ internal object VoiceSttAudioCodec {
             i++
         }
         val rms = sqrt(sumSq / sampleCount).toFloat()
-        if (peak < 0.0025f) return ByteArray(0)
+        if (peak < 0.0012f) return ByteArray(0)
 
-        val rmsGain = if (rms > 0.003f) 0.22f / rms else 1f
-        val peakCapGain = if (peak > 0.006f) 0.92f / peak else 1f
-        val gain = minOf(rmsGain, peakCapGain * 1.35f).coerceIn(1.0f, 5.5f)
+        val rmsGain = if (rms > 0.0018f) 0.24f / rms else 1f
+        val peakCapGain = if (peak > 0.0035f) 0.92f / peak else 1f
+        val gain = minOf(rmsGain, peakCapGain * 1.45f).coerceIn(1.0f, 8.0f)
 
         val out = ByteArray(sampleCount * 2)
         var j = 0
@@ -312,8 +312,8 @@ internal object VoiceSttAudioCodec {
         isSlowNetwork: Boolean,
         forceWavFallback: Boolean = false
     ): GeminiSttResult {
-        val candidateKeys = GeminiKeyRotator.acquireCandidateOrder(rawGeminiKeys)
-        if (candidateKeys.isEmpty()) return GeminiSttResult.ApiUnavailable("All Gemini keys resting")
+        val candidateKeys = GeminiKeyRotator.acquireAllKeysPrioritized(rawGeminiKeys)
+        if (candidateKeys.isEmpty()) return GeminiSttResult.ApiUnavailable("No Gemini keys configured")
 
         val (audioBytes, mimeType) = if (forceWavFallback) {
             val enhanced = enhanceVoicePcm16ForClarity(pcm16Bytes)

@@ -23,6 +23,7 @@ data class ScreenCastUiState(
     val currentForegroundPackage: String = "",
     val currentAppLabel: String = "",
     val liveStatusText: String = "স্ক্রিন শেয়ারিং বন্ধ আছে",
+    val activeMicSource: String = "",
     val lastUserSpeech: String = "",
     val lastJarvisReply: String = "",
     val lastActionExecuted: String = "",
@@ -68,8 +69,21 @@ object ScreenCastBridge {
     @Volatile
     private var latestScreenHeightPx: Int = 2400
 
+    @Volatile
+    var jarvisSpeakingSinceMs: Long = 0L
+        private set
+
+    @Volatile
+    var lastJarvisSpeechEndedAtMs: Long = 0L
+        private set
+
+    @Volatile
+    var executingActionSinceMs: Long = 0L
+        private set
+
     private val viewModelAttached = AtomicBoolean(false)
     private val immediateFrameRequested = AtomicBoolean(false)
+    private val micRestartRequested = AtomicBoolean(false)
 
     fun storePendingProjectionGrant(resultCode: Int, data: Intent) {
         pendingProjectionGrant.set(PendingProjectionGrant(resultCode, data))
@@ -90,6 +104,12 @@ object ScreenCastBridge {
     }
 
     fun consumeImmediateFrameRequest(): Boolean = immediateFrameRequested.getAndSet(false)
+
+    fun requestMicRestart() {
+        micRestartRequested.set(true)
+    }
+
+    fun consumeMicRestartRequest(): Boolean = micRestartRequested.getAndSet(false)
 
     fun updateLatestScreenFrame(
         jpeg: ByteArray?,
@@ -123,6 +143,7 @@ object ScreenCastBridge {
     }
 
     fun emitSpokenCommand(event: ScreenCastCommandEvent) {
+        executingActionSinceMs = System.currentTimeMillis()
         _state.update {
             it.copy(
                 lastUserSpeech = event.transcript,
@@ -135,8 +156,21 @@ object ScreenCastBridge {
     }
 
     fun setJarvisSpeaking(speaking: Boolean, replyText: String? = null) {
+        val now = System.currentTimeMillis()
+        if (speaking) {
+            if (jarvisSpeakingSinceMs == 0L) {
+                jarvisSpeakingSinceMs = now
+            }
+        } else {
+            if (jarvisSpeakingSinceMs != 0L || _state.value.isJarvisSpeaking) {
+                lastJarvisSpeechEndedAtMs = now
+            }
+            jarvisSpeakingSinceMs = 0L
+        }
         _state.update { cur ->
-            if (!cur.isCasting && !cur.isConnecting) return@update cur
+            if (!cur.isCasting && !cur.isConnecting) {
+                return@update if (cur.isJarvisSpeaking) cur.copy(isJarvisSpeaking = false) else cur
+            }
             cur.copy(
                 isJarvisSpeaking = speaking,
                 isVoiceListening = if (speaking) false else cur.isVoiceListening,
@@ -145,15 +179,18 @@ object ScreenCastBridge {
                     speaking -> "🔊 JARVIS AI Master বলছে..."
                     cur.isExecutingAction -> "⚡ কাজ সম্পন্ন করছে..."
                     cur.isMuted -> "🔇 মাইক মিউট আছে"
-                    else -> "🎙️ শুনছি... বলুন"
+                    else -> "🎙️ মাইক লাইভ — সরাসরি কথা বলুন"
                 }
             )
         }
     }
 
     fun setExecutingAction(executing: Boolean, actionSummary: String? = null, replyText: String? = null) {
+        executingActionSinceMs = if (executing) System.currentTimeMillis() else 0L
         _state.update { cur ->
-            if (!cur.isCasting && !cur.isConnecting) return@update cur
+            if (!cur.isCasting && !cur.isConnecting) {
+                return@update if (cur.isExecutingAction) cur.copy(isExecutingAction = false) else cur
+            }
             cur.copy(
                 isExecutingAction = executing,
                 lastActionExecuted = actionSummary?.takeIf { it.isNotBlank() } ?: cur.lastActionExecuted,
@@ -163,7 +200,7 @@ object ScreenCastBridge {
                     executing -> "⚡ AI Master কাজ করছে..."
                     cur.isJarvisSpeaking -> "🔊 JARVIS AI Master বলছে..."
                     cur.isMuted -> "🔇 মাইক মিউট আছে"
-                    else -> "🎙️ শুনছি... বলুন"
+                    else -> "🎙️ মাইক লাইভ — সরাসরি কথা বলুন"
                 }
             )
         }
@@ -176,6 +213,10 @@ object ScreenCastBridge {
     fun resetStopped(errorMessage: String? = null) {
         latestFrameJpeg.set(null)
         latestFrameCapturedAtMs = 0L
+        jarvisSpeakingSinceMs = 0L
+        lastJarvisSpeechEndedAtMs = 0L
+        executingActionSinceMs = 0L
+        micRestartRequested.set(false)
         _state.value = ScreenCastUiState(
             isCasting = false,
             isConnecting = false,

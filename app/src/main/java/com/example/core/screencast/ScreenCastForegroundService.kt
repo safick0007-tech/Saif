@@ -18,21 +18,23 @@ import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.ImageReader
 import android.media.MediaRecorder
-import android.media.audiofx.AcousticEchoCanceler
-import android.media.audiofx.AutomaticGainControl
-import android.media.audiofx.NoiseSuppressor
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
@@ -53,6 +55,7 @@ import com.example.data.AssistantSettings
 import com.example.data.JarvisPreferences
 import com.example.data.PermanentKeyStore
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -62,6 +65,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import java.io.ByteArrayOutputStream
 import java.util.Locale
@@ -79,15 +83,17 @@ private const val CAST_NOTIF_ID = 4815
  * Combined `mediaProjection|microphone` Foreground Service powering Mark-LVII's
  * **AI Master — Live Screen Sharing / Casting** system.
  *
- * Why running MediaProjection + Always-On Microphone inside ONE active foreground service
- * solves every Xiaomi/MIUI/HyperOS & Android 12–15 background issue:
- * 1. Android grants active MediaProjection+Mic services top-tier live priority so neither
- *    the microphone nor JARVIS's spoken voice is muted/killed when switching to WhatsApp,
- *    YouTube, Chrome, Facebook, Instagram, or Home Screen.
- * 2. Streams crisp 720p-scaled JPEG screen frames cleanly into RAM with zero disk writes
- *    and automatic Banking/UPI/Password Safety Shield redaction.
- * 3. Runs a zero-beep, echo-safe continuous two-way voice loop: automatically pauses mic
- *    while JARVIS speaks and seamlessly resumes listening 420ms after JARVIS finishes.
+ * Deeply hardened for Xiaomi/MIUI/HyperOS & Android 12–15:
+ * 1. Opens ONE continuous `AudioRecord(MIC)` session immediately while still in foreground
+ *    and keeps it continuously draining across background app switches & JARVIS replies
+ *    (zero background `AudioRecord` tear-down/re-open failures!).
+ * 2. Avoids `VOICE_COMMUNICATION` and hardware `AcousticEchoCanceler` (which crush/mute
+ *    Xiaomi/MediaTek/Qualcomm microphones by -15 to -30 dB when not in a VoIP call).
+ * 3. Runs a continuous stateful 80Hz DC-blocking high-pass filter + warm-up transient skip
+ *    + tightly bounded adaptive noise floor so even soft Bengali speech triggers reliably.
+ * 4. Sends pure 16kHz studio-enhanced WAV to Groq Whisper + all prioritized Gemini keys
+ *    (bypassing broken hardware AAC encoders) with an automatic Android `SpeechRecognizer`
+ *    emergency fallback if hardware `AudioRecord` is ever blocked by another app.
  */
 class ScreenCastForegroundService : Service() {
 
@@ -101,12 +107,16 @@ class ScreenCastForegroundService : Service() {
     private var imageReader: ImageReader? = null
 
     private var voiceLoopJob: Job? = null
+    private var sttTurnJob: Job? = null
     @Volatile
     private var activeRecorder: AudioRecord? = null
     private val isCastingActive = AtomicBoolean(false)
     private val isMicMuted = AtomicBoolean(false)
+    private val isTranscribingUtterance = AtomicBoolean(false)
     @Volatile
     private var lastFrameEncodedAtMs: Long = 0L
+    @Volatile
+    private var lastVoiceUiUpdateMs: Long = 0L
 
     private var screenWidthPx: Int = 1080
     private var screenHeightPx: Int = 2400
@@ -116,8 +126,8 @@ class ScreenCastForegroundService : Service() {
     private val sttHttpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(22, TimeUnit.SECONDS)
-            .writeTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(24, TimeUnit.SECONDS)
+            .writeTimeout(18, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
     }
@@ -152,15 +162,36 @@ class ScreenCastForegroundService : Service() {
                 isMicMuted.set(nowMuted)
                 if (nowMuted) {
                     stopActiveRecorderOnly()
+                } else {
+                    ScreenCastBridge.requestMicRestart()
                 }
                 ScreenCastBridge.updateState {
                     it.copy(
                         isMuted = nowMuted,
                         isVoiceListening = if (nowMuted) false else it.isVoiceListening,
-                        liveStatusText = if (nowMuted) "🔇 মাইক মিউট আছে (আবার চালু করতে ট্যাপ)" else "🎙️ শুনছি... বলুন"
+                        voiceLevel = if (nowMuted) 0f else it.voiceLevel,
+                        liveStatusText = if (nowMuted) "🔇 মাইক মিউট আছে (আবার চালু করতে ট্যাপ)" else "🎙️ মাইক লাইভ — সরাসরি কথা বলুন"
                     )
                 }
                 refreshNotification()
+                return START_STICKY
+            }
+            ACTION_RESTART_MIC -> {
+                if (isCastingActive.get()) {
+                    isMicMuted.set(false)
+                    ScreenCastBridge.setJarvisSpeaking(false)
+                    ScreenCastBridge.setExecutingAction(false)
+                    ScreenCastBridge.requestMicRestart()
+                    stopActiveRecorderOnly()
+                    ScreenCastBridge.updateState {
+                        it.copy(
+                            isMuted = false,
+                            errorMessage = null,
+                            liveStatusText = "🔄 মাইক রিসেট হচ্ছে — বলুন..."
+                        )
+                    }
+                    refreshNotification()
+                }
                 return START_STICKY
             }
             ACTION_START_CAST -> {
@@ -225,6 +256,7 @@ class ScreenCastForegroundService : Service() {
             )
         }
         isMicMuted.set(false)
+        isTranscribingUtterance.set(false)
 
         try {
             val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
@@ -284,7 +316,7 @@ class ScreenCastForegroundService : Service() {
                     isVoiceListening = hasMicPerm,
                     errorMessage = null,
                     liveStatusText = if (hasMicPerm) {
-                        "🟢 লাইভ স্ক্রিন শেয়ারিং চালু — শুনছি... বলুন"
+                        "🎙️ মাইক লাইভ — সরাসরি কথা বলুন"
                     } else {
                         "🟢 স্ক্রিন শেয়ারিং চালু (মাইক পারমিশন দিন)"
                     }
@@ -293,7 +325,7 @@ class ScreenCastForegroundService : Service() {
             refreshNotification()
 
             if (hasMicPerm) {
-                startTwoWayHandsFreeVoiceLoop()
+                startContinuousHandsFreeVoiceEngine()
             } else {
                 ScreenCastBridge.updateState {
                     it.copy(errorMessage = "মাইক্রোফোন পারমিশন নেই—অ্যাপ থেকে মাইকের অনুমতি দিন।")
@@ -379,7 +411,7 @@ class ScreenCastForegroundService : Service() {
                             } else if (it.isMuted) {
                                 "🔇 মাইক মিউট আছে"
                             } else {
-                                "🎙️ শুনছি... বলুন"
+                                "🎙️ মাইক লাইভ — সরাসরি কথা বলুন"
                             }
                         )
                     }
@@ -393,362 +425,598 @@ class ScreenCastForegroundService : Service() {
     }
 
     /**
-     * Continuous, zero-beep, echo-guarded two-way microphone loop running inside the active
-     * `mediaProjection|microphone` foreground service so the user can speak naturally from
-     * ANY app on the phone and immediately hear JARVIS AI Master respond & execute actions!
+     * Ensures the Android audio HAL is in clean `MODE_NORMAL` and hardware mic isn't muted
+     * before acquiring our persistent `AudioRecord` stream.
      */
-    private fun startTwoWayHandsFreeVoiceLoop() {
+    private fun prepareCleanAudioRouting() {
+        runCatching {
+            val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            if (am.mode == AudioManager.MODE_IN_COMMUNICATION) {
+                am.mode = AudioManager.MODE_NORMAL
+            }
+            if (am.isMicrophoneMute) {
+                am.isMicrophoneMute = false
+            }
+        }
+    }
+
+    /**
+     * Persistent, zero-beep, Xiaomi/MIUI/Android-14+ hardened continuous voice capture loop.
+     *
+     * Key design guarantee:
+     * - Opens ONE persistent `AudioRecord(MIC)` right as casting begins (while in foreground)
+     *   and keeps it continuously draining across background app switches and JARVIS TTS replies!
+     * - Never destroys/re-opens `AudioRecord` every 10s or after every reply, which completely
+     *   eliminates MIUI/Android 14 background mic zeroing!
+     * - Uses a continuous stateful 80Hz high-pass filter to remove Xiaomi mic DC offset & rumble
+     *   so soft Bengali speech triggers cleanly every single time.
+     */
+    @SuppressLint("MissingPermission")
+    private fun startContinuousHandsFreeVoiceEngine() {
         voiceLoopJob?.cancel()
         voiceLoopJob = serviceScope.launch {
-            var consecutiveEmptyOrBlocked = 0
+            val sampleRate = 16_000
+            val minBuf = AudioRecord.getMinBufferSize(
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(3_200)
+
+            // CRITICAL: Prefer pure MIC FIRST (never VOICE_COMMUNICATION + AEC, which crushes
+            // Xiaomi/Redmi/MTK/Qualcomm mics by -15 to -30 dB when not in a VoIP call!).
+            val sourcePairs = buildList {
+                add(MediaRecorder.AudioSource.MIC to "MIC")
+                add(MediaRecorder.AudioSource.VOICE_RECOGNITION to "VOICE_REC")
+                add(MediaRecorder.AudioSource.DEFAULT to "DEFAULT")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    add(MediaRecorder.AudioSource.UNPROCESSED to "UNPROCESSED")
+                }
+            }
+
+            var sourceIdx = 0
+            var allSourcesDeadCycles = 0
+
             while (isActive && isCastingActive.get()) {
                 try {
-                    val curState = ScreenCastBridge.state.value
-                    // Pause listening cleanly while muted, while JARVIS is speaking, or while an action is running
-                    if (isMicMuted.get() || curState.isJarvisSpeaking || curState.isExecutingAction) {
-                        ScreenCastBridge.updateState { it.copy(isVoiceListening = false, voiceLevel = 0f) }
-                        delay(220L)
-                        continue
-                    }
-
-                    // Small acoustic tail guard right after JARVIS finishes speaking so speaker echo dies out
-                    delay(360L)
-                    if (!isCastingActive.get() || isMicMuted.get()) continue
-                    if (ScreenCastBridge.state.value.isJarvisSpeaking || ScreenCastBridge.state.value.isExecutingAction) {
-                        continue
-                    }
-
-                    if (isDeviceCompletelyOffline()) {
+                    if (isMicMuted.get()) {
                         ScreenCastBridge.updateState {
-                            it.copy(
-                                isVoiceListening = false,
-                                liveStatusText = "📡 ইন্টারনেট সংযোগের অপেক্ষায়..."
-                            )
+                            it.copy(isVoiceListening = false, voiceLevel = 0f)
                         }
-                        delay(2_000L)
+                        delay(250L)
                         continue
                     }
 
-                    val (groqKeysRaw, geminiKeysRaw, _) = loadEffectiveKeysAndSettings()
-                    val hasGroq = GroqChatClient.parseApiKeys(groqKeysRaw).isNotEmpty()
-                    val hasGemini = GeminiKeyRotator.hasAnyConfiguredKeys(geminiKeysRaw)
-                    if (!hasGroq && !hasGemini) {
-                        ScreenCastBridge.updateState {
-                            it.copy(
-                                isVoiceListening = false,
-                                errorMessage = "কন্ট্রোল ট্যাবে Gemini বা Groq API Key সেভ করা নেই।"
-                            )
-                        }
-                        delay(3_000L)
-                        continue
-                    }
-
-                    ScreenCastBridge.updateState {
-                        it.copy(
-                            isVoiceListening = true,
-                            liveStatusText = "🎙️ শুনছি... যেকোনো অ্যাপে কথা বলুন"
+                    prepareCleanAudioRouting()
+                    val (audioSource, sourceLabel) = sourcePairs[sourceIdx % sourcePairs.size]
+                    val recorder = runCatching {
+                        AudioRecord(
+                            audioSource,
+                            sampleRate,
+                            AudioFormat.CHANNEL_IN_MONO,
+                            AudioFormat.ENCODING_PCM_16BIT,
+                            minBuf * 3
                         )
-                    }
+                    }.getOrNull()
 
-                    val outcome = captureOneUtteranceWithAdaptiveVad()
-                    ScreenCastBridge.updateState { it.copy(isVoiceListening = false, voiceLevel = 0f) }
-
-                    if (!isCastingActive.get() || isMicMuted.get()) continue
-                    if (ScreenCastBridge.state.value.isJarvisSpeaking || ScreenCastBridge.state.value.isExecutingAction) {
+                    if (recorder == null || recorder.state != AudioRecord.STATE_INITIALIZED) {
+                        recorder?.release()
+                        sourceIdx = (sourceIdx + 1) % sourcePairs.size
+                        allSourcesDeadCycles++
+                        if (allSourcesDeadCycles >= sourcePairs.size) {
+                            allSourcesDeadCycles = 0
+                            tryAndroidSpeechRecognizerFallbackCycle()
+                            delay(500L)
+                        } else {
+                            delay(100L)
+                        }
                         continue
                     }
 
-                    if (outcome.micBlockedBySystem) {
-                        consecutiveEmptyOrBlocked++
-                        Log.w(CAST_TAG, "Mic yielded silent zeros (attempt $consecutiveEmptyOrBlocked)")
-                        delay(if (consecutiveEmptyOrBlocked <= 2) 450L else 1_200L)
-                        continue
-                    }
-                    consecutiveEmptyOrBlocked = 0
+                    activeRecorder = recorder
+                    var sourceProducedDeadZeros = false
+                    var sourceReceivedAnyAudio = false
 
-                    val pcm = outcome.pcm16
-                    if (pcm == null || pcm.size < 4_800) {
-                        delay(150L)
-                        continue
-                    }
-
-                    // Trigger an immediate fresh screen frame right as the user finishes speaking!
-                    ScreenCastBridge.requestImmediateFrameCapture()
-                    ScreenCastBridge.updateState {
-                        it.copy(liveStatusText = "⚡ আপনার কথা বুঝে নিচ্ছি...")
-                    }
-
-                    val sttRes = transcribeDualEngine(
-                        pcm16 = pcm,
-                        groqKeysRaw = groqKeysRaw,
-                        geminiKeysRaw = geminiKeysRaw,
-                        isSlowNetwork = isSlowNetwork()
-                    )
-
-                    when (sttRes) {
-                        is GeminiSttResult.Transcript -> {
-                            val heard = sttRes.text.trim()
-                            if (heard.length >= 2) {
-                                // Allow 120ms for fresh immediate screenshot frame to land
-                                delay(120L)
-                                val (jpeg, sw, sh) = ScreenCastBridge.getLatestScreenFrame()
-                                val fgPkg = JarvisAccessibilityBridge.getForegroundPackageName()
-                                val event = ScreenCastCommandEvent(
-                                    transcript = heard,
-                                    screenJpeg = jpeg,
-                                    screenWidthPx = sw,
-                                    screenHeightPx = sh,
-                                    foregroundPackage = fgPkg
+                    try {
+                        recorder.startRecording()
+                        if (recorder.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                            sourceProducedDeadZeros = true
+                        } else {
+                            Log.i(CAST_TAG, "Persistent ScreenCast mic ACTIVE on source=$sourceLabel")
+                            ScreenCastBridge.updateState {
+                                it.copy(
+                                    activeMicSource = sourceLabel,
+                                    errorMessage = null,
+                                    isVoiceListening = !it.isJarvisSpeaking && !it.isExecutingAction && !it.isMuted,
+                                    liveStatusText = when {
+                                        it.isJarvisSpeaking -> "🔊 JARVIS AI Master বলছে..."
+                                        it.isExecutingAction -> "⚡ কাজ চলছে..."
+                                        it.isMuted -> "🔇 মাইক মিউট আছে"
+                                        else -> "🎙️ মাইক লাইভ — সরাসরি কথা বলুন"
+                                    }
                                 )
-                                if (ScreenCastBridge.isViewModelAttached()) {
-                                    ScreenCastBridge.emitSpokenCommand(event)
-                                    // Wait briefly for ViewModel collector to flip isExecutingAction=true
-                                    delay(300L)
+                            }
+
+                            val frame = ByteArray(2_560) // 80ms @ 16kHz PCM16
+                            val preRoll = ArrayDeque<ByteArray>(7) // ~480ms pre-roll (never clips 1st syllable!)
+                            val onsetBuf = ArrayList<ByteArray>(3)
+                            val speechBuf = ByteArrayOutputStream(128_000)
+
+                            // Stateful ~80Hz DC-blocking high-pass filter (eliminates Xiaomi mic DC offset!)
+                            var hpPrevX = 0f
+                            var hpPrevY = 0f
+
+                            var warmupFrames = 0
+                            var calibrationFrames = 0
+                            var ambientFloor = 0.0032f
+                            var zeroFrames = 0
+                            var speechStarted = false
+                            var speechFrames = 0
+                            var silenceAfterSpeechFrames = 0
+                            var peakRms = 0f
+                            var wasPausedLastFrame = false
+
+                            fun clearCaptureBuffers() {
+                                preRoll.clear()
+                                onsetBuf.clear()
+                                speechBuf.reset()
+                                speechStarted = false
+                                speechFrames = 0
+                                silenceAfterSpeechFrames = 0
+                                peakRms = 0f
+                            }
+
+                            fun applyContinuousHighPass(pcm: ByteArray, length: Int) {
+                                val count = length / 2
+                                var i = 0
+                                while (i < count) {
+                                    val lo = pcm[i * 2].toInt() and 0xFF
+                                    val hi = pcm[i * 2 + 1].toInt()
+                                    val x = ((hi shl 8) or lo).toShort().toFloat()
+                                    val y = 0.965f * (hpPrevY + x - hpPrevX)
+                                    hpPrevX = x
+                                    hpPrevY = y
+                                    val clamped = y.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                                    pcm[i * 2] = (clamped and 0xFF).toByte()
+                                    pcm[i * 2 + 1] = ((clamped shr 8) and 0xFF).toByte()
+                                    i++
+                                }
+                            }
+
+                            while (isActive && isCastingActive.get() && !isMicMuted.get()) {
+                                if (ScreenCastBridge.consumeMicRestartRequest()) {
+                                    Log.i(CAST_TAG, "Manual mic restart requested — reopening AudioRecord")
+                                    break
+                                }
+
+                                val nowMs = System.currentTimeMillis()
+                                val curState = ScreenCastBridge.state.value
+
+                                // Safety watchdogs so speaking/executing flags can NEVER deadlock the mic!
+                                val speakSince = ScreenCastBridge.jarvisSpeakingSinceMs
+                                if (curState.isJarvisSpeaking && speakSince > 0L && (nowMs - speakSince) > 28_000L) {
+                                    Log.w(CAST_TAG, "Speaking watchdog cleared stale isJarvisSpeaking after 28s")
+                                    ScreenCastBridge.setJarvisSpeaking(false)
+                                }
+                                val execSince = ScreenCastBridge.executingActionSinceMs
+                                if (curState.isExecutingAction && execSince > 0L && (nowMs - execSince) > 24_000L) {
+                                    Log.w(CAST_TAG, "Action watchdog cleared stale isExecutingAction after 24s")
+                                    ScreenCastBridge.setExecutingAction(false)
+                                }
+
+                                val read = runCatching { recorder.read(frame, 0, frame.size) }.getOrDefault(-1)
+                                if (read <= 0) {
+                                    zeroFrames++
+                                    if (zeroFrames >= 12) {
+                                        sourceProducedDeadZeros = true
+                                        break
+                                    }
+                                    delay(16L)
+                                    continue
+                                }
+
+                                // Check raw hardware activity BEFORE filtering to detect OS-zeroed mic HAL
+                                var rawMaxAbs = 0
+                                var rIdx = 0
+                                while (rIdx + 1 < read) {
+                                    val lo = frame[rIdx].toInt() and 0xFF
+                                    val hi = frame[rIdx + 1].toInt()
+                                    val v = abs(((hi shl 8) or lo).toShort().toInt())
+                                    if (v > rawMaxAbs) rawMaxAbs = v
+                                    rIdx += 8
+                                }
+
+                                if (rawMaxAbs <= 10) {
+                                    zeroFrames++
+                                    if (zeroFrames >= 24 && !speechStarted) {
+                                        Log.w(CAST_TAG, "Source $sourceLabel yielded 24 dead-zero frames — cycling source")
+                                        sourceProducedDeadZeros = true
+                                        break
+                                    }
                                 } else {
-                                    // Fallback if MainActivity was swiped away while casting
-                                    handleDetachedVoiceReply(heard)
+                                    zeroFrames = 0
+                                    sourceReceivedAnyAudio = true
+                                    allSourcesDeadCycles = 0
+                                }
+
+                                // Discard first 4 hardware power-on frames (~320ms) to skip DC pop spikes!
+                                if (warmupFrames < 4) {
+                                    warmupFrames++
+                                    continue
+                                }
+
+                                // Keep draining quietly while JARVIS speaks (+450ms echo tail), executes, or transcribes!
+                                val freshState = ScreenCastBridge.state.value
+                                val inEchoTail = ScreenCastBridge.lastJarvisSpeechEndedAtMs > 0L &&
+                                    (nowMs - ScreenCastBridge.lastJarvisSpeechEndedAtMs) < 450L
+                                val pausedNow = freshState.isJarvisSpeaking ||
+                                    freshState.isExecutingAction ||
+                                    isTranscribingUtterance.get() ||
+                                    inEchoTail
+
+                                if (pausedNow) {
+                                    if (!wasPausedLastFrame || speechStarted) {
+                                        clearCaptureBuffers()
+                                        ScreenCastBridge.updateState {
+                                            it.copy(isVoiceListening = false, voiceLevel = 0f)
+                                        }
+                                    }
+                                    wasPausedLastFrame = true
+                                    continue
+                                }
+
+                                if (wasPausedLastFrame) {
+                                    wasPausedLastFrame = false
+                                    clearCaptureBuffers()
+                                    // Recalibrate quickly over 2 clean post-speech frames
+                                    calibrationFrames = 0
+                                    ScreenCastBridge.updateState {
+                                        it.copy(
+                                            isVoiceListening = true,
+                                            liveStatusText = "🎙️ মাইক লাইভ — সরাসরি কথা বলুন"
+                                        )
+                                    }
+                                }
+
+                                // Copy & run continuous 80Hz DC-blocking high-pass filter!
+                                val chunk = frame.copyOf(read)
+                                applyContinuousHighPass(chunk, read)
+                                val rms = VoiceSttAudioCodec.computePcm16Rms(chunk)
+
+                                // Update live mic waveform meter smoothly (~12 FPS)
+                                if (nowMs - lastVoiceUiUpdateMs >= 80L) {
+                                    lastVoiceUiUpdateMs = nowMs
+                                    val visualAmp = ((rms - ambientFloor * 0.55f) / 0.048f).coerceIn(0.06f, 1f)
+                                    ScreenCastBridge.updateState {
+                                        it.copy(isVoiceListening = true, voiceLevel = visualAmp)
+                                    }
+                                }
+
+                                // Brief 2-frame (~160ms) noise-floor calibration with tight 0.018f ceiling!
+                                if (calibrationFrames < 2 && !speechStarted) {
+                                    calibrationFrames++
+                                    ambientFloor = if (calibrationFrames == 1) {
+                                        rms.coerceIn(0.0010f, 0.018f)
+                                    } else {
+                                        (ambientFloor * 0.55f + rms * 0.45f).coerceIn(0.0010f, 0.018f)
+                                    }
+                                    if (preRoll.size >= 6) preRoll.removeFirst()
+                                    preRoll.addLast(chunk)
+                                    continue
+                                }
+
+                                if (!speechStarted) {
+                                    // Ultra-responsive speech trigger for normal & soft Bengali voices!
+                                    val startThreshold = maxOf(
+                                        ambientFloor * 1.45f,
+                                        ambientFloor + 0.0038f,
+                                        0.0042f
+                                    )
+                                    if (rms >= startThreshold) {
+                                        onsetBuf.add(chunk)
+                                        if (onsetBuf.size >= 2) { // Crisp 160ms human voice onset!
+                                            speechStarted = true
+                                            peakRms = rms
+                                            speechBuf.reset()
+                                            for (f in preRoll) speechBuf.write(f)
+                                            for (f in onsetBuf) speechBuf.write(f)
+                                            speechFrames = preRoll.size + onsetBuf.size
+                                            silenceAfterSpeechFrames = 0
+                                            preRoll.clear()
+                                            onsetBuf.clear()
+                                            ScreenCastBridge.updateState {
+                                                it.copy(liveStatusText = "🗣️ আপনার কথা শুনছি...")
+                                            }
+                                        }
+                                    } else {
+                                        if (onsetBuf.isNotEmpty() && rms < startThreshold * 0.72f) {
+                                            onsetBuf.clear()
+                                        }
+                                        if (preRoll.size >= 6) preRoll.removeFirst()
+                                        preRoll.addLast(chunk)
+                                        // Smoothly track ambient room floor while staying strictly <= 0.018f
+                                        ambientFloor = (ambientFloor * 0.90f + rms * 0.10f).coerceIn(0.0010f, 0.018f)
+                                    }
+                                } else {
+                                    speechBuf.write(chunk)
+                                    speechFrames++
+                                    if (rms > peakRms) peakRms = rms
+
+                                    val stopThreshold = maxOf(
+                                        ambientFloor * 1.22f,
+                                        ambientFloor + 0.0025f,
+                                        peakRms * 0.22f
+                                    )
+                                    if (rms < stopThreshold) {
+                                        silenceAfterSpeechFrames++
+                                    } else {
+                                        silenceAfterSpeechFrames = 0
+                                    }
+
+                                    // Finalize cleanly after ~800ms pause (10 frames) or max ~12s utterance (150 frames)
+                                    val minSpeechMet = speechFrames >= 7
+                                    if ((minSpeechMet && silenceAfterSpeechFrames >= 10) || speechFrames >= 150) {
+                                        val capturedPcm = speechBuf.toByteArray()
+                                        clearCaptureBuffers()
+                                        if (capturedPcm.size >= 4_800) {
+                                            dispatchCapturedUtteranceForStt(capturedPcm)
+                                        }
+                                    }
                                 }
                             }
                         }
-                        is GeminiSttResult.SilenceOrNoise -> {
-                            // Quietly return to listening without disturbing the user
-                            delay(150L)
-                        }
-                        is GeminiSttResult.ApiUnavailable -> {
-                            Log.w(CAST_TAG, "STT server busy: ${sttRes.reason}")
-                            ScreenCastBridge.updateState {
-                                it.copy(liveStatusText = "🔄 ভয়েস সার্ভার পুনরায় কানেক্ট হচ্ছে...")
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (t: Throwable) {
+                        Log.w(CAST_TAG, "Persistent mic source $sourceLabel error: ${t.message}")
+                        sourceProducedDeadZeros = true
+                    } finally {
+                        if (activeRecorder === recorder) activeRecorder = null
+                        runCatching {
+                            if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                                recorder.stop()
                             }
-                            delay(1_200L)
                         }
+                        runCatching { recorder.release() }
+                    }
+
+                    if (!isCastingActive.get()) break
+
+                    if (sourceProducedDeadZeros) {
+                        sourceIdx = (sourceIdx + 1) % sourcePairs.size
+                        if (!sourceReceivedAnyAudio) {
+                            allSourcesDeadCycles++
+                            if (allSourcesDeadCycles >= sourcePairs.size) {
+                                allSourcesDeadCycles = 0
+                                Log.w(CAST_TAG, "All AudioRecord sources yielded silence — invoking SpeechRecognizer fallback!")
+                                tryAndroidSpeechRecognizerFallbackCycle()
+                                delay(450L)
+                            } else {
+                                delay(120L)
+                            }
+                        } else {
+                            delay(250L)
+                        }
+                    } else {
+                        delay(180L)
                     }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (t: Throwable) {
-                    Log.w(CAST_TAG, "ScreenCast voice loop guarded error: ${t.message}")
-                    delay(700L)
+                    Log.w(CAST_TAG, "Voice engine outer guard: ${t.message}")
+                    delay(600L)
                 }
             }
         }
     }
 
-    private data class UtteranceOutcome(
-        val pcm16: ByteArray?,
-        val micBlockedBySystem: Boolean = false
-    )
+    /**
+     * Transcribes one captured utterance asynchronously while the persistent `AudioRecord`
+     * stays open and draining quietly (preventing background mic re-open bugs!).
+     */
+    private fun dispatchCapturedUtteranceForStt(pcm16: ByteArray) {
+        if (!isTranscribingUtterance.compareAndSet(false, true)) return
+        // Trigger an immediate fresh screen frame right as the user finishes speaking!
+        ScreenCastBridge.requestImmediateFrameCapture()
+        ScreenCastBridge.updateState {
+            it.copy(
+                isVoiceListening = false,
+                voiceLevel = 0f,
+                liveStatusText = "⚡ আপনার কথা বুঝে নিচ্ছি..."
+            )
+        }
 
-    @SuppressLint("MissingPermission")
-    private suspend fun captureOneUtteranceWithAdaptiveVad(): UtteranceOutcome {
-        val sampleRate = 16_000
-        val minBuf = AudioRecord.getMinBufferSize(
-            sampleRate,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(3_200)
-
-        // VOICE_COMMUNICATION enables hardware AcousticEchoCanceler; falls back cleanly to MIC & VOICE_RECOGNITION!
-        val sources = intArrayOf(
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-            MediaRecorder.AudioSource.MIC,
-            MediaRecorder.AudioSource.VOICE_RECOGNITION,
-            MediaRecorder.AudioSource.DEFAULT
-        )
-
-        var anyLiveAudioEverReceived = false
-        var sourceIdx = 0
-        while (serviceScope.isActive && isCastingActive.get() && !isMicMuted.get() && sourceIdx < sources.size) {
-            if (ScreenCastBridge.state.value.isJarvisSpeaking || ScreenCastBridge.state.value.isExecutingAction) {
-                return UtteranceOutcome(pcm16 = null, micBlockedBySystem = false)
-            }
-
-            val src = sources[sourceIdx]
-            val recorder = runCatching {
-                AudioRecord(
-                    src,
-                    sampleRate,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    minBuf * 2
-                )
-            }.getOrNull()
-
-            if (recorder == null || recorder.state != AudioRecord.STATE_INITIALIZED) {
-                recorder?.release()
-                sourceIdx++
-                continue
-            }
-
-            activeRecorder = recorder
-            var aec: AcousticEchoCanceler? = null
-            var ns: NoiseSuppressor? = null
-            var agc: AutomaticGainControl? = null
-            var retryNextSource = false
-
+        sttTurnJob?.cancel()
+        sttTurnJob = serviceScope.launch {
             try {
-                val sid = recorder.audioSessionId
-                runCatching {
-                    if (AcousticEchoCanceler.isAvailable()) {
-                        aec = AcousticEchoCanceler.create(sid)?.apply { enabled = true }
+                if (isDeviceCompletelyOffline()) {
+                    ScreenCastBridge.updateState {
+                        it.copy(liveStatusText = "📡 ইন্টারনেট সংযোগ নেই — অফলাইন চেক করুন")
                     }
-                }
-                runCatching {
-                    if (NoiseSuppressor.isAvailable()) {
-                        ns = NoiseSuppressor.create(sid)?.apply { enabled = true }
-                    }
-                }
-                runCatching {
-                    if (AutomaticGainControl.isAvailable()) {
-                        agc = AutomaticGainControl.create(sid)?.apply { enabled = true }
-                    }
+                    delay(1_200L)
+                    return@launch
                 }
 
-                recorder.startRecording()
-                if (recorder.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
-                    retryNextSource = true
-                } else {
-                    val frame = ByteArray(2_560) // 80ms @ 16kHz PCM16
-                    val preRoll = ArrayDeque<ByteArray>(7)
-                    val speechBuf = ByteArrayOutputStream(96_000)
+                val (groqKeysRaw, geminiKeysRaw, _) = loadEffectiveKeysAndSettings()
+                val hasGroq = GroqChatClient.parseApiKeys(groqKeysRaw).isNotEmpty()
+                val hasGemini = GeminiKeyRotator.hasAnyConfiguredKeys(geminiKeysRaw)
 
-                    var ambientFloor = 0.006f
-                    var calibrationFrames = 0
-                    var zeroFrames = 0
-                    var idleWaitFrames = 0
-                    var speechStarted = false
-                    var speechFrames = 0
-                    var silenceAfterSpeechFrames = 0
-                    var peakRms = 0f
+                if (!hasGroq && !hasGemini) {
+                    ScreenCastBridge.updateState {
+                        it.copy(
+                            errorMessage = "কন্ট্রোল ট্যাবে Gemini বা Groq API Key সেভ করুন।",
+                            liveStatusText = "🔑 কন্ট্রোল ট্যাবে API Key দিন"
+                        )
+                    }
+                    delay(1_500L)
+                    return@launch
+                }
 
-                    while (serviceScope.isActive && isCastingActive.get() && !isMicMuted.get()) {
-                        if (ScreenCastBridge.state.value.isJarvisSpeaking || ScreenCastBridge.state.value.isExecutingAction) {
-                            return UtteranceOutcome(pcm16 = null, micBlockedBySystem = false)
-                        }
+                val sttRes = transcribeDualEngineWavFirst(
+                    pcm16 = pcm16,
+                    groqKeysRaw = groqKeysRaw,
+                    geminiKeysRaw = geminiKeysRaw,
+                    isSlowNetwork = isSlowNetwork()
+                )
 
-                        val read = runCatching { recorder.read(frame, 0, frame.size) }.getOrDefault(-1)
-                        if (read <= 0) {
-                            zeroFrames++
-                            if (zeroFrames >= 8) {
-                                retryNextSource = true
-                                break
-                            }
-                            delay(16L)
-                            continue
-                        }
-
-                        var maxAbs = 0
-                        var idx = 0
-                        while (idx + 1 < read) {
-                            val lo = frame[idx].toInt() and 0xFF
-                            val hi = frame[idx + 1].toInt()
-                            val v = abs(((hi shl 8) or lo).toShort().toInt())
-                            if (v > maxAbs) maxAbs = v
-                            idx += 8
-                        }
-
-                        if (maxAbs <= 6) {
-                            zeroFrames++
-                            if (zeroFrames >= 10 && !speechStarted) {
-                                retryNextSource = true
-                                break
-                            }
+                when (sttRes) {
+                    is GeminiSttResult.Transcript -> {
+                        val heard = sttRes.text.trim()
+                        Log.i(CAST_TAG, "ScreenCast STT heard: \"$heard\"")
+                        if (heard.length >= 2) {
+                            deliverRecognizedCommand(heard)
                         } else {
-                            zeroFrames = 0
-                            anyLiveAudioEverReceived = true
-                        }
-
-                        val chunk = if (read == frame.size) frame.copyOf() else frame.copyOf(read)
-                        val rms = VoiceSttAudioCodec.computePcm16Rms(chunk)
-                        val visualAmp = ((rms - ambientFloor * 0.7f) / 0.075f).coerceIn(0.08f, 1f)
-                        ScreenCastBridge.updateState { it.copy(voiceLevel = visualAmp) }
-
-                        if (calibrationFrames < 3 && !speechStarted) {
-                            calibrationFrames++
-                            ambientFloor = if (calibrationFrames == 1) {
-                                rms.coerceIn(0.0015f, 0.14f)
-                            } else {
-                                (ambientFloor * 0.55f + rms * 0.45f).coerceIn(0.0015f, 0.14f)
-                            }
-                            if (preRoll.size >= 6) preRoll.removeFirst()
-                            preRoll.addLast(chunk)
-                            continue
-                        }
-
-                        if (!speechStarted) {
-                            idleWaitFrames++
-                            val startThreshold = maxOf(ambientFloor * 1.50f, ambientFloor + 0.0075f, 0.0065f)
-                            if (rms >= startThreshold) {
-                                speechStarted = true
-                                peakRms = rms
-                                for (f in preRoll) speechBuf.write(f)
-                                speechBuf.write(chunk)
-                                speechFrames = preRoll.size + 1
-                                silenceAfterSpeechFrames = 0
-                                preRoll.clear()
-                                ScreenCastBridge.updateState {
-                                    it.copy(liveStatusText = "🎙️ আপনার কথা শুনছি...")
-                                }
-                            } else {
-                                if (preRoll.size >= 6) preRoll.removeFirst()
-                                preRoll.addLast(chunk)
-                                ambientFloor = (ambientFloor * 0.88f + rms * 0.12f).coerceIn(0.0015f, 0.14f)
-                                // Refresh calibration cycle every ~10s of quiet standby
-                                if (idleWaitFrames >= 125) {
-                                    return UtteranceOutcome(pcm16 = null, micBlockedBySystem = false)
-                                }
-                            }
-                        } else {
-                            speechBuf.write(chunk)
-                            speechFrames++
-                            if (rms > peakRms) peakRms = rms
-
-                            val stopThreshold = maxOf(
-                                ambientFloor * 1.25f,
-                                ambientFloor + 0.005f,
-                                peakRms * 0.24f
-                            )
-                            if (rms < stopThreshold) {
-                                silenceAfterSpeechFrames++
-                            } else {
-                                silenceAfterSpeechFrames = 0
-                            }
-
-                            // Crisp 960ms end-of-speech pause after >= 480ms speech, or max 10s utterance
-                            val minSpeechMet = speechFrames >= 8
-                            if ((minSpeechMet && silenceAfterSpeechFrames >= 12) || speechFrames >= 125) {
-                                return UtteranceOutcome(pcm16 = speechBuf.toByteArray(), micBlockedBySystem = false)
+                            ScreenCastBridge.updateState {
+                                it.copy(liveStatusText = "🎙️ মাইক লাইভ — সরাসরি কথা বলুন")
                             }
                         }
+                    }
+                    is GeminiSttResult.SilenceOrNoise -> {
+                        ScreenCastBridge.updateState {
+                            it.copy(liveStatusText = "🎙️ মাইক লাইভ — সরাসরি কথা বলুন")
+                        }
+                    }
+                    is GeminiSttResult.ApiUnavailable -> {
+                        Log.w(CAST_TAG, "Cloud STT unavailable: ${sttRes.reason}")
+                        ScreenCastBridge.updateState {
+                            it.copy(liveStatusText = "🔄 ভয়েস সার্ভার ব্যস্ত — আবার বলুন")
+                        }
+                        delay(800L)
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
-                Log.w(CAST_TAG, "AudioRecord source $src error: ${t.message}")
-                retryNextSource = true
+                Log.w(CAST_TAG, "STT turn failed safely: ${t.message}")
             } finally {
-                if (activeRecorder === recorder) activeRecorder = null
-                runCatching { aec?.release() }
-                runCatching { ns?.release() }
-                runCatching { agc?.release() }
-                runCatching {
-                    if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                        recorder.stop()
+                isTranscribingUtterance.set(false)
+                val st = ScreenCastBridge.state.value
+                if (st.isCasting && !st.isJarvisSpeaking && !st.isExecutingAction && !st.isMuted) {
+                    ScreenCastBridge.updateState {
+                        it.copy(
+                            isVoiceListening = true,
+                            liveStatusText = "🎙️ মাইক লাইভ — সরাসরি কথা বলুন"
+                        )
                     }
                 }
-                runCatching { recorder.release() }
-            }
-
-            if (retryNextSource) {
-                sourceIdx++
-                delay(40L)
-            } else {
-                break
             }
         }
-        return UtteranceOutcome(pcm16 = null, micBlockedBySystem = !anyLiveAudioEverReceived)
     }
 
-    private fun transcribeDualEngine(
+    private suspend fun deliverRecognizedCommand(heard: String) {
+        // Give 120ms for fresh immediate screenshot frame to land
+        delay(120L)
+        val (jpeg, sw, sh) = ScreenCastBridge.getLatestScreenFrame()
+        val fgPkg = JarvisAccessibilityBridge.getForegroundPackageName()
+        val event = ScreenCastCommandEvent(
+            transcript = heard,
+            screenJpeg = jpeg,
+            screenWidthPx = sw,
+            screenHeightPx = sh,
+            foregroundPackage = fgPkg
+        )
+        if (ScreenCastBridge.isViewModelAttached()) {
+            ScreenCastBridge.emitSpokenCommand(event)
+            // Brief settle so ViewModel collector flips isExecutingAction=true cleanly
+            delay(250L)
+        } else {
+            handleDetachedVoiceReply(heard)
+        }
+    }
+
+    /**
+     * Emergency Android `SpeechRecognizer` (`bn-BD`) fallback if ALL 4 hardware `AudioRecord`
+     * sources return dead zeros (e.g., OEM HAL lock or another app blocking raw PCM capture).
+     */
+    private suspend fun tryAndroidSpeechRecognizerFallbackCycle() {
+        if (!isCastingActive.get() || isMicMuted.get()) return
+        val cur = ScreenCastBridge.state.value
+        if (cur.isJarvisSpeaking || cur.isExecutingAction) return
+
+        val available = runCatching { SpeechRecognizer.isRecognitionAvailable(applicationContext) }
+            .getOrDefault(false)
+        if (!available) {
+            ScreenCastBridge.updateState {
+                it.copy(
+                    liveStatusText = "⚠️ মাইক অন্য অ্যাপে ব্যস্ত — 'মাইক রিসেট' চাপুন",
+                    activeMicSource = "BLOCKED"
+                )
+            }
+            return
+        }
+
+        val deferred = CompletableDeferred<String?>()
+        var sr: SpeechRecognizer? = null
+
+        mainHandler.post {
+            try {
+                sr = SpeechRecognizer.createSpeechRecognizer(applicationContext)
+                sr?.setRecognitionListener(object : RecognitionListener {
+                    override fun onReadyForSpeech(params: Bundle?) {
+                        ScreenCastBridge.updateState {
+                            it.copy(
+                                isVoiceListening = true,
+                                activeMicSource = "SYSTEM_SR",
+                                liveStatusText = "🎙️ সিস্টেম মাইক লাইভ — কথা বলুন"
+                            )
+                        }
+                    }
+                    override fun onBeginningOfSpeech() {
+                        ScreenCastBridge.updateState { it.copy(liveStatusText = "🗣️ আপনার কথা শুনছি...") }
+                    }
+                    override fun onRmsChanged(rmsdB: Float) {
+                        val norm = ((rmsdB + 2f) / 12f).coerceIn(0.08f, 1f)
+                        ScreenCastBridge.updateState { it.copy(voiceLevel = norm) }
+                    }
+                    override fun onBufferReceived(buffer: ByteArray?) = Unit
+                    override fun onEndOfSpeech() {
+                        ScreenCastBridge.updateState { it.copy(voiceLevel = 0f) }
+                    }
+                    override fun onError(error: Int) {
+                        if (!deferred.isCompleted) deferred.complete(null)
+                    }
+                    override fun onResults(results: Bundle?) {
+                        val text = results
+                            ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            ?.firstOrNull()
+                            ?.trim()
+                        if (!deferred.isCompleted) deferred.complete(text)
+                    }
+                    override fun onPartialResults(partialResults: Bundle?) = Unit
+                    override fun onEvent(eventType: Int, params: Bundle?) = Unit
+                })
+
+                val recIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, "bn-BD")
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "bn-BD")
+                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                }
+                sr?.startListening(recIntent)
+            } catch (t: Throwable) {
+                Log.w(CAST_TAG, "SpeechRecognizer fallback failed: ${t.message}")
+                if (!deferred.isCompleted) deferred.complete(null)
+            }
+        }
+
+        val recognized = withTimeoutOrNull(9_000L) { deferred.await() }
+        mainHandler.post {
+            runCatching { sr?.cancel() }
+            runCatching { sr?.destroy() }
+        }
+
+        if (!recognized.isNullOrBlank() && recognized.length >= 2 && isCastingActive.get() && !isMicMuted.get()) {
+            Log.i(CAST_TAG, "ScreenCast System SpeechRecognizer heard: \"$recognized\"")
+            ScreenCastBridge.requestImmediateFrameCapture()
+            deliverRecognizedCommand(recognized)
+        }
+    }
+
+    /**
+     * Always sends crystal-clear 16kHz studio-enhanced WAV (never buggy hardware AAC)
+     * to Groq Whisper first and then all prioritized Gemini Flash keys/models!
+     */
+    private fun transcribeDualEngineWavFirst(
         pcm16: ByteArray,
         groqKeysRaw: String,
         geminiKeysRaw: String,
@@ -771,15 +1039,17 @@ class ScreenCastForegroundService : Service() {
         }
 
         if (hasGemini) {
-            val prompt = "Transcribe the user's spoken Bengali, English, or Banglish command verbatim in plain text " +
-                "(no quotes, no markdown). If only background noise or silence, output exactly: EMPTY"
+            val prompt = "Transcribe the user's spoken Bengali, English, or Banglish voice command verbatim in plain text " +
+                "(no quotes, no markdown). Even if the voice is soft, transcribe clearly. " +
+                "Only if there is strictly zero human speech, output: EMPTY"
             return runCatching {
                 VoiceSttAudioCodec.transcribePcmWithGemini(
                     httpClient = sttHttpClient,
                     pcm16Bytes = pcm16,
                     rawGeminiKeys = geminiKeysRaw,
                     prompt = prompt,
-                    isSlowNetwork = isSlowNetwork
+                    isSlowNetwork = isSlowNetwork,
+                    forceWavFallback = true // Direct pure 16kHz studio WAV — zero MTK/Xiaomi AAC codec bugs!
                 )
             }.getOrElse { GeminiSttResult.ApiUnavailable(it.localizedMessage ?: "Gemini STT error") }
         }
@@ -843,6 +1113,9 @@ class ScreenCastForegroundService : Service() {
 
     private fun teardownProjectionAndVoice() {
         isCastingActive.set(false)
+        isTranscribingUtterance.set(false)
+        sttTurnJob?.cancel()
+        sttTurnJob = null
         voiceLoopJob?.cancel()
         voiceLoopJob = null
         stopActiveRecorderOnly()
@@ -926,6 +1199,16 @@ class ScreenCastForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val resetMicIntent = Intent(this, ScreenCastForegroundService::class.java).apply {
+            action = ACTION_RESTART_MIC
+        }
+        val resetMicPi = PendingIntent.getService(
+            this,
+            204,
+            resetMicIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
         val stopIntent = Intent(this, ScreenCastForegroundService::class.java).apply {
             action = ACTION_STOP_CAST
         }
@@ -940,7 +1223,7 @@ class ScreenCastForegroundService : Service() {
         val subtitle = if (muted) {
             "স্ক্রিন শেয়ারিং চালু • মাইক মিউট আছে"
         } else {
-            "স্ক্রিন দেখছে এবং আপনার কথা শুনছে — যেকোনো অ্যাপে সরাসরি বলুন"
+            "স্ক্রিন দেখছে এবং আপনার কথা স্পষ্ট শুনছে — সরাসরি বলুন"
         }
 
         return NotificationCompat.Builder(this, CAST_CHANNEL_ID)
@@ -952,6 +1235,7 @@ class ScreenCastForegroundService : Service() {
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setContentIntent(openPi)
             .addAction(0, if (muted) "মাইক চালু" else "মিউট", mutePi)
+            .addAction(0, "মাইক রিসেট", resetMicPi)
             .addAction(0, "বন্ধ করুন", stopPi)
             .build()
     }
@@ -1021,6 +1305,7 @@ class ScreenCastForegroundService : Service() {
         private const val ACTION_START_CAST = "com.example.screencast.ACTION_START_CAST"
         private const val ACTION_STOP_CAST = "com.example.screencast.ACTION_STOP_CAST"
         private const val ACTION_TOGGLE_MUTE = "com.example.screencast.ACTION_TOGGLE_MUTE"
+        private const val ACTION_RESTART_MIC = "com.example.screencast.ACTION_RESTART_MIC"
         private const val EXTRA_RESULT_CODE = "extra_result_code"
         private const val EXTRA_RESULT_DATA = "extra_result_data"
 
@@ -1043,6 +1328,16 @@ class ScreenCastForegroundService : Service() {
             runCatching {
                 val intent = Intent(context.applicationContext, ScreenCastForegroundService::class.java).apply {
                     action = ACTION_TOGGLE_MUTE
+                }
+                ContextCompat.startForegroundService(context.applicationContext, intent)
+            }
+        }
+
+        fun restartMic(context: Context) {
+            if (!ScreenCastBridge.state.value.isCasting) return
+            runCatching {
+                val intent = Intent(context.applicationContext, ScreenCastForegroundService::class.java).apply {
+                    action = ACTION_RESTART_MIC
                 }
                 ContextCompat.startForegroundService(context.applicationContext, intent)
             }

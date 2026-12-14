@@ -295,6 +295,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     private var holoCanvasIdleJob: Job? = null
     private var appGuideJob: Job? = null
     private var inAppAgentJob: Job? = null
+    private var floatingAutoRearmJob: Job? = null
+    private var lastVoiceStateForFloating: VoiceState = VoiceState.IDLE
     private val holoCoroutineExceptionHandler = CoroutineExceptionHandler { _, throwable ->
         if (throwable is CancellationException) return@CoroutineExceptionHandler
         Log.e(TAG, "Holo-Canvas coroutine guarded against crash", throwable)
@@ -449,7 +451,13 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         com.example.core.accessibility.FloatingIronManBridge.setViewModelCollectorActive(true)
         viewModelScope.launch {
             com.example.core.accessibility.FloatingIronManBridge.submittedCommands.collect { submission ->
+                floatingAutoRearmJob?.cancel()
                 processCommand(submission.text, fromVoice = submission.fromVoice)
+                // Watchdog safety net: if the command finishes silently without speaking TTS,
+                // still auto-reconnect the floating mic once AI thinking / agent task finishes!
+                if (com.example.core.accessibility.FloatingIronManBridge.isContinuousConversationActive()) {
+                    scheduleFloatingContinuousAutoRearm(initialDelayMs = 2_200L, waitForIdle = true)
+                }
             }
         }
 
@@ -743,6 +751,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     isAwaitingHoloCanvasVoiceEdit = false
                 }
                 // Animate the Floating Iron Man Orb's twinkling eyes & moving jaw/lips in live sync with JARVIS speech!
+                val prevVoiceStateForFloating = lastVoiceStateForFloating
+                lastVoiceStateForFloating = vState
+                if (vState == VoiceState.SPEAKING) {
+                    // Cancel any silent-command watchdog — the crisp post-SPEAKING transition will re-arm the mic!
+                    floatingAutoRearmJob?.cancel()
+                }
                 if (shouldSyncFloatingCaptions()) {
                     val currentOrbMode = com.example.core.accessibility.FloatingIronManBridge.visualState.value.mode
                     when (vState) {
@@ -771,6 +785,15 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                             }
                         }
                     }
+                }
+                // AUTO-RECONNECT FLOATING MIC: As soon as JARVIS finishes speaking, seamlessly re-open the mic
+                // hands-free until the user taps the Iron Man logo again to turn it off!
+                if (prevVoiceStateForFloating == VoiceState.SPEAKING &&
+                    vState != VoiceState.SPEAKING &&
+                    com.example.core.accessibility.FloatingIronManBridge.isContinuousConversationActive() &&
+                    _deviceHubState.value.inAppAgent.isHandsFreePilotActive
+                ) {
+                    scheduleFloatingContinuousAutoRearm(initialDelayMs = 450L, waitForIdle = false)
                 }
                 if (liveSoulActivelyStreaming) return@collect
                 _hudState.update { state ->
@@ -6852,8 +6875,71 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         )
     }
 
+    private fun scheduleFloatingContinuousAutoRearm(
+        initialDelayMs: Long = 450L,
+        waitForIdle: Boolean = false
+    ) {
+        floatingAutoRearmJob?.cancel()
+        floatingAutoRearmJob = viewModelScope.launch {
+            delay(initialDelayMs)
+            if (waitForIdle) {
+                // Wait patiently while AI response or in-app automation is still running (up to 45s)
+                var waitedMs = 0L
+                while (waitedMs < 45_000L &&
+                    com.example.core.accessibility.FloatingIronManBridge.isContinuousConversationActive()
+                ) {
+                    val speaking = voiceEngine.voiceState.value == VoiceState.SPEAKING
+                    if (speaking) {
+                        // Speaking started — let the SPEAKING -> IDLE transition trigger the crisp 450ms rearm!
+                        return@launch
+                    }
+                    val busy = _hudState.value.isAiThinking ||
+                        _deviceHubState.value.inAppAgent.isRunning ||
+                        com.example.core.accessibility.FloatingIronManBridge.visualState.value.mode ==
+                        com.example.core.accessibility.IronManOrbAnimMode.LISTENING
+                    if (!busy) break
+                    delay(350L)
+                    waitedMs += 350L
+                }
+                delay(350L)
+            }
+
+            if (!com.example.core.accessibility.FloatingIronManBridge.isContinuousConversationActive()) return@launch
+            if (!_deviceHubState.value.inAppAgent.isHandsFreePilotActive) return@launch
+            if (voiceEngine.voiceState.value == VoiceState.SPEAKING) return@launch
+            if (_hudState.value.isAiThinking || _deviceHubState.value.inAppAgent.isRunning) return@launch
+            if (com.example.core.accessibility.FloatingIronManBridge.visualState.value.mode ==
+                com.example.core.accessibility.IronManOrbAnimMode.LISTENING
+            ) {
+                return@launch
+            }
+
+            com.example.core.voice.JarvisWakeWordService.releaseMicrophoneSync(appContext)
+            com.example.core.accessibility.FloatingIronManBridge.markFloatingInteractionNow()
+            com.example.core.accessibility.FloatingIronManMicService.triggerSilentListen(
+                context = appContext,
+                preserveCaptions = true
+            )
+        }
+    }
+
     private fun triggerHandsFreePilotVoiceListen() {
+        // 1-Tap Continuous Mic Toggle:
+        // - Tap 1 (OFF -> ON): Connects mic & auto-reconnects seamlessly after every JARVIS reply!
+        // - Tap 2 (ON -> OFF): Stops mic, speech & continuous loop cleanly until tapped again!
+        if (com.example.core.accessibility.FloatingIronManBridge.isContinuousConversationActive()) {
+            floatingAutoRearmJob?.cancel()
+            floatingAutoRearmJob = null
+            com.example.core.accessibility.FloatingIronManBridge.setContinuousConversationActive(false)
+            voiceEngine.stopSpeaking()
+            voiceEngine.stopListening()
+            com.example.core.accessibility.FloatingIronManMicService.stopListeningOnly(appContext)
+            return
+        }
+
         // Release ALL competing audio/mic pipelines immediately so FloatingIronManMicService connects cleanly!
+        floatingAutoRearmJob?.cancel()
+        floatingAutoRearmJob = null
         voiceEngine.stopSpeaking()
         voiceEngine.stopListening()
         voiceEngine.setPilotContinuousMode(false)
@@ -6867,9 +6953,13 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 it.copy(inAppAgent = it.inAppAgent.copy(isHandsFreePilotActive = true))
             }
         }
+        com.example.core.accessibility.FloatingIronManBridge.setContinuousConversationActive(true)
         com.example.core.accessibility.FloatingIronManBridge.markFloatingInteractionNow()
         // 100% ZERO-POPUP, ZERO-BEEP live microphone capture right beside the Floating Iron Man Logo!
-        com.example.core.accessibility.FloatingIronManMicService.triggerSilentListen(appContext)
+        com.example.core.accessibility.FloatingIronManMicService.triggerSilentListen(
+            context = appContext,
+            preserveCaptions = false
+        )
     }
 
     fun toggleHandsFreePilot(enabled: Boolean) {
@@ -7201,10 +7291,13 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun stopInAppTaskAgent(disablePilot: Boolean = true) {
+        floatingAutoRearmJob?.cancel()
+        floatingAutoRearmJob = null
         inAppTaskAgent.requestStop(dismissBanner = true)
         inAppAgentJob?.cancel()
         inAppAgentJob = null
         if (disablePilot) {
+            com.example.core.accessibility.FloatingIronManBridge.setContinuousConversationActive(false)
             voiceEngine.setPilotContinuousMode(false)
             com.example.core.accessibility.FloatingIronManMicService.stop(appContext)
         } else {
@@ -7226,7 +7319,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     override fun onCleared() {
         super.onCleared()
+        com.example.core.accessibility.FloatingIronManBridge.setContinuousConversationActive(false)
         com.example.core.accessibility.FloatingIronManBridge.setViewModelCollectorActive(false)
+        floatingAutoRearmJob?.cancel()
         holoCanvasJob?.cancel()
         holoCanvasIdleJob?.cancel()
         appGuideJob?.cancel()

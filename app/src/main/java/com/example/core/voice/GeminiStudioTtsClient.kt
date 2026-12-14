@@ -147,6 +147,7 @@ class GeminiStudioTtsClient {
         const val PROVIDER_GEMINI_STUDIO = "GEMINI_STUDIO"
         val TTS_MODEL_FALLBACK_CHAIN = listOf(
             "gemini-2.5-flash-preview-tts",
+            "gemini-2.5-pro-preview-tts",
             "gemini-3.8-flash-tts",
             "gemini-3.8-flash-lite-tts"
         )
@@ -195,12 +196,14 @@ class GeminiStudioTtsClient {
     }
 
     private val failed404Models = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    // Per-(key + model) rate-limit cooldown so hitting 429 on flash-tts NEVER blocks pro-tts on the same key!
+    private val keyModelCooldowns = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .connectionPool(ConnectionPool(5, 5, TimeUnit.MINUTES))
             .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(32, TimeUnit.SECONDS)
+            .readTimeout(42, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
@@ -249,6 +252,35 @@ class GeminiStudioTtsClient {
         }
     }
 
+    private fun buildTtsPayload(promptText: String, voiceName: String): String {
+        return JSONObject().apply {
+            put(
+                "contents",
+                JSONArray().put(
+                    JSONObject()
+                        .put("role", "user")
+                        .put("parts", JSONArray().put(JSONObject().put("text", promptText)))
+                )
+            )
+            put(
+                "generationConfig",
+                JSONObject().apply {
+                    put("responseModalities", JSONArray().put("AUDIO"))
+                    put(
+                        "speechConfig",
+                        JSONObject().put(
+                            "voiceConfig",
+                            JSONObject().put(
+                                "prebuiltVoiceConfig",
+                                JSONObject().put("voiceName", voiceName)
+                            )
+                        )
+                    )
+                }
+            )
+        }.toString()
+    }
+
     suspend fun synthesizeToWavFile(
         context: Context,
         apiKey: String,
@@ -293,7 +325,12 @@ class GeminiStudioTtsClient {
             )
         }
 
-        val candidateKeys = com.example.core.ai.GeminiKeyRotator.acquireCandidateOrder(apiKey)
+        // Use dedicated TTS bucket + prioritized list so Chat/Live cooldowns NEVER block Gemini Studio Voice!
+        val candidateKeys = com.example.core.ai.GeminiKeyRotator.acquireAllKeysPrioritized(
+            rawKeys = apiKey,
+            includeBuildFallback = true,
+            bucket = com.example.core.ai.GeminiKeyBucket.TTS
+        )
         if (candidateKeys.isEmpty()) {
             return@withContext GeminiTtsSynthesisResult.AllKeysExhausted(
                 com.example.core.ai.GeminiKeyRotator.ALL_KEYS_RESTING_MESSAGE
@@ -302,184 +339,197 @@ class GeminiStudioTtsClient {
 
         val isFemaleOrGirlfriend = personality == AssistantPersonality.GIRLFRIEND ||
             GeminiStudioVoice.fromName(voiceName)?.genderLabel.equals("Female", ignoreCase = true)
-        val vocalToneLead = if (isFemaleOrGirlfriend) {
-            "Speak in an irresistibly sweet, velvety-soft, melodic, deeply enchanting and captivating young woman's voice — silky-smooth, warm, gently smiling, and heart-meltingly charming. ${personality.ttsStyleCue}"
+        // Crisp, clean Gemini-TTS style cue (avoids verbose meta-prompts that can trigger empty 200 responses!)
+        val styledPrompt = if (isFemaleOrGirlfriend) {
+            "Say warmly in a soft, sweet, natural voice: $cleanText"
         } else {
-            "Speak in an unmistakably deep, rich, calm, velvety-smooth resonant baritone male JARVIS voice with poised elegance and pleasant warmth. ${personality.ttsStyleCue}"
+            "Say clearly in a calm, warm, natural voice: $cleanText"
         }
-        val promptText = "$vocalToneLead. Speak only the following text verbatim without adding extra words:\n$cleanText"
-
-        val requestPayload = JSONObject().apply {
-            put(
-                "contents",
-                JSONArray().put(
-                    JSONObject()
-                        .put("role", "user")
-                        .put("parts", JSONArray().put(JSONObject().put("text", promptText)))
-                )
-            )
-            put(
-                "generationConfig",
-                JSONObject().apply {
-                    put("responseModalities", JSONArray().put("AUDIO"))
-                    put(
-                        "speechConfig",
-                        JSONObject().put(
-                            "voiceConfig",
-                            JSONObject().put(
-                                "prebuiltVoiceConfig",
-                                JSONObject().put("voiceName", voiceName)
-                            )
-                        )
-                    )
-                }
-            )
-        }.toString()
+        val styledPayload = buildTtsPayload(styledPrompt, voiceName)
+        val barePayload = buildTtsPayload(cleanText, voiceName)
 
         val activeModels = TTS_MODEL_FALLBACK_CHAIN.filterNot { it.lowercase() in failed404Models }
             .ifEmpty { TTS_MODEL_FALLBACK_CHAIN }
 
         var lastHttpError: GeminiTtsSynthesisResult.HttpError? = null
         var encounteredQuotaOrForbidden = false
+        val invalidKeysThisCall = HashSet<String>()
 
-        for (currentKey in candidateKeys) {
-            var rotateToNextKey = false
+        // Iterate MODEL-FIRST across ALL 3 keys (e.g. flash-tts on Key1 -> Key2 -> Key3,
+        // then pro-tts on Key1 -> Key2 -> Key3!) so 3 keys x multiple TTS models maximize success!
+        for (modelName in activeModels) {
+            val nowMs = System.currentTimeMillis()
+            for (currentKey in candidateKeys) {
+                if (currentKey in invalidKeysThisCall) continue
+                val pairKey = "$currentKey|$modelName"
+                val pairCooldownUntil = keyModelCooldowns[pairKey] ?: 0L
+                if (nowMs < pairCooldownUntil) continue
 
-            for (modelName in activeModels) {
-                try {
-                    val url = "$GEMINI_TTS_BASE_URL/$modelName:generateContent?key=$currentKey"
-                    val request = Request.Builder()
-                        .url(url)
-                        .addHeader("Content-Type", "application/json")
-                        .post(requestPayload.toRequestBody("application/json; charset=utf-8".toMediaType()))
-                        .build()
+                var triedBareRetry = false
+                while (true) {
+                    val payloadToSend = if (triedBareRetry) barePayload else styledPayload
+                    try {
+                        val url = "$GEMINI_TTS_BASE_URL/$modelName:generateContent?key=$currentKey"
+                        val request = Request.Builder()
+                            .url(url)
+                            .addHeader("Content-Type", "application/json")
+                            .post(payloadToSend.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                            .build()
 
-                    // Single transparent retry on transient slow-network socket drop
-                    val response = try {
-                        httpClient.newCall(request).execute()
-                    } catch (io: IOException) {
-                        Log.w(TTS_TAG, "Gemini TTS transient network drop on $modelName — retrying once")
-                        Thread.sleep(240L)
-                        httpClient.newCall(request).execute()
-                    }
+                        // Single transparent retry on transient slow-network socket drop
+                        val response = try {
+                            httpClient.newCall(request).execute()
+                        } catch (io: IOException) {
+                            Log.w(TTS_TAG, "Gemini TTS transient network drop on $modelName — retrying once")
+                            Thread.sleep(240L)
+                            httpClient.newCall(request).execute()
+                        }
 
-                    response.use { response ->
-                        val rawBody = response.body?.string().orEmpty()
-                        if (!response.isSuccessful) {
-                            val code = response.code
-                            val apiDetail = extractApiErrorMessage(rawBody)
-                            Log.w(TTS_TAG, "Gemini TTS $modelName failed with HTTP $code: $apiDetail")
-                            val httpError = GeminiTtsSynthesisResult.HttpError(
-                                httpCode = code,
-                                reason = "Gemini TTS HTTP $code ($modelName): ${apiDetail.take(160)}"
-                            )
-                            lastHttpError = httpError
+                        var needBareRetry = false
+                        var completedResult: GeminiTtsSynthesisResult? = null
 
-                            // Seamless multi-key rotation on HTTP 429 (quota) or HTTP 403 (blocked/invalid)
-                            if (com.example.core.ai.GeminiKeyRotator.isRotatableHttpCode(code)) {
-                                encounteredQuotaOrForbidden = true
-                                com.example.core.ai.GeminiKeyRotator.markKeyCooldown(
-                                    key = currentKey,
+                        response.use { resp ->
+                            val rawBody = resp.body?.string().orEmpty()
+                            if (!resp.isSuccessful) {
+                                val code = resp.code
+                                val apiDetail = extractApiErrorMessage(rawBody)
+                                Log.w(TTS_TAG, "Gemini TTS $modelName failed with HTTP $code: $apiDetail")
+                                lastHttpError = GeminiTtsSynthesisResult.HttpError(
                                     httpCode = code,
-                                    reason = apiDetail
+                                    reason = "Gemini TTS HTTP $code ($modelName): ${apiDetail.take(160)}"
                                 )
-                                rotateToNextKey = true
+
+                                if (code == 404) {
+                                    failed404Models.add(modelName.lowercase())
+                                    return@use
+                                }
+
+                                if (code == 403 || code == 401 ||
+                                    apiDetail.contains("API_KEY_INVALID", ignoreCase = true) ||
+                                    apiDetail.contains("API key not valid", ignoreCase = true)
+                                ) {
+                                    invalidKeysThisCall.add(currentKey)
+                                    encounteredQuotaOrForbidden = true
+                                    com.example.core.ai.GeminiKeyRotator.markKeyCooldown(
+                                        key = currentKey,
+                                        httpCode = code,
+                                        reason = apiDetail,
+                                        bucket = com.example.core.ai.GeminiKeyBucket.TTS
+                                    )
+                                    return@use
+                                }
+
+                                if (code == 429 || com.example.core.ai.GeminiKeyRotator.isRotatableErrorDetail(code, apiDetail)) {
+                                    encounteredQuotaOrForbidden = true
+                                    // Cool down ONLY this (key, model) pair for 40s — let the SAME key still try pro-tts!
+                                    keyModelCooldowns[pairKey] = System.currentTimeMillis() + 40_000L
+                                    return@use
+                                }
+
+                                if (code == 400 && !triedBareRetry) {
+                                    // Retry once with bare text without style wrapper
+                                    needBareRetry = true
+                                    return@use
+                                }
+
                                 return@use
                             }
 
-                            if (code == 404) {
-                                failed404Models.add(modelName.lowercase())
-                                return@use
-                            }
-
-                            if (code in 500..504) {
-                                return@use
-                            }
-
-                            // 401/400 API_KEY_INVALID also rotates cleanly to the next key
-                            if (com.example.core.ai.GeminiKeyRotator.isRotatableErrorDetail(code, apiDetail)) {
-                                encounteredQuotaOrForbidden = true
-                                com.example.core.ai.GeminiKeyRotator.markKeyCooldown(
-                                    key = currentKey,
-                                    httpCode = code,
-                                    reason = apiDetail
+                            val extracted = extractAudioInlineData(rawBody)
+                            if (extracted == null) {
+                                Log.w(TTS_TAG, "Gemini TTS $modelName returned HTTP 200 without audio inlineData (bareRetry=$triedBareRetry)")
+                                if (!triedBareRetry) {
+                                    needBareRetry = true
+                                    return@use
+                                }
+                                lastHttpError = GeminiTtsSynthesisResult.HttpError(
+                                    httpCode = 200,
+                                    reason = "Gemini TTS ($modelName) returned no audio data."
                                 )
-                                rotateToNextKey = true
                                 return@use
                             }
 
-                            return@withContext httpError
-                        }
-
-                        val extracted = extractAudioInlineData(rawBody)
-                        if (extracted == null) {
-                            Log.w(TTS_TAG, "Gemini TTS $modelName returned no audio inlineData")
-                            lastHttpError = GeminiTtsSynthesisResult.HttpError(
-                                httpCode = 200,
-                                reason = "Gemini TTS ($modelName) returned no audio data."
-                            )
-                            return@use
-                        }
-
-                        val rawAudioBytes = Base64.decode(extracted.base64Data, Base64.DEFAULT)
-                        if (rawAudioBytes.size < 64) {
-                            lastHttpError = GeminiTtsSynthesisResult.HttpError(
-                                httpCode = 200,
-                                reason = "Gemini TTS ($modelName) returned an empty audio buffer."
-                            )
-                            return@use
-                        }
-
-                        val (finalBytes, extension, isWav) = wrapAudioIfRawPcm(rawAudioBytes, extracted.mimeType)
-                        cleanOldCacheFiles(context)
-                        val outFile = File(
-                            context.cacheDir,
-                            "jarvis_gemini_tts_${System.currentTimeMillis()}.$extension"
-                        )
-                        outFile.writeBytes(finalBytes)
-
-                        if (isWav) {
-                            val dspProfile = if (isFemaleOrGirlfriend) {
-                                VoiceDspProfile.GIRLFRIEND_SOFT_SWEET
-                            } else {
-                                VoiceDspProfile.JARVIS_DEEP_ECHO
+                            val rawAudioBytes = Base64.decode(extracted.base64Data, Base64.DEFAULT)
+                            if (rawAudioBytes.size < 64) {
+                                if (!triedBareRetry) {
+                                    needBareRetry = true
+                                    return@use
+                                }
+                                lastHttpError = GeminiTtsSynthesisResult.HttpError(
+                                    httpCode = 200,
+                                    reason = "Gemini TTS ($modelName) returned an empty audio buffer."
+                                )
+                                return@use
                             }
-                            JarvisVoiceDsp.applyToWavFileInPlace(outFile, dspProfile)
-                            // Save processed WAV to persistent LRU cache for 0ms instant future replay
-                            runCatching {
-                                outFile.copyTo(cachedClip, overwrite = true)
-                                trimPersistentCache(context)
+
+                            val (finalBytes, extension, isWav) = wrapAudioIfRawPcm(rawAudioBytes, extracted.mimeType)
+                            cleanOldCacheFiles(context)
+                            val outFile = File(
+                                context.cacheDir,
+                                "jarvis_gemini_tts_${System.currentTimeMillis()}.$extension"
+                            )
+                            outFile.writeBytes(finalBytes)
+
+                            if (isWav) {
+                                val dspProfile = if (isFemaleOrGirlfriend) {
+                                    VoiceDspProfile.GIRLFRIEND_SOFT_SWEET
+                                } else {
+                                    VoiceDspProfile.JARVIS_DEEP_ECHO
+                                }
+                                JarvisVoiceDsp.applyToWavFileInPlace(outFile, dspProfile)
+                                // Save processed WAV to persistent LRU cache for 0ms instant future replay
+                                runCatching {
+                                    outFile.copyTo(cachedClip, overwrite = true)
+                                    trimPersistentCache(context)
+                                }
                             }
+
+                            keyModelCooldowns.remove(pairKey)
+                            com.example.core.ai.GeminiKeyRotator.markKeySuccess(
+                                key = currentKey,
+                                bucket = com.example.core.ai.GeminiKeyBucket.TTS
+                            )
+                            completedResult = GeminiTtsSynthesisResult.Success(
+                                audioFile = outFile,
+                                voiceName = voiceName,
+                                modelUsed = modelName,
+                                isWav = isWav
+                            )
                         }
 
-                        com.example.core.ai.GeminiKeyRotator.markKeySuccess(currentKey)
-                        return@withContext GeminiTtsSynthesisResult.Success(
-                            audioFile = outFile,
-                            voiceName = voiceName,
-                            modelUsed = modelName,
-                            isWav = isWav
+                        if (completedResult != null) {
+                            return@withContext completedResult!!
+                        }
+                        if (needBareRetry && !triedBareRetry) {
+                            triedBareRetry = true
+                            continue
+                        }
+                        // If model returned 404, skip remaining keys for this dead model
+                        if (modelName.lowercase() in failed404Models) break
+                        break
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: IOException) {
+                        Log.w(TTS_TAG, "Gemini TTS network error on $modelName", e)
+                        lastHttpError = GeminiTtsSynthesisResult.HttpError(
+                            httpCode = 0,
+                            reason = "Gemini TTS network error: ${e.localizedMessage ?: "Connection failed"}"
                         )
+                        break
+                    } catch (e: Exception) {
+                        Log.w(TTS_TAG, "Gemini TTS unexpected error on $modelName", e)
+                        lastHttpError = GeminiTtsSynthesisResult.HttpError(
+                            httpCode = 0,
+                            reason = "Gemini TTS error: ${e.localizedMessage ?: "Synthesis failed"}"
+                        )
+                        break
                     }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: IOException) {
-                    Log.w(TTS_TAG, "Gemini TTS network error on $modelName", e)
-                    return@withContext GeminiTtsSynthesisResult.Failure(
-                        "Gemini TTS network error: ${e.localizedMessage ?: "Connection failed"}"
-                    )
-                } catch (e: Exception) {
-                    Log.w(TTS_TAG, "Gemini TTS unexpected error on $modelName", e)
-                    lastHttpError = GeminiTtsSynthesisResult.HttpError(
-                        httpCode = 0,
-                        reason = "Gemini TTS error: ${e.localizedMessage ?: "Synthesis failed"}"
-                    )
                 }
-
-                if (rotateToNextKey) break
+                if (modelName.lowercase() in failed404Models) break
             }
         }
 
-        if (encounteredQuotaOrForbidden || com.example.core.ai.GeminiKeyRotator.isAllKeysExhausted(apiKey)) {
+        if (encounteredQuotaOrForbidden) {
             return@withContext GeminiTtsSynthesisResult.AllKeysExhausted(
                 com.example.core.ai.GeminiKeyRotator.ALL_KEYS_RESTING_MESSAGE
             )

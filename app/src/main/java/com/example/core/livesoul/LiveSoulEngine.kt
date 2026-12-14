@@ -80,15 +80,15 @@ private const val WS_BACKPRESSURE_LIMIT_BYTES = 480_000L
 private const val WS_SLOW_LINK_TRIGGER_BYTES = 16_000L
 private const val MAX_AUTO_RECONNECT_ATTEMPTS = 6
 
-// Ordered Gemini Live WebSocket fallback models (native audio first for lowest latency)
+// Ordered Gemini Live WebSocket fallback models (verified native audio models first)
 private val DIRECT_LIVE_MODEL_CHAIN = listOf(
     "models/gemini-2.5-flash-native-audio-preview-12-2025",
-    "models/gemini-3.1-flash-live-preview",
     "models/gemini-2.5-flash-native-audio-preview-09-2025",
-    "models/gemini-3.8-live"
+    "models/gemini-3.8-live",
+    "models/gemini-3.1-flash-live-preview"
 )
 private const val PRIMARY_LIVE_MODEL = "gemini-2.5-flash-native-audio-preview-12-2025"
-private const val FALLBACK_LIVE_MODEL = "gemini-3.1-flash-live-preview"
+private const val FALLBACK_LIVE_MODEL = "gemini-2.5-flash-native-audio-preview-09-2025"
 
 /**
  * Bidirectional real-time native audio engine for Mark-LVII "Live Soul Mode".
@@ -166,6 +166,14 @@ class LiveSoulEngine(
     private var waitingForNetworkToReconnect: Boolean = false
     @Volatile
     private var observedCongestionSlowLink: Boolean = false
+    // Progressive setup compatibility tier across early drops:
+    // 0 = full setup (googleSearch + transcriptions + VAD), 1 = no tools, 2 = minimal rock-solid setup
+    @Volatile
+    private var liveSetupCompatTier: Int = 0
+    @Volatile
+    private var sessionConnectedAtMs: Long = 0L
+    @Volatile
+    private var preferredLiveModelStartIdx: Int = 0
 
     private val audioRecordLock = Any()
     private val audioTrackLock = Any()
@@ -333,8 +341,11 @@ class LiveSoulEngine(
             return
         }
 
-        val savedOrPassedRawKeys = directGeminiApiKey.trim()
-            .ifBlank { com.example.data.PermanentKeyStore.getGeminiApiKey(context).trim() }
+        // Merge BOTH DataStore and PermanentKeyStore so ALL 3 user Gemini keys are always available!
+        val savedOrPassedRawKeys = listOf(
+            directGeminiApiKey.trim(),
+            com.example.data.PermanentKeyStore.getGeminiApiKey(context).trim()
+        ).filter { it.isNotBlank() }.joinToString("\n")
         val configuredKeys = com.example.core.ai.GeminiKeyRotator.syncFromRaw(
             savedOrPassedRawKeys,
             includeBuildFallback = true
@@ -367,7 +378,7 @@ class LiveSoulEngine(
             userCity = userCity,
             ambientPianoEnabled = ambientPianoEnabled,
             moodContext = moodContext,
-            directGeminiApiKey = directGeminiApiKey,
+            directGeminiApiKey = savedOrPassedRawKeys,
             personalityId = personalityId,
             batteryPercent = batteryPercent,
             pendingReminderCount = pendingReminderCount,
@@ -380,6 +391,11 @@ class LiveSoulEngine(
         if (!silentAutoStart || reconnectAttemptCount == 0) {
             reconnectAttemptCount = 0
             observedCongestionSlowLink = false
+            // Keep compat tier if user manually retried right after an early drop; reset if last session was healthy
+            if (sessionConnectedAtMs == 0L || (System.currentTimeMillis() - sessionConnectedAtMs) > 25_000L) {
+                liveSetupCompatTier = 0
+                preferredLiveModelStartIdx = 0
+            }
         }
         waitingForNetworkToReconnect = false
         reconnectJob?.cancel()
@@ -470,7 +486,7 @@ class LiveSoulEngine(
                 }
 
                 val wasReconnectAttempt = reconnectAttemptCount > 0
-                reconnectAttemptCount = 0
+                sessionConnectedAtMs = System.currentTimeMillis()
                 waitingForNetworkToReconnect = false
                 activeDirectSession = directSession
                 activeSession = firebaseSession
@@ -506,30 +522,34 @@ class LiveSoulEngine(
                 playbackJob = launch(Dispatchers.IO) { runAudioPlaybackLoop(outChannel) }
                 if (directSession != null) {
                     receiveJob = launch(Dispatchers.IO) { runDirectServerReceiveLoop(directSession, outChannel) }
-                    micJob = launch(Dispatchers.IO) { runMicrophoneCaptureLoop(firebaseSession = null, directSession = directSession) }
                 } else if (firebaseSession != null) {
                     receiveJob = launch(Dispatchers.IO) { runServerReceiveLoop(firebaseSession, outChannel) }
-                    micJob = launch(Dispatchers.IO) { runMicrophoneCaptureLoop(firebaseSession = firebaseSession, directSession = null) }
                 }
 
-                // Immediately after setupComplete + audio ready, send a fresh, non-repeating Living Mind greeting turn
-                // (Skip opening greeting on silent reconnect so conversation continues smoothly without interruption)
-                if (!wasReconnectAttempt) {
-                    launch(Dispatchers.IO) {
-                        if (!isRunning.get() || isMicPaused.get()) return@launch
-                        val openingNudge = buildDynamicLivingGreetingPrompt(
-                            isBanglaPreferred = isBanglaPreferred,
-                            userCity = userCity,
-                            moodContext = moodContext,
-                            personality = resolvedPersonality,
-                            batteryPercent = batteryPercent,
-                            pendingReminderCount = pendingReminderCount,
-                            briefingSnippet = briefingSnippet
-                        )
-                        runCatching {
-                            directSession?.sendTextTurn(openingNudge)
-                                ?: firebaseSession?.send(openingNudge, turnComplete = true)
-                        }
+                // Sequence opening greeting cleanly BEFORE launching realtimeInput mic streaming so
+                // clientContent + realtimeInput NEVER collide on frame 0 and trigger 1008 Policy Violation!
+                if (!wasReconnectAttempt && isRunning.get() && !isMicPaused.get()) {
+                    val openingNudge = buildDynamicLivingGreetingPrompt(
+                        isBanglaPreferred = isBanglaPreferred,
+                        userCity = userCity,
+                        moodContext = moodContext,
+                        personality = resolvedPersonality,
+                        batteryPercent = batteryPercent,
+                        pendingReminderCount = pendingReminderCount,
+                        briefingSnippet = briefingSnippet
+                    )
+                    runCatching {
+                        directSession?.sendTextTurn(openingNudge)
+                            ?: firebaseSession?.send(openingNudge, turnComplete = true)
+                    }
+                    delay(280L)
+                }
+
+                if (isRunning.get()) {
+                    if (directSession != null) {
+                        micJob = launch(Dispatchers.IO) { runMicrophoneCaptureLoop(firebaseSession = null, directSession = directSession) }
+                    } else if (firebaseSession != null) {
+                        micJob = launch(Dispatchers.IO) { runMicrophoneCaptureLoop(firebaseSession = firebaseSession, directSession = null) }
                     }
                 }
             } catch (e: CancellationException) {
@@ -747,10 +767,24 @@ class LiveSoulEngine(
         systemPrompt: String,
         isLowBandwidth: Boolean = false
     ): DirectGeminiLiveSession {
-        val candidateKeys = com.example.core.ai.GeminiKeyRotator.acquireCandidateOrder(rawApiKeys)
+        // Use dedicated LIVE bucket so Chat / TTS cooldowns NEVER block Live Soul from using all 3 keys!
+        val candidateKeys = com.example.core.ai.GeminiKeyRotator.acquireAllKeysPrioritized(
+            rawKeys = rawApiKeys,
+            includeBuildFallback = true,
+            bucket = com.example.core.ai.GeminiKeyBucket.LIVE
+        )
         if (candidateKeys.isEmpty()) {
             throw LiveWebSocketException(429, com.example.core.ai.GeminiKeyRotator.ALL_KEYS_RESTING_MESSAGE)
         }
+
+        // Rotate model start order cleanly if an earlier model dropped right after connecting
+        val orderedModels = DIRECT_LIVE_MODEL_CHAIN.indices.map { offset ->
+            DIRECT_LIVE_MODEL_CHAIN[(preferredLiveModelStartIdx + offset) % DIRECT_LIVE_MODEL_CHAIN.size]
+        }
+
+        // Start from current compatibility tier (0 = full + googleSearch, 1 = no tools, 2 = minimal rock-solid)
+        val initialTier = liveSetupCompatTier.coerceIn(0, 2)
+        val tiersToTry = (initialTier..2).toList()
 
         var lastErr: Exception? = null
         var hadRotatableError = false
@@ -759,118 +793,80 @@ class LiveSoulEngine(
             if (!isRunning.get()) throw CancellationException("Live Soul cancelled while connecting")
             var rotateToNextKey = false
 
-            for ((index, modelPath) in DIRECT_LIVE_MODEL_CHAIN.withIndex()) {
+            for ((modelIdx, modelPath) in orderedModels.withIndex()) {
                 if (!isRunning.get()) throw CancellationException("Live Soul cancelled while connecting")
                 val shortModel = modelPath.removePrefix("models/")
-                if (index > 0 || keyIdx > 0) {
+                if (modelIdx > 0 || keyIdx > 0) {
                     _state.update {
                         if (it.isActive) it.copy(statusDetail = "Switching Live channel ($shortModel)...") else it
                     }
                 }
-                try {
-                    val session = DirectGeminiLiveSession.connect(
-                        apiKey = currentKey,
-                        modelName = modelPath,
-                        voiceName = voiceName,
-                        systemPrompt = systemPrompt,
-                        includeRealtimeInputConfig = true,
-                        disableThinkingBudget = true,
-                        isLowBandwidth = isLowBandwidth,
-                        connectTimeoutMs = CONNECT_ATTEMPT_TIMEOUT_MS,
-                        setupCompleteTimeoutMs = SETUP_COMPLETE_TIMEOUT_MS
-                    )
-                    activeDirectApiKey = currentKey
-                    com.example.core.ai.GeminiKeyRotator.markKeySuccess(currentKey)
-                    return session
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (err: LiveWebSocketException) {
-                    lastErr = err
-                    Log.w(TAG, "Direct Live ($modelPath, key #${keyIdx + 1}) failed [code=${err.code}]: ${err.rawReason}")
 
-                    // Immediately rotate to next active key on HTTP 429 / 403 / quota / invalid key
-                    if (com.example.core.ai.GeminiKeyRotator.isRotatableErrorDetail(err.code, err.rawReason)) {
-                        hadRotatableError = true
-                        com.example.core.ai.GeminiKeyRotator.markKeyCooldown(
-                            key = currentKey,
-                            httpCode = err.code ?: 429,
-                            reason = err.rawReason
+                for (tier in tiersToTry) {
+                    if (!isRunning.get()) throw CancellationException("Live Soul cancelled while connecting")
+                    val useRealtimeCfg = (tier <= 1)
+                    val useGoogleSearch = (tier == 0)
+                    try {
+                        val session = DirectGeminiLiveSession.connect(
+                            apiKey = currentKey,
+                            modelName = modelPath,
+                            voiceName = voiceName,
+                            systemPrompt = systemPrompt,
+                            includeRealtimeInputConfig = useRealtimeCfg,
+                            includeGoogleSearch = useGoogleSearch,
+                            disableThinkingBudget = false,
+                            isLowBandwidth = isLowBandwidth,
+                            connectTimeoutMs = CONNECT_ATTEMPT_TIMEOUT_MS,
+                            setupCompleteTimeoutMs = SETUP_COMPLETE_TIMEOUT_MS
                         )
-                        rotateToNextKey = true
+                        activeDirectApiKey = currentKey
+                        liveSetupCompatTier = tier
+                        com.example.core.ai.GeminiKeyRotator.markKeySuccess(
+                            key = currentKey,
+                            bucket = com.example.core.ai.GeminiKeyBucket.LIVE
+                        )
+                        return session
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (err: LiveWebSocketException) {
+                        lastErr = err
+                        Log.w(TAG, "Direct Live ($modelPath, tier=$tier, key #${keyIdx + 1}) failed [code=${err.code}]: ${err.rawReason}")
+
+                        // Immediately rotate to next active key on quota / invalid key errors
+                        if (com.example.core.ai.GeminiKeyRotator.isRotatableErrorDetail(err.code, err.rawReason)) {
+                            hadRotatableError = true
+                            com.example.core.ai.GeminiKeyRotator.markKeyCooldown(
+                                key = currentKey,
+                                httpCode = err.code ?: 429,
+                                reason = err.rawReason,
+                                bucket = com.example.core.ai.GeminiKeyBucket.LIVE
+                            )
+                            rotateToNextKey = true
+                            break
+                        }
+
+                        // On 1007 (Invalid Argument) or 1008 (Policy Violation), immediately try simpler tier on SAME model!
+                        if ((err.code == 1007 || err.code == 1008) && tier < 2 && isRunning.get()) {
+                            continue
+                        }
+                        // Otherwise move on to next model
+                        break
+                    } catch (err: Exception) {
+                        lastErr = err
+                        Log.w(TAG, "Direct Live model ($modelPath, tier=$tier) failed: ${err.message}")
                         break
                     }
-
-                    // If model rejected thinkingConfig or realtimeInputConfig with WebSocket code 1007,
-                    // progressively strip optional setup fields on the SAME fast model before falling back.
-                    if (err.code == 1007 && isRunning.get()) {
-                        Log.w(TAG, "Retrying $modelPath without thinkingConfig after code 1007")
-                        try {
-                            val session = DirectGeminiLiveSession.connect(
-                                apiKey = currentKey,
-                                modelName = modelPath,
-                                voiceName = voiceName,
-                                systemPrompt = systemPrompt,
-                                includeRealtimeInputConfig = true,
-                                disableThinkingBudget = false,
-                                isLowBandwidth = isLowBandwidth,
-                                connectTimeoutMs = CONNECT_ATTEMPT_TIMEOUT_MS,
-                                setupCompleteTimeoutMs = SETUP_COMPLETE_TIMEOUT_MS
-                            )
-                            activeDirectApiKey = currentKey
-                            com.example.core.ai.GeminiKeyRotator.markKeySuccess(currentKey)
-                            return session
-                        } catch (retryCancel: CancellationException) {
-                            throw retryCancel
-                        } catch (retryErr: LiveWebSocketException) {
-                            lastErr = retryErr
-                            if (com.example.core.ai.GeminiKeyRotator.isRotatableErrorDetail(retryErr.code, retryErr.rawReason)) {
-                                hadRotatableError = true
-                                com.example.core.ai.GeminiKeyRotator.markKeyCooldown(
-                                    key = currentKey,
-                                    httpCode = retryErr.code ?: 429,
-                                    reason = retryErr.rawReason
-                                )
-                                rotateToNextKey = true
-                                break
-                            }
-                            if (retryErr.code == 1007 && isRunning.get()) {
-                                Log.w(TAG, "Retrying $modelPath with minimal setup after second 1007")
-                                try {
-                                    val session = DirectGeminiLiveSession.connect(
-                                        apiKey = currentKey,
-                                        modelName = modelPath,
-                                        voiceName = voiceName,
-                                        systemPrompt = systemPrompt,
-                                        includeRealtimeInputConfig = false,
-                                        disableThinkingBudget = false,
-                                        isLowBandwidth = isLowBandwidth,
-                                        connectTimeoutMs = CONNECT_ATTEMPT_TIMEOUT_MS,
-                                        setupCompleteTimeoutMs = SETUP_COMPLETE_TIMEOUT_MS
-                                    )
-                                    activeDirectApiKey = currentKey
-                                    com.example.core.ai.GeminiKeyRotator.markKeySuccess(currentKey)
-                                    return session
-                                } catch (minCancel: CancellationException) {
-                                    throw minCancel
-                                } catch (minErr: Exception) {
-                                    lastErr = minErr
-                                    Log.w(TAG, "Direct Live ($modelPath minimal setup) failed: ${minErr.message}")
-                                }
-                            }
-                        } catch (retryErr: Exception) {
-                            lastErr = retryErr
-                            Log.w(TAG, "Direct Live ($modelPath without thinkingConfig) failed: ${retryErr.message}")
-                        }
-                    }
-                } catch (err: Exception) {
-                    lastErr = err
-                    Log.w(TAG, "Direct Live model ($modelPath) failed: ${err.message}")
                 }
+                if (rotateToNextKey) break
             }
             if (rotateToNextKey) continue
         }
 
-        if (hadRotatableError || com.example.core.ai.GeminiKeyRotator.isAllKeysExhausted(rawApiKeys)) {
+        if (hadRotatableError || com.example.core.ai.GeminiKeyRotator.isAllKeysExhausted(
+                rawApiKeys,
+                bucket = com.example.core.ai.GeminiKeyBucket.LIVE
+            )
+        ) {
             throw LiveWebSocketException(429, com.example.core.ai.GeminiKeyRotator.ALL_KEYS_RESTING_MESSAGE)
         }
         throw lastErr ?: LiveWebSocketException(null, "All Gemini Live channels failed to respond.")
@@ -1080,11 +1076,9 @@ class LiveSoulEngine(
                 if (!isCriticalTail && queued > WS_BACKPRESSURE_LIMIT_BYTES) {
                     return
                 }
-                if (use8k) {
-                    directSession.sendAudioPcm(downsample16kTo8k(pcm), sampleRateHz = 8_000)
-                } else {
-                    directSession.sendAudioPcm(pcm, sampleRateHz = 16_000)
-                }
+                // Always transmit official 16kHz PCM16 mono (`audio/pcm;rate=16000`) to Gemini Live API —
+                // sending 8kHz (`rate=8000`) triggers 1007/1008 disconnects on native-audio endpoints!
+                directSession.sendAudioPcm(pcm, sampleRateHz = 16_000)
             } else {
                 firebaseSession?.sendAudioRealtime(InlineData(pcm, "audio/pcm;rate=16000"))
             }
@@ -1847,15 +1841,39 @@ class LiveSoulEngine(
                     is LiveTransportEvent.Disconnected -> {
                         if (isRunning.get()) {
                             val errMsg = event.error ?: "Live Error: WebSocket stream closed."
+                            val sessionAgeMs = if (sessionConnectedAtMs > 0L) {
+                                System.currentTimeMillis() - sessionConnectedAtMs
+                            } else 0L
+                            // If session dropped quickly after connecting (< 15s), automatically step down
+                            // setup complexity (Tier 0 -> 1 -> 2) and rotate model so reconnect stays rock-solid!
+                            if (sessionAgeMs in 1L..15_000L) {
+                                if (liveSetupCompatTier < 2) {
+                                    liveSetupCompatTier++
+                                    Log.w(TAG, "Early Live drop (${sessionAgeMs}ms) — stepping down setup compat tier to $liveSetupCompatTier")
+                                } else {
+                                    preferredLiveModelStartIdx = (preferredLiveModelStartIdx + 1) % DIRECT_LIVE_MODEL_CHAIN.size
+                                    Log.w(TAG, "Early Live drop at tier 2 — advancing model index to $preferredLiveModelStartIdx")
+                                }
+                            } else if (sessionAgeMs > 20_000L) {
+                                // Session was healthy — reset reconnect budget cleanly
+                                reconnectAttemptCount = 0
+                            }
+
                             val isRotatable = com.example.core.ai.GeminiKeyRotator.isRotatableErrorDetail(null, errMsg)
                             if (isRotatable) {
                                 activeDirectApiKey?.let { badKey ->
                                     val code = if (errMsg.contains("403")) 403 else 429
-                                    com.example.core.ai.GeminiKeyRotator.markKeyCooldown(badKey, code, errMsg)
+                                    com.example.core.ai.GeminiKeyRotator.markKeyCooldown(
+                                        key = badKey,
+                                        httpCode = code,
+                                        reason = errMsg,
+                                        bucket = com.example.core.ai.GeminiKeyBucket.LIVE
+                                    )
                                 }
                             }
                             val hasFreshKey = com.example.core.ai.GeminiKeyRotator.getActiveKeyCount(
-                                lastLaunchParams?.directGeminiApiKey
+                                rawKeys = lastLaunchParams?.directGeminiApiKey,
+                                bucket = com.example.core.ai.GeminiKeyBucket.LIVE
                             ) > 0
                             val isFatalAuthWithoutBackup = !hasFreshKey &&
                                 (errMsg.contains("401") || errMsg.contains("403") || errMsg.contains("API key", ignoreCase = true))
@@ -2235,13 +2253,12 @@ class LiveSoulEngine(
 
         val attempt = reconnectAttemptCount + 1
         reconnectAttemptCount = attempt
-        observedCongestionSlowLink = true
         val backoffMs = when (attempt) {
-            1 -> 1_200L
-            2 -> 2_600L
-            else -> 4_200L
+            1 -> 900L
+            2 -> 1_800L
+            else -> 3_000L
         }
-        Log.w(TAG, "Low-network drop ($failureReason) — scheduling silent auto-reconnect #$attempt in ${backoffMs}ms")
+        Log.w(TAG, "Live Soul drop ($failureReason) — scheduling silent auto-reconnect #$attempt (tier=$liveSetupCompatTier) in ${backoffMs}ms")
 
         // Tear down old socket/jobs cleanly without notifying unexpected end or clearing reconnect state
         stopSessionInternal(notifyUnexpected = false, reason = null, preserveReconnectState = true)

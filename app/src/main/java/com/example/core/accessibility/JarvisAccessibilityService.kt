@@ -1700,6 +1700,7 @@ class JarvisAccessibilityService : AccessibilityService() {
                 var longPressFired = false
                 val longPressRunnable = Runnable {
                     longPressFired = true
+                    FloatingIronManBridge.setContinuousConversationActive(false)
                     FloatingIronManMicService.stop(this@JarvisAccessibilityService)
                     agentStopCallback?.invoke()
                 }
@@ -1740,7 +1741,7 @@ class JarvisAccessibilityService : AccessibilityService() {
                                 if (cb != null) {
                                     cb.invoke()
                                 } else {
-                                    FloatingIronManMicService.triggerSilentListen(this@JarvisAccessibilityService)
+                                    FloatingIronManMicService.toggleContinuousConversation(this@JarvisAccessibilityService)
                                 }
                             }
                             true

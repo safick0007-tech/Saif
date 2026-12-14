@@ -38,17 +38,58 @@ data class GeminiRotatorSnapshot(
  *     1) Marks ONLY that specific key on a 5-minute cooldown.
  *     2) Silently advances round-robin cursor to the next active key for immediate auto-retry.
  */
+enum class GeminiKeyBucket {
+    GENERAL,
+    TTS,
+    LIVE
+}
+
 object GeminiKeyRotator {
 
-    const val COOLDOWN_DURATION_MS: Long = 5L * 60L * 1000L // 5 minutes per exhausted/blocked key
+    const val COOLDOWN_DURATION_MS: Long = 45L * 1000L // 45s per RPM-limited key (free-tier RPM resets every 60s!)
+    const val AUTH_COOLDOWN_DURATION_MS: Long = 5L * 60L * 1000L // 5 min for invalid/403 keys
     const val ALL_KEYS_RESTING_MESSAGE: String =
         "All Gemini keys resting — retrying soon or switch to Live Soul"
 
     private data class KeyState(
         val key: String,
         var cooldownUntilMs: Long = 0L,
-        var lastFailureCode: Int = 0
-    )
+        var lastFailureCode: Int = 0,
+        val bucketCooldowns: MutableMap<GeminiKeyBucket, Long> = mutableMapOf()
+    ) {
+        fun cooldownFor(bucket: GeminiKeyBucket): Long {
+            return if (bucket == GeminiKeyBucket.GENERAL) {
+                cooldownUntilMs
+            } else {
+                bucketCooldowns[bucket] ?: 0L
+            }
+        }
+
+        fun setCooldown(bucket: GeminiKeyBucket, untilMs: Long, code: Int) {
+            lastFailureCode = code
+            if (code == 403 || code == 401) {
+                // Invalid/blocked key fails across all buckets
+                cooldownUntilMs = untilMs
+                GeminiKeyBucket.entries.forEach { bucketCooldowns[it] = untilMs }
+            } else if (bucket == GeminiKeyBucket.GENERAL) {
+                cooldownUntilMs = untilMs
+                bucketCooldowns[GeminiKeyBucket.GENERAL] = untilMs
+            } else {
+                // Rate-limit (429) on TTS never bans Live Soul or Chat, and vice versa!
+                bucketCooldowns[bucket] = untilMs
+            }
+        }
+
+        fun clearCooldown(bucket: GeminiKeyBucket) {
+            lastFailureCode = 0
+            if (bucket == GeminiKeyBucket.GENERAL) {
+                cooldownUntilMs = 0L
+                bucketCooldowns[GeminiKeyBucket.GENERAL] = 0L
+            } else {
+                bucketCooldowns[bucket] = 0L
+            }
+        }
+    }
 
     private val lock = Any()
     private val keyStates = LinkedHashMap<String, KeyState>()
@@ -59,13 +100,13 @@ object GeminiKeyRotator {
     val snapshot: StateFlow<GeminiRotatorSnapshot> = _snapshot.asStateFlow()
 
     /**
-     * Parses a multi-key text field (comma, semicolon, or newline separated) into a clean,
+     * Parses a multi-key text field (comma, semicolon, whitespace, or newline separated) into a clean,
      * deduplicated list of non-blank API keys.
      */
     fun parseKeys(raw: String?): List<String> {
         if (raw.isNullOrBlank()) return emptyList()
         return raw
-            .split(',', '\n', '\r', ';')
+            .split(',', '\n', '\r', ';', ' ', '\t')
             .map { token ->
                 token.trim()
                     .trim('"', '\'')
@@ -139,29 +180,26 @@ object GeminiKeyRotator {
         synchronized(lock) {
             ensureSyncedForCallLocked(rawKeys, includeBuildFallback)
             val now = System.currentTimeMillis()
-            val ordered = buildRoundRobinActiveListLocked(now)
+            val ordered = buildRoundRobinActiveListLocked(now, GeminiKeyBucket.GENERAL)
             refreshSnapshotLocked(now)
             if (ordered.isNotEmpty()) return ordered.first()
-            // If all keys are on cooldown, still return the single key closest to recovery for existence checks
             return keyStates.values.minByOrNull { it.cooldownUntilMs }?.key.orEmpty()
         }
     }
 
     /**
-     * Returns all currently ACTIVE (non-cooldown) keys in round-robin order starting from the
-     * current cursor, and advances the cursor by 1 so consecutive requests spread evenly across keys.
-     *
-     * Returns an empty list if either no keys are configured OR all configured keys are currently
-     * resting on their 5-minute cooldown.
+     * Returns all currently ACTIVE (non-cooldown) keys in round-robin order for the given service bucket,
+     * and advances the cursor by 1 so consecutive requests spread evenly across all configured keys.
      */
     fun acquireCandidateOrder(
         rawKeys: String? = null,
-        includeBuildFallback: Boolean = true
+        includeBuildFallback: Boolean = true,
+        bucket: GeminiKeyBucket = GeminiKeyBucket.GENERAL
     ): List<String> {
         synchronized(lock) {
             ensureSyncedForCallLocked(rawKeys, includeBuildFallback)
             val now = System.currentTimeMillis()
-            val ordered = buildRoundRobinActiveListLocked(now)
+            val ordered = buildRoundRobinActiveListLocked(now, bucket)
             if (ordered.isNotEmpty() && keyStates.size > 1) {
                 roundRobinCursor = (roundRobinCursor + 1) % keyStates.size
             }
@@ -171,22 +209,48 @@ object GeminiKeyRotator {
     }
 
     /**
-     * Marks ONLY the specified key on a 5-minute cooldown after HTTP 429 or HTTP 403.
-     * Advances the round-robin cursor past the cooled key so the very next pick uses a fresh key.
+     * Returns ALL configured keys ordered by earliest cooldown recovery (active keys first, then
+     * soonest-recovering keys) so high-priority services like TTS/Live can still attempt a fresh
+     * model or fallback channel instead of giving up early.
+     */
+    fun acquireAllKeysPrioritized(
+        rawKeys: String? = null,
+        includeBuildFallback: Boolean = true,
+        bucket: GeminiKeyBucket = GeminiKeyBucket.GENERAL
+    ): List<String> {
+        synchronized(lock) {
+            ensureSyncedForCallLocked(rawKeys, includeBuildFallback)
+            val now = System.currentTimeMillis()
+            val active = buildRoundRobinActiveListLocked(now, bucket)
+            val activeSet = active.toHashSet()
+            val resting = keyStates.values
+                .filter { it.key !in activeSet }
+                .sortedBy { it.cooldownFor(bucket) }
+                .map { it.key }
+            if (active.isNotEmpty() && keyStates.size > 1) {
+                roundRobinCursor = (roundRobinCursor + 1) % keyStates.size
+            }
+            refreshSnapshotLocked(now)
+            return active + resting
+        }
+    }
+
+    /**
+     * Marks ONLY the specified key on cooldown in the requested service bucket after HTTP 429 or 403.
      */
     fun markKeyCooldown(
         key: String,
         httpCode: Int,
         reason: String = "",
-        cooldownMs: Long = COOLDOWN_DURATION_MS
+        cooldownMs: Long = if (httpCode == 403 || httpCode == 401) AUTH_COOLDOWN_DURATION_MS else COOLDOWN_DURATION_MS,
+        bucket: GeminiKeyBucket = GeminiKeyBucket.GENERAL
     ) {
         val clean = key.trim()
         if (clean.isBlank()) return
         synchronized(lock) {
             val now = System.currentTimeMillis()
             val state = keyStates.getOrPut(clean) { KeyState(clean) }
-            state.cooldownUntilMs = now + cooldownMs
-            state.lastFailureCode = httpCode
+            state.setCooldown(bucket, now + cooldownMs, httpCode)
 
             val keysList = keyStates.keys.toList()
             val failedIdx = keysList.indexOf(clean)
@@ -194,7 +258,7 @@ object GeminiKeyRotator {
                 roundRobinCursor = (failedIdx + 1) % keysList.size
             }
 
-            val activeLeft = keyStates.values.count { now >= it.cooldownUntilMs }
+            val activeLeft = keyStates.values.count { now >= it.cooldownFor(bucket) }
             lastNotice = if (activeLeft > 0) {
                 "Switched Gemini key automatically ($activeLeft/${keyStates.size} active)"
             } else {
@@ -202,7 +266,7 @@ object GeminiKeyRotator {
             }
             Log.w(
                 ROTATOR_TAG,
-                "Key #${failedIdx + 1} placed on ${cooldownMs / 1000}s cooldown (HTTP $httpCode). Active remaining: $activeLeft/${keyStates.size}. Detail: ${reason.take(120)}"
+                "Key #${failedIdx + 1} [${bucket.name}] placed on ${cooldownMs / 1000}s cooldown (HTTP $httpCode). Active remaining: $activeLeft/${keyStates.size}. Detail: ${reason.take(120)}"
             )
             refreshSnapshotLocked(now)
         }
@@ -211,15 +275,12 @@ object GeminiKeyRotator {
     /**
      * Clears any cooldown on a key that just succeeded.
      */
-    fun markKeySuccess(key: String) {
+    fun markKeySuccess(key: String, bucket: GeminiKeyBucket = GeminiKeyBucket.GENERAL) {
         val clean = key.trim()
         if (clean.isBlank()) return
         synchronized(lock) {
             val state = keyStates[clean]
-            if (state != null) {
-                state.cooldownUntilMs = 0L
-                state.lastFailureCode = 0
-            }
+            state?.clearCooldown(bucket)
             lastNotice = null
             refreshSnapshotLocked()
         }
@@ -233,12 +294,16 @@ object GeminiKeyRotator {
         }
     }
 
-    fun isAllKeysExhausted(rawKeys: String? = null, includeBuildFallback: Boolean = true): Boolean {
+    fun isAllKeysExhausted(
+        rawKeys: String? = null,
+        includeBuildFallback: Boolean = true,
+        bucket: GeminiKeyBucket = GeminiKeyBucket.GENERAL
+    ): Boolean {
         synchronized(lock) {
             ensureSyncedForCallLocked(rawKeys, includeBuildFallback)
             val now = System.currentTimeMillis()
             refreshSnapshotLocked(now)
-            return keyStates.isNotEmpty() && keyStates.values.none { now >= it.cooldownUntilMs }
+            return keyStates.isNotEmpty() && keyStates.values.none { now >= it.cooldownFor(bucket) }
         }
     }
 
@@ -250,12 +315,16 @@ object GeminiKeyRotator {
         }
     }
 
-    fun getActiveKeyCount(rawKeys: String? = null, includeBuildFallback: Boolean = true): Int {
+    fun getActiveKeyCount(
+        rawKeys: String? = null,
+        includeBuildFallback: Boolean = true,
+        bucket: GeminiKeyBucket = GeminiKeyBucket.GENERAL
+    ): Int {
         synchronized(lock) {
             ensureSyncedForCallLocked(rawKeys, includeBuildFallback)
             val now = System.currentTimeMillis()
             refreshSnapshotLocked(now)
-            return keyStates.values.count { now >= it.cooldownUntilMs }
+            return keyStates.values.count { now >= it.cooldownFor(bucket) }
         }
     }
 
@@ -361,7 +430,10 @@ object GeminiKeyRotator {
         }
     }
 
-    private fun buildRoundRobinActiveListLocked(now: Long): List<String> {
+    private fun buildRoundRobinActiveListLocked(
+        now: Long,
+        bucket: GeminiKeyBucket = GeminiKeyBucket.GENERAL
+    ): List<String> {
         if (keyStates.isEmpty()) return emptyList()
         val all = keyStates.values.toList()
         val size = all.size
@@ -369,8 +441,9 @@ object GeminiKeyRotator {
         val result = ArrayList<String>(size)
         for (offset in 0 until size) {
             val slot = all[(start + offset) % size]
-            if (now >= slot.cooldownUntilMs) {
-                slot.cooldownUntilMs = 0L
+            val until = slot.cooldownFor(bucket)
+            if (now >= until) {
+                slot.clearCooldown(bucket)
                 result.add(slot.key)
             }
         }

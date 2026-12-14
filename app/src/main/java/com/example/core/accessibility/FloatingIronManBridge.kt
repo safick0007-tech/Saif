@@ -50,10 +50,22 @@ object FloatingIronManBridge {
     private val _submittedCommands = MutableSharedFlow<FloatingCommandSubmission>(extraBufferCapacity = 8)
     val submittedCommands: SharedFlow<FloatingCommandSubmission> = _submittedCommands.asSharedFlow()
 
+    private val _continuousConversationActive = MutableStateFlow(false)
+    val continuousConversationActive: StateFlow<Boolean> = _continuousConversationActive.asStateFlow()
+
     private val viewModelCollectorActive = AtomicBoolean(false)
 
     @Volatile
     private var lastFloatingInteractionAtMs: Long = 0L
+
+    fun setContinuousConversationActive(active: Boolean) {
+        _continuousConversationActive.value = active
+        if (active) {
+            markFloatingInteractionNow()
+        }
+    }
+
+    fun isContinuousConversationActive(): Boolean = _continuousConversationActive.value
 
     fun setViewModelCollectorActive(active: Boolean) {
         viewModelCollectorActive.set(active)
@@ -66,7 +78,8 @@ object FloatingIronManBridge {
     }
 
     fun isRecentFloatingInteraction(windowMs: Long = 45_000L): Boolean {
-        return System.currentTimeMillis() - lastFloatingInteractionAtMs <= windowMs
+        return _continuousConversationActive.value ||
+            (System.currentTimeMillis() - lastFloatingInteractionAtMs <= windowMs)
     }
 
     fun updateVisual(
@@ -174,6 +187,7 @@ object FloatingIronManBridge {
     }
 
     fun resetToIdle() {
+        _continuousConversationActive.value = false
         _visualState.value = IronManOrbVisualState()
     }
 }

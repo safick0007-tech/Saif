@@ -91,6 +91,7 @@ class FloatingIronManMicService : Service() {
 
     private var listenJob: Job? = null
     private var standaloneReplyJob: Job? = null
+    private var consecutiveApiFailures: Int = 0
     @Volatile
     private var activeRecorder: AudioRecord? = null
     private val isListeningNow = AtomicBoolean(false)
@@ -114,13 +115,28 @@ class FloatingIronManMicService : Service() {
         promoteToForegroundSafely()
         when (intent?.action) {
             ACTION_STOP_SERVICE -> {
+                FloatingIronManBridge.setContinuousConversationActive(false)
                 stopActiveListen(resetOrb = true)
+                standaloneReplyJob?.cancel()
+                standaloneReplyJob = null
                 stopFallbackSpeech()
                 stopSelf()
                 return START_NOT_STICKY
             }
+            ACTION_STOP_LISTEN_ONLY -> {
+                handleStopListeningOnly()
+            }
+            ACTION_TOGGLE_CONTINUOUS -> {
+                if (FloatingIronManBridge.isContinuousConversationActive()) {
+                    handleStopListeningOnly()
+                } else {
+                    FloatingIronManBridge.setContinuousConversationActive(true)
+                    handleStartListening(preserveCaptions = false)
+                }
+            }
             ACTION_TAP_LISTEN -> {
-                handleOrbTapListen()
+                val preserveCaptions = intent.getBooleanExtra(EXTRA_PRESERVE_CAPTIONS, false)
+                handleStartListening(preserveCaptions = preserveCaptions)
             }
             ACTION_ARM_IDLE -> {
                 // Armed quietly in standby — zero microphone open until user taps the Iron Man orb!
@@ -131,7 +147,10 @@ class FloatingIronManMicService : Service() {
     }
 
     override fun onDestroy() {
+        FloatingIronManBridge.setContinuousConversationActive(false)
         stopActiveListen(resetOrb = false)
+        standaloneReplyJob?.cancel()
+        standaloneReplyJob = null
         stopFallbackSpeech()
         runCatching { fallbackTts?.shutdown() }
         fallbackTts = null
@@ -158,18 +177,21 @@ class FloatingIronManMicService : Service() {
         }
     }
 
-    private fun handleOrbTapListen() {
-        // If user taps orb again while already listening -> stop recording immediately & transcribe now!
-        if (isListeningNow.get()) {
-            forceFinishNow.set(true)
-            FloatingIronManBridge.updateVisual(
-                mode = IronManOrbAnimMode.THINKING,
-                voiceLevel = 0.35f,
-                statusText = "⚡ কথা বুঝে নিচ্ছি..."
-            )
-            return
-        }
+    private fun handleStopListeningOnly() {
+        FloatingIronManBridge.setContinuousConversationActive(false)
+        consecutiveApiFailures = 0
+        stopActiveListen(resetOrb = false)
+        standaloneReplyJob?.cancel()
+        standaloneReplyJob = null
+        stopFallbackSpeech()
+        FloatingIronManBridge.updateVisual(
+            mode = IronManOrbAnimMode.IDLE,
+            voiceLevel = 0f,
+            statusText = "🔇 মাইক বন্ধ হয়েছে"
+        )
+    }
 
+    private fun handleStartListening(preserveCaptions: Boolean) {
         // Stop any autonomous fallback speech before listening
         stopFallbackSpeech()
         standaloneReplyJob?.cancel()
@@ -180,6 +202,7 @@ class FloatingIronManMicService : Service() {
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
         if (!hasMicPerm) {
+            FloatingIronManBridge.setContinuousConversationActive(false)
             FloatingIronManBridge.updateVisual(
                 mode = IronManOrbAnimMode.IDLE,
                 voiceLevel = 0f,
@@ -190,7 +213,7 @@ class FloatingIronManMicService : Service() {
             return
         }
 
-        startZeroBeepAudioCapture()
+        startZeroBeepAudioCapture(preserveCaptions = preserveCaptions)
     }
 
     private fun stopActiveListen(resetOrb: Boolean) {
@@ -218,7 +241,7 @@ class FloatingIronManMicService : Service() {
     }
 
     @SuppressLint("MissingPermission")
-    private fun startZeroBeepAudioCapture() {
+    private fun startZeroBeepAudioCapture(preserveCaptions: Boolean = false) {
         stopActiveListen(resetOrb = false)
         JarvisWakeWordService.releaseMicrophoneSync(this)
 
@@ -228,9 +251,13 @@ class FloatingIronManMicService : Service() {
         FloatingIronManBridge.updateVisual(
             mode = IronManOrbAnimMode.LISTENING,
             voiceLevel = 0.18f,
-            statusText = "🎙️ মাইক কানেক্ট হচ্ছে...",
-            userTranscript = "",
-            jarvisReply = ""
+            statusText = if (FloatingIronManBridge.isContinuousConversationActive()) {
+                "🎙️ মাইক কানেক্ট হচ্ছে... (বন্ধ করতে ট্যাপ)"
+            } else {
+                "🎙️ মাইক কানেক্ট হচ্ছে..."
+            },
+            userTranscript = if (preserveCaptions) null else "",
+            jarvisReply = if (preserveCaptions) null else ""
         )
 
         listenJob = serviceScope.launch {
@@ -240,6 +267,7 @@ class FloatingIronManMicService : Service() {
                 val (groqKeysRaw, geminiKeysRaw, settingsSnapshot) = loadEffectiveKeysAndSettings()
                 if (isDeviceCompletelyOffline()) {
                     isListeningNow.set(false)
+                    FloatingIronManBridge.setContinuousConversationActive(false)
                     FloatingIronManBridge.updateVisual(
                         mode = IronManOrbAnimMode.IDLE,
                         voiceLevel = 0f,
@@ -253,6 +281,7 @@ class FloatingIronManMicService : Service() {
                 val hasGemini = GeminiKeyRotator.hasAnyConfiguredKeys(geminiKeysRaw)
                 if (!hasGroq && !hasGemini) {
                     isListeningNow.set(false)
+                    FloatingIronManBridge.setContinuousConversationActive(false)
                     FloatingIronManBridge.updateVisual(
                         mode = IronManOrbAnimMode.IDLE,
                         voiceLevel = 0f,
@@ -266,6 +295,7 @@ class FloatingIronManMicService : Service() {
                 isListeningNow.set(false)
 
                 if (captureOutcome.micBlockedBySystem) {
+                    FloatingIronManBridge.setContinuousConversationActive(false)
                     FloatingIronManBridge.updateVisual(
                         mode = IronManOrbAnimMode.IDLE,
                         voiceLevel = 0f,
@@ -277,6 +307,14 @@ class FloatingIronManMicService : Service() {
 
                 val capturedPcm = captureOutcome.pcm16
                 if (capturedPcm == null || capturedPcm.size < 4_800) {
+                    if (FloatingIronManBridge.isContinuousConversationActive()) {
+                        // Continuous hands-free mode: stay seamlessly listening until user speaks or taps to stop!
+                        delay(320L)
+                        if (FloatingIronManBridge.isContinuousConversationActive()) {
+                            startZeroBeepAudioCapture(preserveCaptions = true)
+                        }
+                        return@launch
+                    }
                     FloatingIronManBridge.updateVisual(
                         mode = IronManOrbAnimMode.IDLE,
                         voiceLevel = 0f,
@@ -304,6 +342,7 @@ class FloatingIronManMicService : Service() {
                     is GeminiSttResult.Transcript -> {
                         val heard = sttResult.text.trim()
                         if (heard.isNotBlank()) {
+                            consecutiveApiFailures = 0
                             // Immediately display what the user spoke right beside the Iron Man logo!
                             FloatingIronManBridge.showUserTranscript(heard)
 
@@ -312,6 +351,11 @@ class FloatingIronManMicService : Service() {
                             } else {
                                 // MainActivity was swiped away — answer autonomously right beside the orb + speak!
                                 runStandaloneFallbackReply(heard, settingsSnapshot)
+                            }
+                        } else if (FloatingIronManBridge.isContinuousConversationActive()) {
+                            delay(320L)
+                            if (FloatingIronManBridge.isContinuousConversationActive()) {
+                                startZeroBeepAudioCapture(preserveCaptions = true)
                             }
                         } else {
                             FloatingIronManBridge.updateVisual(
@@ -324,22 +368,43 @@ class FloatingIronManMicService : Service() {
                     }
 
                     is GeminiSttResult.SilenceOrNoise -> {
-                        FloatingIronManBridge.updateVisual(
-                            mode = IronManOrbAnimMode.IDLE,
-                            voiceLevel = 0f,
-                            statusText = "কথা শোনা যায়নি",
-                            jarvisReply = "স্যার, কথা পরিষ্কার আসেনি—লোগোতে ট্যাপ করে আবার বলুন।"
-                        )
+                        if (FloatingIronManBridge.isContinuousConversationActive()) {
+                            delay(320L)
+                            if (FloatingIronManBridge.isContinuousConversationActive()) {
+                                startZeroBeepAudioCapture(preserveCaptions = true)
+                            }
+                        } else {
+                            FloatingIronManBridge.updateVisual(
+                                mode = IronManOrbAnimMode.IDLE,
+                                voiceLevel = 0f,
+                                statusText = "কথা শোনা যায়নি",
+                                jarvisReply = "স্যার, কথা পরিষ্কার আসেনি—লোগোতে ট্যাপ করে আবার বলুন।"
+                            )
+                        }
                     }
 
                     is GeminiSttResult.ApiUnavailable -> {
                         Log.w(MIC_SVC_TAG, "Dual-engine STT unavailable: ${sttResult.reason}")
-                        FloatingIronManBridge.updateVisual(
-                            mode = IronManOrbAnimMode.IDLE,
-                            voiceLevel = 0f,
-                            statusText = "সার্ভার ব্যস্ত",
-                            jarvisReply = "স্যার, এই মুহূর্তে ভয়েস সার্ভারে সমস্যা হচ্ছে—কয়েক সেকেন্ড পর আবার ট্যাপ করুন।"
-                        )
+                        consecutiveApiFailures++
+                        if (FloatingIronManBridge.isContinuousConversationActive() && consecutiveApiFailures <= 2) {
+                            FloatingIronManBridge.updateVisual(
+                                mode = IronManOrbAnimMode.THINKING,
+                                voiceLevel = 0.2f,
+                                statusText = "🔄 পুনরায় কানেক্ট করছি..."
+                            )
+                            delay(1_600L)
+                            if (FloatingIronManBridge.isContinuousConversationActive()) {
+                                startZeroBeepAudioCapture(preserveCaptions = true)
+                            }
+                        } else {
+                            FloatingIronManBridge.setContinuousConversationActive(false)
+                            FloatingIronManBridge.updateVisual(
+                                mode = IronManOrbAnimMode.IDLE,
+                                voiceLevel = 0f,
+                                statusText = "সার্ভার ব্যস্ত",
+                                jarvisReply = "স্যার, এই মুহূর্তে ভয়েস সার্ভারে সমস্যা হচ্ছে—কয়েক সেকেন্ড পর আবার ট্যাপ করুন।"
+                            )
+                        }
                     }
                 }
             } catch (e: CancellationException) {
@@ -348,6 +413,13 @@ class FloatingIronManMicService : Service() {
             } catch (t: Throwable) {
                 isListeningNow.set(false)
                 Log.e(MIC_SVC_TAG, "Floating voice capture error: ${t.message}", t)
+                if (FloatingIronManBridge.isContinuousConversationActive()) {
+                    delay(800L)
+                    if (FloatingIronManBridge.isContinuousConversationActive()) {
+                        startZeroBeepAudioCapture(preserveCaptions = true)
+                        return@launch
+                    }
+                }
                 FloatingIronManBridge.updateVisual(
                     mode = IronManOrbAnimMode.IDLE,
                     voiceLevel = 0f,
@@ -481,7 +553,11 @@ class FloatingIronManMicService : Service() {
                                 FloatingIronManBridge.updateVisual(
                                     mode = IronManOrbAnimMode.LISTENING,
                                     voiceLevel = 0.24f,
-                                    statusText = "🎙️ শুনছি... বলুন"
+                                    statusText = if (FloatingIronManBridge.isContinuousConversationActive()) {
+                                        "🎙️ শুনছি... বলুন (বন্ধ করতে ট্যাপ)"
+                                    } else {
+                                        "🎙️ শুনছি... বলুন"
+                                    }
                                 )
                             }
                         }
@@ -711,6 +787,14 @@ class FloatingIronManMicService : Service() {
                                 voiceLevel = 0f,
                                 statusText = ""
                             )
+                            if (FloatingIronManBridge.isContinuousConversationActive()) {
+                                serviceScope.launch {
+                                    delay(450L)
+                                    if (FloatingIronManBridge.isContinuousConversationActive() && !isListeningNow.get()) {
+                                        startZeroBeepAudioCapture(preserveCaptions = true)
+                                    }
+                                }
+                            }
                         }
                         @Deprecated("Deprecated in Java")
                         override fun onError(utteranceId: String?) {
@@ -719,6 +803,14 @@ class FloatingIronManMicService : Service() {
                                 voiceLevel = 0f,
                                 statusText = ""
                             )
+                            if (FloatingIronManBridge.isContinuousConversationActive()) {
+                                serviceScope.launch {
+                                    delay(450L)
+                                    if (FloatingIronManBridge.isContinuousConversationActive() && !isListeningNow.get()) {
+                                        startZeroBeepAudioCapture(preserveCaptions = true)
+                                    }
+                                }
+                            }
                         }
                     })
                 }
@@ -728,6 +820,12 @@ class FloatingIronManMicService : Service() {
         val engine = fallbackTts
         if (engine == null || !fallbackTtsReady) {
             FloatingIronManBridge.updateVisual(mode = IronManOrbAnimMode.IDLE, voiceLevel = 0f, statusText = "")
+            if (FloatingIronManBridge.isContinuousConversationActive()) {
+                delay(450L)
+                if (FloatingIronManBridge.isContinuousConversationActive() && !isListeningNow.get()) {
+                    startZeroBeepAudioCapture(preserveCaptions = true)
+                }
+            }
             return
         }
         val hasBn = clean.any { it in '\u0980'..'\u09FF' }
@@ -822,7 +920,10 @@ class FloatingIronManMicService : Service() {
     companion object {
         private const val ACTION_ARM_IDLE = "com.example.floating.ACTION_ARM_IDLE"
         private const val ACTION_TAP_LISTEN = "com.example.floating.ACTION_TAP_LISTEN"
+        private const val ACTION_TOGGLE_CONTINUOUS = "com.example.floating.ACTION_TOGGLE_CONTINUOUS"
+        private const val ACTION_STOP_LISTEN_ONLY = "com.example.floating.ACTION_STOP_LISTEN_ONLY"
         private const val ACTION_STOP_SERVICE = "com.example.floating.ACTION_STOP_SERVICE"
+        private const val EXTRA_PRESERVE_CAPTIONS = "extra_preserve_captions"
 
         fun armInStandby(context: Context) {
             runCatching {
@@ -835,10 +936,11 @@ class FloatingIronManMicService : Service() {
             }
         }
 
-        fun triggerSilentListen(context: Context) {
+        fun triggerSilentListen(context: Context, preserveCaptions: Boolean = false) {
             runCatching {
                 val intent = Intent(context.applicationContext, FloatingIronManMicService::class.java).apply {
                     action = ACTION_TAP_LISTEN
+                    putExtra(EXTRA_PRESERVE_CAPTIONS, preserveCaptions)
                 }
                 ContextCompat.startForegroundService(context.applicationContext, intent)
             }.onFailure {
@@ -846,7 +948,30 @@ class FloatingIronManMicService : Service() {
             }
         }
 
+        fun toggleContinuousConversation(context: Context) {
+            runCatching {
+                val intent = Intent(context.applicationContext, FloatingIronManMicService::class.java).apply {
+                    action = ACTION_TOGGLE_CONTINUOUS
+                }
+                ContextCompat.startForegroundService(context.applicationContext, intent)
+            }.onFailure {
+                Log.w(MIC_SVC_TAG, "Could not toggle FloatingIronManMicService continuous mode: ${it.message}")
+            }
+        }
+
+        fun stopListeningOnly(context: Context) {
+            runCatching {
+                val intent = Intent(context.applicationContext, FloatingIronManMicService::class.java).apply {
+                    action = ACTION_STOP_LISTEN_ONLY
+                }
+                ContextCompat.startForegroundService(context.applicationContext, intent)
+            }.onFailure {
+                Log.w(MIC_SVC_TAG, "Could not stop FloatingIronManMicService listen: ${it.message}")
+            }
+        }
+
         fun stop(context: Context) {
+            FloatingIronManBridge.setContinuousConversationActive(false)
             runCatching {
                 val intent = Intent(context.applicationContext, FloatingIronManMicService::class.java).apply {
                     action = ACTION_STOP_SERVICE

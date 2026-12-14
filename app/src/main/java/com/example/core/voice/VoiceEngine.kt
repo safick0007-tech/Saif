@@ -2233,8 +2233,10 @@ class VoiceEngine(
         speakJob = scope.launch {
             try {
                 val voiceName = JarvisThemeModel.resolveEffectiveGeminiVoice(settingsSnapshot)
-                val rawGeminiKeys = settingsSnapshot.geminiApiKey.trim()
-                    .ifBlank { PermanentKeyStore.getGeminiApiKey(context).trim() }
+                val rawGeminiKeys = listOf(
+                    settingsSnapshot.geminiApiKey.trim(),
+                    PermanentKeyStore.getGeminiApiKey(context).trim()
+                ).filter { it.isNotBlank() }.joinToString("\n")
 
                 if (!com.example.core.ai.GeminiKeyRotator.hasAnyConfiguredKeys(rawGeminiKeys)) {
                     speakNativeAndroidTts(

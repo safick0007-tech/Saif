@@ -57,14 +57,16 @@ internal fun formatLiveErrorMessage(code: Int?, rawReason: String): String {
 internal class DirectGeminiLiveSession private constructor(
     private val webSocket: WebSocket,
     val events: Channel<LiveTransportEvent>,
-    val activeModelPath: String
+    val activeModelPath: String,
+    private val toolCallPending: AtomicBoolean
 ) {
     private val closed = AtomicBoolean(false)
 
     fun queueSizeBytes(): Long = runCatching { webSocket.queueSize() }.getOrDefault(0L)
 
     fun sendAudioPcm(pcmBytes: ByteArray, sampleRateHz: Int = 16_000) {
-        if (closed.get() || pcmBytes.isEmpty()) return
+        // Gate realtimeInput while server is processing a toolCall to prevent 1008 Policy Violation disconnects!
+        if (closed.get() || toolCallPending.get() || pcmBytes.isEmpty()) return
         val b64 = Base64.encodeToString(pcmBytes, Base64.NO_WRAP)
         val payload = JSONObject().put(
             "realtimeInput",
@@ -85,7 +87,7 @@ internal class DirectGeminiLiveSession private constructor(
     fun sendAudioPcm16k(pcmBytes: ByteArray) = sendAudioPcm(pcmBytes, 16_000)
 
     fun sendAudioStreamEnd() {
-        if (closed.get()) return
+        if (closed.get() || toolCallPending.get()) return
         val payload = JSONObject().put(
             "realtimeInput",
             JSONObject().put("audioStreamEnd", true)
@@ -99,7 +101,7 @@ internal class DirectGeminiLiveSession private constructor(
      * Automatically yields to voice audio on slow 2G/3G links whenever the uplink queue is busy.
      */
     fun sendImageFrameJpeg(jpegBytes: ByteArray): Boolean {
-        if (closed.get() || jpegBytes.isEmpty()) return false
+        if (closed.get() || toolCallPending.get() || jpegBytes.isEmpty()) return false
         // Priority guard: NEVER let camera JPEG frames choke user voice on slow 2G/3G connections!
         if (queueSizeBytes() > 14_000L) return false
         val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
@@ -146,10 +148,10 @@ internal class DirectGeminiLiveSession private constructor(
         private val wsHttpClient by lazy {
             OkHttpClient.Builder()
                 .connectionPool(ConnectionPool(4, 5, TimeUnit.MINUTES))
-                .connectTimeout(35, TimeUnit.SECONDS)
-                .writeTimeout(60, TimeUnit.SECONDS)
+                .connectTimeout(25, TimeUnit.SECONDS)
+                .writeTimeout(45, TimeUnit.SECONDS)
                 .readTimeout(0, TimeUnit.MILLISECONDS)
-                .pingInterval(30, TimeUnit.SECONDS)
+                .pingInterval(20, TimeUnit.SECONDS)
                 .retryOnConnectionFailure(true)
                 .build()
         }
@@ -160,10 +162,11 @@ internal class DirectGeminiLiveSession private constructor(
             voiceName: String,
             systemPrompt: String,
             includeRealtimeInputConfig: Boolean = true,
-            disableThinkingBudget: Boolean = true,
+            includeGoogleSearch: Boolean = true,
+            disableThinkingBudget: Boolean = false,
             isLowBandwidth: Boolean = false,
-            connectTimeoutMs: Long = 30_000L,
-            setupCompleteTimeoutMs: Long = 24_000L
+            connectTimeoutMs: Long = 22_000L,
+            setupCompleteTimeoutMs: Long = 16_000L
         ): DirectGeminiLiveSession {
             val cleanedKey = apiKey.replace("\\s+".toRegex(), "")
             if (cleanedKey.isBlank()) {
@@ -175,6 +178,7 @@ internal class DirectGeminiLiveSession private constructor(
             val wsOpened = CompletableDeferred<Unit>()
             val setupReady = CompletableDeferred<Unit>()
             val terminalDelivered = AtomicBoolean(false)
+            val toolCallPending = AtomicBoolean(false)
 
             val request = Request.Builder()
                 .url("$DIRECT_LIVE_WS_URL?key=$cleanedKey")
@@ -233,22 +237,19 @@ internal class DirectGeminiLiveSession private constructor(
                                     JSONObject().apply {
                                         put("disabled", false)
                                         put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
-                                        // Always keep END_SENSITIVITY_HIGH so Gemini begins replying the instant
-                                        // the user finishes their sentence, even on slow 2G/3G mobile data!
                                         put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
                                         put("prefixPaddingMs", if (isLowBandwidth) 180 else 120)
-                                        put("silenceDurationMs", if (isLowBandwidth) 300 else 260)
+                                        put("silenceDurationMs", if (isLowBandwidth) 340 else 280)
                                     }
                                 )
                             )
-                            // Enable real-time Google Search grounding in Live Soul voice calls for
-                            // live national/international news, live cricket scores, and sports updates!
-                            // (If any fallback model rejects tools, DirectGeminiLiveSession automatically
-                            // retries with includeRealtimeInputConfig = false cleanly.)
+                        }
+                        if (includeGoogleSearch) {
+                            // Standard camelCase googleSearch grounding tool (auto-stripped on Tier 1/2 fallback)
                             put(
                                 "tools",
                                 JSONArray().put(
-                                    JSONObject().put("google_search", JSONObject())
+                                    JSONObject().put("googleSearch", JSONObject())
                                 )
                             )
                         }
@@ -295,7 +296,16 @@ internal class DirectGeminiLiveSession private constructor(
                             events.trySend(LiveTransportEvent.GoAway("Live Soul session time limit reached."))
                             return
                         }
+                        if (obj.has("toolCall")) {
+                            toolCallPending.set(true)
+                            return
+                        }
+                        if (obj.has("toolCallCancellation")) {
+                            toolCallPending.set(false)
+                            return
+                        }
                         val serverContent = obj.optJSONObject("serverContent") ?: return
+                        toolCallPending.set(false)
                         val interrupted = serverContent.optBoolean("interrupted", false)
                         val turnComplete = serverContent.optBoolean("turnComplete", false)
                         val inputTrans = serverContent.optJSONObject("inputTranscription")
@@ -375,7 +385,7 @@ internal class DirectGeminiLiveSession private constructor(
                         setupReady.await()
                     }
                 }
-                DirectGeminiLiveSession(ws, events, modelPath)
+                DirectGeminiLiveSession(ws, events, modelPath, toolCallPending)
             } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
                 runCatching { ws.cancel() }
                 events.close()

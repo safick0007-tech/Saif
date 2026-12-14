@@ -150,7 +150,10 @@ fun ActionsHubScreen(
     onSelectAppGuide: (AppGuideEntry?) -> Unit = {},
     onStartInAppTask: (String, String) -> Unit = { _, _ -> },
     onStopInAppTask: () -> Unit = {},
-    onToggleHandsFreePilot: (Boolean) -> Unit = {},
+    screenCastState: com.example.core.screencast.ScreenCastUiState = com.example.core.screencast.ScreenCastUiState(),
+    onStartScreenCast: () -> Unit = {},
+    onStopScreenCast: () -> Unit = {},
+    onToggleScreenCastMute: () -> Unit = {},
     onOpenAndGuideApp: (String?) -> Unit = {}
 ) {
     var selectedSection by rememberSaveable { mutableStateOf(ActionsSubSection.DEVICE) }
@@ -238,7 +241,10 @@ fun ActionsHubScreen(
                 onSelectAppGuide = onSelectAppGuide,
                 onStartInAppTask = onStartInAppTask,
                 onStopInAppTask = onStopInAppTask,
-                onToggleHandsFreePilot = onToggleHandsFreePilot,
+                screenCastState = screenCastState,
+                onStartScreenCast = onStartScreenCast,
+                onStopScreenCast = onStopScreenCast,
+                onToggleScreenCastMute = onToggleScreenCastMute,
                 onOpenAndGuideApp = onOpenAndGuideApp
             )
             ActionsSubSection.ROUTINES -> RoutinesSection(
@@ -300,7 +306,10 @@ private fun DeviceAndMediaSection(
     onSelectAppGuide: (AppGuideEntry?) -> Unit,
     onStartInAppTask: (String, String) -> Unit,
     onStopInAppTask: () -> Unit,
-    onToggleHandsFreePilot: (Boolean) -> Unit,
+    screenCastState: com.example.core.screencast.ScreenCastUiState,
+    onStartScreenCast: () -> Unit,
+    onStopScreenCast: () -> Unit,
+    onToggleScreenCastMute: () -> Unit,
     onOpenAndGuideApp: (String?) -> Unit
 ) {
     var volumeSlider by remember(hudState.mediaVolumePercent) {
@@ -537,12 +546,13 @@ private fun DeviceAndMediaSection(
             }
         }
 
-        // 1.5 AI Phone App Guide & Safe In-App Task Agent
+        // 1.5 AI Master Live Screen Sharing & Safe In-App Task Agent
         item {
             AppGuideAndTaskAgentCard(
                 installedApps = hubState.installedApps,
                 appGuide = hubState.appGuide,
                 inAppAgent = hubState.inAppAgent,
+                screenCastState = screenCastState,
                 accessibilityState = accessibilityState,
                 onOpenAccessibilitySettings = onOpenAccessibilitySettings,
                 onLaunchApp = onLaunchApp,
@@ -550,7 +560,9 @@ private fun DeviceAndMediaSection(
                 onSelectAppGuide = onSelectAppGuide,
                 onStartInAppTask = onStartInAppTask,
                 onStopInAppTask = onStopInAppTask,
-                onToggleHandsFreePilot = onToggleHandsFreePilot,
+                onStartScreenCast = onStartScreenCast,
+                onStopScreenCast = onStopScreenCast,
+                onToggleScreenCastMute = onToggleScreenCastMute,
                 onOpenAndGuideApp = onOpenAndGuideApp
             )
         }

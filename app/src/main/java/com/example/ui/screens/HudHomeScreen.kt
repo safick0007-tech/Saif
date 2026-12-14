@@ -59,9 +59,11 @@ import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.ViewInAr
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.ScheduleSend
+import androidx.compose.material.icons.filled.ScreenShare
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.StopScreenShare
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.WbSunny
@@ -223,6 +225,10 @@ fun HudHomeScreen(
     onConfirmSendNotificationReply: () -> Unit,
     onDismissNotificationBanner: () -> Unit,
     onToggleHoloCanvas: () -> Unit = {},
+    screenCastState: com.example.core.screencast.ScreenCastUiState = com.example.core.screencast.ScreenCastUiState(),
+    onStartScreenCast: () -> Unit = {},
+    onStopScreenCast: () -> Unit = {},
+    onToggleScreenCastMute: () -> Unit = {},
     onSelectHoloStyle: (HoloStyle) -> Unit = {},
     onToggleHoloArCamera: (Boolean) -> Unit = {},
     onSwitchHoloCameraFacing: () -> Unit = {},
@@ -766,6 +772,28 @@ fun HudHomeScreen(
                                     onClick = { onToggleGirlfriendMode(!gfActive) }
                                 )
                                 HudMiniToggleIconButton(
+                                    icon = if (screenCastState.isCasting) {
+                                        Icons.Default.StopScreenShare
+                                    } else {
+                                        Icons.Default.ScreenShare
+                                    },
+                                    isActive = screenCastState.isCasting || screenCastState.isConnecting,
+                                    accentColor = if (screenCastState.isCasting) HudEmerald else ArcCyanBright,
+                                    contentDescription = if (screenCastState.isCasting) {
+                                        "Stop AI Master Live Screen Share"
+                                    } else {
+                                        "Start AI Master Live Screen Share"
+                                    },
+                                    testTagName = "hud_screen_cast_home_toggle",
+                                    onClick = {
+                                        if (screenCastState.isCasting || screenCastState.isConnecting) {
+                                            onStopScreenCast()
+                                        } else {
+                                            onStartScreenCast()
+                                        }
+                                    }
+                                )
+                                HudMiniToggleIconButton(
                                     icon = androidx.compose.material.icons.Icons.Default.ViewInAr,
                                     isActive = hudState.holoCanvas.isOpen,
                                     accentColor = palette.primaryBright,
@@ -781,6 +809,70 @@ fun HudHomeScreen(
                                     testTagName = "mood_sensor_home_switch",
                                     onClick = { handleMoodSensorToggle(!moodOn) }
                                 )
+                            }
+                        }
+
+                        if (screenCastState.isCasting) {
+                            Spacer(Modifier.height(6.dp))
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = HudEmerald.copy(alpha = 0.14f),
+                                border = BorderStroke(1.dp, HudEmerald.copy(alpha = 0.8f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 4.dp)
+                                    .testTag("hud_active_screen_cast_bar")
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "AI MASTER LIVE CAST • ${screenCastState.liveStatusText}",
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                color = HudEmerald,
+                                                fontWeight = FontWeight.Bold
+                                            ),
+                                            maxLines = 1
+                                        )
+                                        if (screenCastState.lastActionExecuted.isNotBlank()) {
+                                            Text(
+                                                text = "⚡ ${screenCastState.lastActionExecuted}",
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    color = ArcCyanBright
+                                                ),
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        text = if (screenCastState.isMuted) "আনমিউট" else "মিউট",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            color = JarvisGoldBright,
+                                            fontWeight = FontWeight.Bold
+                                        ),
+                                        modifier = Modifier
+                                            .clickable { onToggleScreenCastMute() }
+                                            .padding(horizontal = 8.dp, vertical = 6.dp)
+                                            .testTag("hud_screen_cast_mute_btn")
+                                    )
+                                    Text(
+                                        text = "বন্ধ",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            color = HudCrimsonAlert,
+                                            fontWeight = FontWeight.Bold
+                                        ),
+                                        modifier = Modifier
+                                            .clickable { onStopScreenCast() }
+                                            .padding(horizontal = 8.dp, vertical = 6.dp)
+                                            .testTag("hud_screen_cast_stop_btn")
+                                    )
+                                }
                             }
                         }
 

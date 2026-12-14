@@ -750,31 +750,14 @@ object JarvisAccessibilityBridge {
         onVoiceTap: (() -> Unit)? = null,
         isListeningNow: Boolean = false
     ) {
-        runCatching { serviceRef?.get()?.showAgentStopBannerOverlay(statusText, onStop, onVoiceTap, isListeningNow) }
+        // Floating Iron Man Control removed — replaced by AI Master Live Screen Sharing (MediaProjection).
     }
 
     fun updatePilotOrbState(statusText: String, isListeningNow: Boolean) {
-        FloatingIronManBridge.updateVisual(
-            mode = if (isListeningNow) IronManOrbAnimMode.LISTENING else IronManOrbAnimMode.IDLE,
-            voiceLevel = if (isListeningNow) 0.35f else 0f,
-            statusText = statusText
-        )
-        runCatching { serviceRef?.get()?.updatePilotOrbState(statusText, isListeningNow) }
-    }
-
-    fun updatePilotOrbVisual(
-        mode: IronManOrbAnimMode,
-        voiceLevel: Float,
-        statusText: String? = null
-    ) {
-        FloatingIronManBridge.updateVisual(
-            mode = mode,
-            voiceLevel = voiceLevel,
-            statusText = statusText
-        )
+        // Floating Iron Man Control removed — no floating overlay shown.
     }
 
     fun dismissAgentStopBanner() {
-        runCatching { serviceRef?.get()?.dismissAgentStopBannerSafely() }
+        // No floating orb overlay to dismiss.
     }
 }

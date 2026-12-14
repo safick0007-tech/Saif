@@ -6828,8 +6828,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun handleLiveScreenCastCommand(event: com.example.core.screencast.ScreenCastCommandEvent) {
-        val heard = event.transcript.trim()
-        if (heard.isBlank()) {
+        val initialTranscript = event.transcript.trim()
+        val hasAudio = event.audioPcm16 != null && event.audioPcm16.size >= 3_200
+        if (initialTranscript.isBlank() && !hasAudio) {
             com.example.core.screencast.ScreenCastBridge.setExecutingAction(false)
             return
         }
@@ -6838,9 +6839,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             try {
                 com.example.core.screencast.ScreenCastBridge.setExecutingAction(
                     executing = true,
-                    actionSummary = "স্ক্রিন বিশ্লেষণ চলছে..."
+                    actionSummary = "AI Master শুনছে ও দেখছে..."
                 )
-                repository.addMessage(MessageRole.USER, heard, InteractionMode.HUD)
 
                 val curSettings = settings.value
                 val mergedGeminiKeys = listOf(
@@ -6858,6 +6858,17 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     explicitGeminiKeys = mergedGeminiKeys,
                     explicitGroqKeys = mergedGroqKeys
                 )
+
+                // Background noise / silence — silently return to listening with ZERO annoyance!
+                if (result.ignoredNoise) {
+                    com.example.core.screencast.ScreenCastBridge.setExecutingAction(false)
+                    return@launch
+                }
+
+                val heard = result.heardUserSpeech.trim().ifBlank { initialTranscript }
+                if (heard.isNotBlank()) {
+                    repository.addMessage(MessageRole.USER, heard, InteractionMode.HUD)
+                }
 
                 val reply = result.spokenReply.trim()
                 if (reply.isNotBlank()) {

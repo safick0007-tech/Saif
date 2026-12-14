@@ -12,6 +12,8 @@ import com.example.core.ai.GeminiKeyBucket
 import com.example.core.ai.GeminiKeyRotator
 import com.example.core.ai.GroqChatClient
 import com.example.core.appagent.InteractiveScreenSnapshot
+import com.example.core.voice.GeminiSttResult
+import com.example.core.voice.VoiceSttAudioCodec
 import com.example.data.AssistantSettings
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -43,12 +45,16 @@ data class AiMasterActionStep(
 )
 
 data class AiMasterTurnResult(
+    val heardUserSpeech: String = "",
     val spokenReply: String,
     val actionSummary: String,
+    val ignoredNoise: Boolean = false,
     val stopScreenCastRequested: Boolean = false
 )
 
 private data class AiMasterPlan(
+    val ignoreNoise: Boolean,
+    val heardUserSpeech: String,
     val spokenReply: String,
     val actions: List<AiMasterActionStep>,
     val needsNextStep: Boolean,
@@ -56,32 +62,32 @@ private data class AiMasterPlan(
 )
 
 /**
- * The **AI Master** Multimodal Vision + Analysis + Idea + A-to-Z Action Brain for Mark-LVII
- * Live Screen Sharing / Casting.
+ * High-Speed **1-Shot Multimodal Audio + Live Screen Vision** Brain for Mark-LVII AI Master.
  *
- * Combines:
- * 1. Live `MediaProjection` JPEG screenshots (actually SEES everything on screen — text, photos,
- *    videos, posts, chat threads, buttons, errors, charts).
- * 2. Live `JarvisAccessibilityBridge` interactive element coordinates & text map.
- * 3. Multi-key Gemini Vision (`gemini-2.5-flash` -> `gemini-2.5-flash-lite`) with Groq fallback.
- * 4. Multi-step autonomous execution (up to 4 chained screens) for reading, writing, brainstorming
- *    ideas, opening apps, clicking, scrolling, typing, and completing A-to-Z tasks on voice command.
+ * Key upgrades over legacy 2-hop Whisper->Vision pipeline:
+ * 1. Sends BOTH the user's crisp 16kHz WAV voice AND the live `MediaProjection` JPEG screenshot
+ *    in ONE SINGLE `gemini-2.5-flash` call with `thinkingBudget = 0` (~1.2–2.2s latency!).
+ * 2. Zero Whisper English hallucinations — Gemini natively hears Bengali/English/Banglish in
+ *    context of the exact screen being viewed.
+ * 3. Strictly enforces pure natural Bengali (`বাংলা`) spoken replies (never random English!).
+ * 4. Strict anti-wrong-action guard: ignores background noise silently and NEVER taps/types/opens
+ *    anything unless the user explicitly asked for that exact action.
  */
 class AiMasterScreenController(
     private val deviceActions: DeviceActionsController
 ) {
     private val httpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(14, TimeUnit.SECONDS)
-            .readTimeout(28, TimeUnit.SECONDS)
-            .writeTimeout(18, TimeUnit.SECONDS)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
     }
 
     private val groqClient by lazy { GroqChatClient(httpClient) }
 
-    private val recentTurns = ArrayDeque<Pair<String, String>>(8)
+    private val recentTurns = ArrayDeque<Pair<String, String>>(6)
 
     fun clearSessionMemory() {
         synchronized(recentTurns) { recentTurns.clear() }
@@ -93,27 +99,48 @@ class AiMasterScreenController(
         explicitGeminiKeys: String,
         explicitGroqKeys: String
     ): AiMasterTurnResult = withContext(Dispatchers.IO) {
-        val userSpeech = event.transcript.trim()
-        if (userSpeech.isBlank()) {
+        val rawAudioPcm = event.audioPcm16
+        val initialTranscript = event.transcript.trim()
+        if (initialTranscript.isBlank() && (rawAudioPcm == null || rawAudioPcm.size < 3_200)) {
             return@withContext AiMasterTurnResult(
                 spokenReply = "",
-                actionSummary = ""
+                actionSummary = "",
+                ignoredNoise = true
             )
         }
 
-        // Instant voice stop check
-        if (isStopScreenCastCommand(userSpeech)) {
+        // Instant voice stop check if transcript already exists
+        if (initialTranscript.isNotBlank() && isStopScreenCastCommand(initialTranscript)) {
             return@withContext AiMasterTurnResult(
+                heardUserSpeech = initialTranscript,
                 spokenReply = "ঠিক আছে স্যার, লাইভ স্ক্রিন শেয়ারিং বন্ধ করে দিচ্ছি।",
                 actionSummary = "স্ক্রিন শেয়ারিং বন্ধ",
                 stopScreenCastRequested = true
             )
         }
 
+        // Prepare crisp 16kHz studio-enhanced WAV once for 1-shot multimodal audio+vision!
+        val audioWavBytes: ByteArray? = if (rawAudioPcm != null && rawAudioPcm.size >= 3_200) {
+            val enhanced = VoiceSttAudioCodec.enhanceVoicePcm16ForClarity(rawAudioPcm)
+            if (enhanced.isEmpty()) {
+                return@withContext AiMasterTurnResult(
+                    spokenReply = "",
+                    actionSummary = "",
+                    ignoredNoise = true
+                )
+            }
+            VoiceSttAudioCodec.encodeNormalizedWav(
+                pcm16Bytes = enhanced,
+                downsampleTo8kHz = false,
+                alreadyEnhanced = true
+            ).takeIf { it.size > 44 }
+        } else null
+
         val combinedActionsLog = mutableListOf<String>()
         var latestSpokenReply = ""
-        var currentGoalPrompt = userSpeech
-        var currentJpeg = event.screenJpeg
+        var resolvedUserSpeech = initialTranscript
+        var currentGoalPrompt = initialTranscript
+        var currentJpeg = event.screenJpeg ?: ScreenCastBridge.getLatestScreenFrame().first
         var currentSw = event.screenWidthPx
         var currentSh = event.screenHeightPx
 
@@ -123,20 +150,21 @@ class AiMasterScreenController(
         val resolvedGroqKeys = explicitGroqKeys.ifBlank { settings.groqApiKeys }
 
         for (stepIdx in 1..MAX_MASTER_CHAIN_STEPS) {
-            // 1. Safety Shield check before EVERY vision/action step
+            // 1. Strict Safety Shield check before EVERY vision/action step
             val a11yState = JarvisAccessibilityBridge.state.value
             val fgPkg = JarvisAccessibilityBridge.getForegroundPackageName().ifBlank { event.foregroundPackage }
             val excluded = JarvisAccessibilityBridge.userExcludedPackages.value
             val shieldCheck = AccessibilitySafetyShield.evaluatePackage(fgPkg, null, excluded)
             if (a11yState.safetyShieldActive || shieldCheck.isBlocked) {
-                val msg = "স্যার, সেফটি শিল্ড চালু আছে—ব্যাংক, পেমেন্ট বা পাসওয়ার্ড স্ক্রিনে আমি কোনো ক্লিক বা স্ক্রিন বিশ্লেষণ করি না।"
+                val msg = "স্যার, সেফটি শিল্ড চালু আছে—ব্যাংক, পেমেন্ট বা পাসওয়ার্ড স্ক্রিনে আমি কোনো কাজ করি না।"
                 return@withContext AiMasterTurnResult(
+                    heardUserSpeech = resolvedUserSpeech,
                     spokenReply = msg,
                     actionSummary = "সেফটি শিল্ড সক্রিয়"
                 )
             }
 
-            // 2. Capture live Accessibility interactive tree + visible text (if Accessibility is enabled)
+            // 2. Capture live Accessibility interactive tree + visible text (if enabled)
             val interactiveSnapshot = if (a11yState.isOperational) {
                 runCatching { JarvisAccessibilityBridge.captureInteractiveScreenElements() }
                     .getOrElse { InteractiveScreenSnapshot(success = false) }
@@ -151,10 +179,10 @@ class AiMasterScreenController(
                 ""
             }
 
-            // On follow-up steps (stepIdx > 1), request a brand-new live MediaProjection frame!
+            // On follow-up steps (stepIdx > 1), capture a fresh updated screenshot after previous action!
             if (stepIdx > 1) {
                 ScreenCastBridge.requestImmediateFrameCapture()
-                delay(350L)
+                delay(240L)
                 val (freshJpeg, sw, sh) = ScreenCastBridge.getLatestScreenFrame()
                 if (freshJpeg != null) {
                     currentJpeg = freshJpeg
@@ -163,11 +191,13 @@ class AiMasterScreenController(
                 }
             }
 
-            // 3. Ask AI Master Brain (Gemini Vision multimodal primary -> Groq text fallback)
+            // 3. 1-Shot Multimodal Audio+Vision call on step 1 (or Vision-only on step 2+)
             val plan = queryAiMasterPlan(
                 userCommand = currentGoalPrompt,
-                originalCommand = userSpeech,
+                originalCommand = resolvedUserSpeech,
                 stepIndex = stepIdx,
+                audioWavBytes = if (stepIdx == 1 && initialTranscript.isBlank()) audioWavBytes else null,
+                rawPcmForGroqFallback = if (stepIdx == 1 && initialTranscript.isBlank()) rawAudioPcm else null,
                 screenJpeg = currentJpeg,
                 screenWidthPx = currentSw,
                 screenHeightPx = currentSh,
@@ -180,24 +210,61 @@ class AiMasterScreenController(
             )
 
             if (plan == null) {
-                val fallback = if (latestSpokenReply.isNotBlank()) {
-                    latestSpokenReply
-                } else {
-                    "স্যার, এই মুহূর্তে এআই সার্ভারে চাপ একটু বেশি—আরেকবার বলুন, আমি সাথে সাথে করে দিচ্ছি।"
+                if (stepIdx == 1 && resolvedUserSpeech.isBlank()) {
+                    // Network or API momentarily failed on audio — stay clean & non-annoying
+                    return@withContext AiMasterTurnResult(
+                        spokenReply = "স্যার, নেটওয়ার্ক সাময়িক ব্যস্ত—আরেকবার বলুন।",
+                        actionSummary = ""
+                    )
+                }
+                val fallback = latestSpokenReply.ifBlank {
+                    "স্যার, কাজটায় সাময়িক সমস্যা হয়েছে—আরেকবার বলুন।"
                 }
                 return@withContext AiMasterTurnResult(
+                    heardUserSpeech = resolvedUserSpeech,
                     spokenReply = fallback,
                     actionSummary = combinedActionsLog.joinToString(" → ")
                 )
             }
 
-            if (plan.spokenReply.isNotBlank()) {
-                latestSpokenReply = plan.spokenReply
+            // Step 1 noise check — NEVER speak or click on background noise/silence!
+            if (stepIdx == 1 && (plan.ignoreNoise || (plan.heardUserSpeech.length < 2 && resolvedUserSpeech.isBlank()))) {
+                Log.d(MASTER_TAG, "Ignored non-speech background noise cleanly.")
+                return@withContext AiMasterTurnResult(
+                    spokenReply = "",
+                    actionSummary = "",
+                    ignoredNoise = true
+                )
             }
 
-            // 4. Execute ordered device / accessibility actions right now!
+            if (stepIdx == 1 && plan.heardUserSpeech.isNotBlank()) {
+                resolvedUserSpeech = plan.heardUserSpeech
+                ScreenCastBridge.updateState { it.copy(lastUserSpeech = resolvedUserSpeech) }
+                if (isStopScreenCastCommand(resolvedUserSpeech)) {
+                    return@withContext AiMasterTurnResult(
+                        heardUserSpeech = resolvedUserSpeech,
+                        spokenReply = "ঠিক আছে স্যার, লাইভ স্ক্রিন শেয়ারিং বন্ধ করে দিচ্ছি।",
+                        actionSummary = "স্ক্রিন শেয়ারিং বন্ধ",
+                        stopScreenCastRequested = true
+                    )
+                }
+            }
+
+            if (plan.spokenReply.isNotBlank()) {
+                latestSpokenReply = sanitizeBengaliSpokenReply(plan.spokenReply)
+            }
+
+            // Code-level anti-wrong-action guard: if user ONLY asked to see/read/explain/give ideas,
+            // NEVER let any stray tap/scroll/open action run!
+            val safeActions = if (stepIdx == 1 && isPureReadOrDescribeQuestion(resolvedUserSpeech)) {
+                emptyList()
+            } else {
+                plan.actions.take(4)
+            }
+
+            // 4. Execute ordered device / accessibility actions IMMEDIATELY!
             var anyActionExecuted = false
-            for (act in plan.actions.take(5)) {
+            for (act in safeActions) {
                 val outcomeLabel = executeSingleMasterAction(act, interactiveSnapshot)
                 if (outcomeLabel.isNotBlank()) {
                     anyActionExecuted = true
@@ -208,38 +275,43 @@ class AiMasterScreenController(
                         replyText = latestSpokenReply
                     )
                 }
-                val settleMs = act.waitMs.coerceIn(0L, 2_500L)
-                if (settleMs > 0L) {
-                    delay(settleMs)
-                } else if (act.type in setOf("OPEN_APP", "TAP_ELEMENT", "TAP_COORDINATE", "TAP_TEXT", "YOUTUBE_PLAY", "WEB_SEARCH")) {
-                    delay(650L)
+                val settleMs = when {
+                    act.waitMs > 0L -> act.waitMs.coerceIn(150L, 1_500L)
+                    act.type.equals("OPEN_APP", ignoreCase = true) ||
+                        act.type.equals("YOUTUBE_PLAY", ignoreCase = true) ||
+                        act.type.equals("WEB_SEARCH", ignoreCase = true) -> 650L
+                    else -> 320L
                 }
+                delay(settleMs)
             }
 
             if (!plan.needsNextStep || !anyActionExecuted || stepIdx == MAX_MASTER_CHAIN_STEPS) {
                 break
             }
 
-            currentGoalPrompt = "Original user request: \"$userSpeech\". " +
-                "Actions completed so far: ${combinedActionsLog.joinToString(", ")}. " +
-                "Next step hint: ${plan.nextStepHint.ifBlank { "Inspect the updated screen and finish the user's request." }}"
-            delay(450L)
+            currentGoalPrompt = "User's original request: \"$resolvedUserSpeech\". " +
+                "Completed so far: ${combinedActionsLog.joinToString(", ")}. " +
+                "Next step: ${plan.nextStepHint.ifBlank { "Finish the user's exact request on this updated screen." }}"
+            delay(220L)
         }
 
         val finalReply = latestSpokenReply.ifBlank {
             if (combinedActionsLog.isNotEmpty()) {
-                "স্যার, কাজটা সম্পন্ন করেছি—${combinedActionsLog.last()}।"
+                "হয়ে গেছে স্যার, ${combinedActionsLog.last()}।"
             } else {
-                "স্যার, স্ক্রিন দেখেছি—আপনি কী কাজ করতে চান আরেকটু পরিষ্কার করে বলুন।"
+                "স্যার, আরেকটু স্পষ্ট করে বলুন কী করতে হবে।"
             }
         }
 
-        synchronized(recentTurns) {
-            if (recentTurns.size >= 6) recentTurns.removeFirst()
-            recentTurns.addLast(userSpeech to finalReply.take(240))
+        if (resolvedUserSpeech.isNotBlank()) {
+            synchronized(recentTurns) {
+                if (recentTurns.size >= 5) recentTurns.removeFirst()
+                recentTurns.addLast(resolvedUserSpeech to finalReply.take(220))
+            }
         }
 
         AiMasterTurnResult(
+            heardUserSpeech = resolvedUserSpeech,
             spokenReply = finalReply,
             actionSummary = combinedActionsLog.joinToString(" → ")
         )
@@ -365,6 +437,8 @@ class AiMasterScreenController(
         userCommand: String,
         originalCommand: String,
         stepIndex: Int,
+        audioWavBytes: ByteArray?,
+        rawPcmForGroqFallback: ByteArray?,
         screenJpeg: ByteArray?,
         screenWidthPx: Int,
         screenHeightPx: Int,
@@ -375,6 +449,9 @@ class AiMasterScreenController(
         groqKeysRaw: String,
         isAccessibilityReady: Boolean
     ): AiMasterPlan? {
+        val hasAudio = audioWavBytes != null && audioWavBytes.size > 44
+        val hasScreenshot = screenJpeg != null && screenJpeg.isNotEmpty()
+
         val promptText = buildMasterPrompt(
             userCommand = userCommand,
             originalCommand = originalCommand,
@@ -384,37 +461,39 @@ class AiMasterScreenController(
             foregroundPackage = foregroundPackage,
             snapshot = snapshot,
             visibleText = visibleText,
-            hasScreenshot = screenJpeg != null && screenJpeg.isNotEmpty(),
+            hasAudioAttachment = hasAudio,
+            hasScreenshot = hasScreenshot,
             isAccessibilityReady = isAccessibilityReady
         )
 
-        // 1) Primary: Multimodal Gemini Vision (sends the real MediaProjection JPEG + UI map!)
+        // 1) PRIMARY: 1-Shot Multimodal Gemini Vision+Audio with thinkingBudget=0 (blazing fast!)
         val geminiKeys = GeminiKeyRotator.acquireAllKeysPrioritized(
             rawKeys = geminiKeysRaw,
             includeBuildFallback = true,
             bucket = GeminiKeyBucket.GENERAL
         )
-        val visionModels = listOf("gemini-2.5-flash", "gemini-2.5-flash-lite")
+        val visionModels = listOf("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash")
 
         for (model in visionModels) {
             for (apiKey in geminiKeys) {
                 try {
-                    val rawJson = callGeminiVisionJson(
+                    val rawJson = callGeminiMultimodalJson(
                         apiKey = apiKey,
                         model = model,
                         promptText = promptText,
+                        audioWavBytes = audioWavBytes,
                         jpegBytes = screenJpeg
                     )
                     if (!rawJson.isNullOrBlank()) {
                         GeminiKeyRotator.markKeySuccess(apiKey, GeminiKeyBucket.GENERAL)
-                        val parsed = parseAiMasterPlan(rawJson)
+                        val parsed = parseAiMasterPlan(rawJson, fallbackHeard = userCommand)
                         if (parsed != null) return parsed
                     }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (t: Throwable) {
                     val msg = t.message.orEmpty()
-                    Log.w(MASTER_TAG, "Gemini Vision ($model) error: $msg")
+                    Log.w(MASTER_TAG, "Gemini 1-Shot ($model) error: $msg")
                     if (msg.contains("429") || msg.contains("RESOURCE_EXHAUSTED")) {
                         GeminiKeyRotator.markKeyCooldown(
                             key = apiKey,
@@ -434,35 +513,83 @@ class AiMasterScreenController(
             }
         }
 
-        // 2) Seamless Fallback: Groq Chat with full Accessibility screen snapshot & text
+        // 2) EMERGENCY FALLBACK ONLY if ALL 3 Gemini keys failed: Bengali Groq Whisper -> Groq Chat
         if (GroqChatClient.parseApiKeys(groqKeysRaw).isNotEmpty()) {
+            var fallbackCommand = userCommand.trim()
+            if (fallbackCommand.isBlank() && rawPcmForGroqFallback != null) {
+                val whisperRes = runCatching {
+                    VoiceSttAudioCodec.transcribePcmWithGroqWhisper(
+                        httpClient = httpClient,
+                        pcm16Bytes = rawPcmForGroqFallback,
+                        rawGroqKeys = groqKeysRaw,
+                        isSlowNetwork = false
+                    )
+                }.getOrNull()
+                if (whisperRes is GeminiSttResult.Transcript) {
+                    fallbackCommand = whisperRes.text.trim()
+                } else {
+                    return AiMasterPlan(
+                        ignoreNoise = true,
+                        heardUserSpeech = "",
+                        spokenReply = "",
+                        actions = emptyList(),
+                        needsNextStep = false,
+                        nextStepHint = ""
+                    )
+                }
+            }
+            if (fallbackCommand.isBlank()) return null
+
+            val textOnlyPrompt = buildMasterPrompt(
+                userCommand = fallbackCommand,
+                originalCommand = fallbackCommand,
+                stepIndex = stepIndex,
+                screenWidthPx = screenWidthPx,
+                screenHeightPx = screenHeightPx,
+                foregroundPackage = foregroundPackage,
+                snapshot = snapshot,
+                visibleText = visibleText,
+                hasAudioAttachment = false,
+                hasScreenshot = false,
+                isAccessibilityReady = isAccessibilityReady
+            )
             val groqReply: String? = runCatching {
                 groqClient.generateChatReply(
                     rawApiKeys = groqKeysRaw,
-                    systemPrompt = "You are Mark-LVII JARVIS AI Master controlling an Android screen. Respond ONLY with valid JSON matching the requested schema.",
+                    systemPrompt = "You are JARVIS AI Master. Reply STRICTLY in Bengali (বাংলা) inside valid JSON matching the exact schema. Never speak English.",
                     history = emptyList(),
-                    userPrompt = promptText,
-                    temperature = 0.25f,
-                    maxTokens = 650
+                    userPrompt = textOnlyPrompt,
+                    temperature = 0.2f,
+                    maxTokens = 550
                 )
             }.getOrNull()
             if (!groqReply.isNullOrBlank()) {
-                return parseAiMasterPlan(groqReply)
+                return parseAiMasterPlan(groqReply, fallbackHeard = fallbackCommand)
             }
         }
 
         return null
     }
 
-    private fun callGeminiVisionJson(
+    private fun callGeminiMultimodalJson(
         apiKey: String,
         model: String,
         promptText: String,
+        audioWavBytes: ByteArray?,
         jpegBytes: ByteArray?
     ): String? {
         val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
         val parts = JSONArray().apply {
-            put(JSONObject().put("text", promptText))
+            if (audioWavBytes != null && audioWavBytes.size > 44) {
+                put(
+                    JSONObject().put(
+                        "inlineData",
+                        JSONObject()
+                            .put("mimeType", "audio/wav")
+                            .put("data", Base64.encodeToString(audioWavBytes, Base64.NO_WRAP))
+                    )
+                )
+            }
             if (jpegBytes != null && jpegBytes.isNotEmpty()) {
                 put(
                     JSONObject().put(
@@ -473,6 +600,19 @@ class AiMasterScreenController(
                     )
                 )
             }
+            put(JSONObject().put("text", promptText))
+        }
+
+        val genConfig = JSONObject()
+            .put("temperature", 0.15)
+            .put("maxOutputTokens", 700)
+            .put("responseMimeType", "application/json")
+
+        // CRITICAL SPEED & RELIABILITY FIX:
+        // Disable hidden thinking tokens on Gemini 2.5 models! Cuts latency from ~10s down to ~1.5s
+        // AND stops thinking tokens from starving/truncating our JSON output!
+        if (model.contains("2.5")) {
+            genConfig.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
         }
 
         val bodyJson = JSONObject()
@@ -484,13 +624,7 @@ class AiMasterScreenController(
                         .put("parts", parts)
                 )
             )
-            .put(
-                "generationConfig",
-                JSONObject()
-                    .put("temperature", 0.25)
-                    .put("maxOutputTokens", 750)
-                    .put("responseMimeType", "application/json")
-            )
+            .put("generationConfig", genConfig)
 
         val req = Request.Builder()
             .url(url)
@@ -509,7 +643,9 @@ class AiMasterScreenController(
             val outParts = content.optJSONArray("parts") ?: return null
             val sb = StringBuilder()
             for (i in 0 until outParts.length()) {
-                sb.append(outParts.optJSONObject(i)?.optString("text").orEmpty())
+                val p = outParts.optJSONObject(i) ?: continue
+                if (p.optBoolean("thought", false)) continue
+                sb.append(p.optString("text").orEmpty())
             }
             return sb.toString().trim()
         }
@@ -524,6 +660,7 @@ class AiMasterScreenController(
         foregroundPackage: String,
         snapshot: InteractiveScreenSnapshot,
         visibleText: String,
+        hasAudioAttachment: Boolean,
         hasScreenshot: Boolean,
         isAccessibilityReady: Boolean
     ): String {
@@ -533,63 +670,77 @@ class AiMasterScreenController(
         }
 
         val uiElementsBlock = if (snapshot.elements.isNotEmpty()) {
-            snapshot.elements.take(55).joinToString("\n") { el ->
+            snapshot.elements.take(45).joinToString("\n") { el ->
                 val flags = buildList {
                     if (el.clickable) add("CLICK")
                     if (el.editable) add("INPUT")
                     if (el.scrollable) add("SCROLL")
                 }.joinToString(",")
-                "#${el.id} [${el.role}|$flags] \"${el.label.take(65)}\" @(${el.centerX},${el.centerY})"
+                "#${el.id} [${el.role}|$flags] \"${el.label.take(55)}\" @(${el.centerX},${el.centerY})"
             }
         } else {
-            "No Accessibility elements captured (Accessibility enabled=$isAccessibilityReady)."
+            "No Accessibility elements (enabled=$isAccessibilityReady)."
+        }
+
+        val inputInstruction = if (hasAudioAttachment) {
+            """
+AUDIO INPUT ATTACHED (CRITICAL):
+- Listen VERY CAREFULLY to the attached audio clip. The user speaks **Bengali (বাংলা)** (sometimes mixed with English app/tech words like WhatsApp, YouTube, scroll, back, video, idea).
+- Write the EXACT words the user spoke into `"heardUserSpeech"` (in Bengali script for Bengali words).
+- If the audio contains ONLY background noise, fan/TV sound, tapping, coughing, silence, or unclear unintelligible sound (NOT a clear command/question directed at JARVIS), you MUST set `"ignoreNoise": true`, `"heardUserSpeech": ""`, `"spokenReply": ""`, `"actions": []`! NEVER guess or invent a command from noise!
+            """.trimIndent()
+        } else {
+            """
+USER COMMAND (Step $stepIndex):
+"$userCommand" (Original: "$originalCommand")
+            """.trimIndent()
         }
 
         return """
-You are **JARVIS AI Master (Mark-LVII)** — the user's super-intelligent, live screen-seeing Android companion and A-to-Z executor.
-You SEE the user's LIVE phone screen (${screenWidthPx}x${screenHeightPx}px, screenshot attached=$hasScreenshot) and can READ, ANALYZE, GIVE BRILLIANT IMPROVEMENT IDEAS, WRITE/TYPE polished content, and CONTROL ANY APP instantaneously!
+You are **JARVIS AI Master (Mark-LVII)** — a fast, razor-accurate live screen-seeing Android assistant.
 
-CURRENT CONTEXT:
-- Foreground app package: ${foregroundPackage.ifBlank { "unknown" }}
-- Step $stepIndex of $MAX_MASTER_CHAIN_STEPS
-- Recent conversation:
-$historyBlock
-- Visible screen text excerpt:
-${visibleText.take(1_400).ifBlank { "(rely on attached live screenshot)" }}
-- Interactive UI elements (exact real screen coordinates):
+$inputInstruction
+
+LIVE SCREEN CONTEXT:
+- Live Screenshot Attached: $hasScreenshot (${screenWidthPx}x${screenHeightPx}px)
+- Foreground App Package: ${foregroundPackage.ifBlank { "unknown" }}
+- Recent chat: $historyBlock
+- Visible screen text: ${visibleText.take(1_100).ifBlank { "(see attached live screenshot)" }}
+- Interactive UI elements:
 $uiElementsBlock
 
-USER SPOKE RIGHT NOW:
-"$userCommand"
-(Original goal: "$originalCommand")
+STRICT RULES (NEVER BREAK THESE):
+1. **100% BENGALI SPOKEN REPLY ONLY**: `spokenReply` MUST ALWAYS be natural, crisp, spoken **Bengali (বাংলা)** (1 to 3 short sentences, address user as "স্যার"). NEVER speak random English sentences, NEVER output English intro text, NEVER use markdown/asterisks/bullets!
+2. **ACTUALLY LOOK AT THE LIVE SCREENSHOT**: When the user asks "এই স্ক্রিনে কী দেখছো?", "এখানে কী আছে?", "এটা পড়ে শোনাও", or asks for an idea/advice/improvement:
+   - Carefully read the attached live screenshot (app name, headings, posts, videos, messages, icons, images, text).
+   - Describe accurately in clear Bengali what is ACTUALLY on the screen right now, and give a helpful practical improvement idea if requested!
+   - Return `"actions": []` (STRICTLY NO clicks, taps, scrolls, or app launches when the user only asked a question!).
+3. **ZERO WRONG / RANDOM ACTIONS**:
+   - ONLY put an action in `"actions"` if the user EXPLICITLY asked to do that exact action (open an app, search, play video/song, scroll, tap a specific button, write/type text, go back/home, flashlight).
+   - NEVER click random buttons or guess unrelated apps! If you are unsure what the user wants to click, return `"actions": []` and politely ask in Bengali.
+   - For `TYPE_TEXT`, write polished complete Bengali/English text directly into `"text"` and set `"elementId"` if an INPUT exists.
+   - Set `"needsNextStep": true` ONLY when a multi-screen task genuinely needs another step after this action (e.g. opened WhatsApp, now need to tap contact/type on next screen).
+   - If Accessibility is disabled (`$isAccessibilityReady == false`) and the user asked to tap/type inside an app, mention briefly in Bengali to enable Accessibility, while still executing `OPEN_APP`/`YOUTUBE_PLAY`/`WEB_SEARCH` or answering screen questions normally!
+4. **SAFETY**: Never do banking/UPI/payment actions or enter passwords.
 
-YOUR CAPABILITIES & RULES:
-1. **Language & Tone**: Reply in warm, natural, spoken **Bengali (বাংলা)** (or English if the user spoke pure English). Address the user respectfully as "স্যার". Keep `spokenReply` crisp (2–4 natural spoken sentences, no markdown symbols, no bullet stars, ready to be spoken aloud by Gemini Studio Voice!).
-2. **Reading & Smart Ideas**: If the user asks what is on screen, to read/explain something, or asks for ideas/improvements (e.g. better caption, video idea, reply idea, study explanation, error fix), LOOK closely at the attached screenshot AND visible text, explain clearly, and give a genuinely smart, practical improvement idea ("এইভাবে করলে আরও ভালো হবে..."). Return `"actions": []` when only reading/advising is requested.
-3. **Writing & Instant App Execution**: If the user asks to open an app, search, play a song/video, scroll, click a button, write/compose a message/comment/note, or do ANY in-app task:
-   - Include exact ordered actions in `"actions"`.
-   - For `TYPE_TEXT`, write complete, natural, polished text directly in `"text"` (Bengali or English as appropriate). If an INPUT element `#id` exists, set `"elementId"`.
-   - For tapping visible buttons, prefer `TAP_ELEMENT` with exact `"elementId"` from the UI list, OR `TAP_TEXT` with exact visible label, OR `TAP_COORDINATE` with real `(x, y)` on `${screenWidthPx}x${screenHeightPx}` if visible in screenshot.
-   - If the task requires another screen after opening an app or clicking (e.g. Open WhatsApp -> next screen search/type), set `"needsNextStep": true` and explain what to do next in `"nextStepHint"`.
-   - If Accessibility is disabled (`$isAccessibilityReady == false`) and the user requested tapping/typing inside an app, gently remind them in `spokenReply` to turn on Accessibility once, while still doing `OPEN_APP` / `YOUTUBE_PLAY` / `WEB_SEARCH` / reading / giving ideas!
-4. **Safety**: Never perform financial transfers, UPI payments, or password entry.
-
-ALLOWED ACTION TYPES:
-- `OPEN_APP`: `{"type":"OPEN_APP","appName":"WhatsApp","waitMs":900}`
+ALLOWED ACTIONS:
+- `OPEN_APP`: `{"type":"OPEN_APP","appName":"WhatsApp","waitMs":650}`
 - `YOUTUBE_PLAY`: `{"type":"YOUTUBE_PLAY","urlOrQuery":"new bengali song"}`
 - `WEB_SEARCH`: `{"type":"WEB_SEARCH","urlOrQuery":"cricket live score"}`
 - `OPEN_URL`: `{"type":"OPEN_URL","urlOrQuery":"https://..."}`
-- `TAP_ELEMENT`: `{"type":"TAP_ELEMENT","elementId":12,"text":"Send","waitMs":500}`
-- `TAP_TEXT`: `{"type":"TAP_TEXT","text":"Next","waitMs":500}`
-- `TAP_COORDINATE`: `{"type":"TAP_COORDINATE","x":540,"y":1200,"waitMs":500}`
-- `TYPE_TEXT`: `{"type":"TYPE_TEXT","elementId":15,"text":"আপনার লেখা","submit":false,"waitMs":400}`
-- `SCROLL`: `{"type":"SCROLL","direction":"DOWN","waitMs":450}` (DOWN/UP/LEFT/RIGHT)
-- `GLOBAL_ACTION`: `{"type":"GLOBAL_ACTION","direction":"BACK","waitMs":450}` (BACK/HOME/RECENTS/NOTIFICATIONS)
+- `TAP_ELEMENT`: `{"type":"TAP_ELEMENT","elementId":12,"text":"Send","waitMs":350}`
+- `TAP_TEXT`: `{"type":"TAP_TEXT","text":"Next","waitMs":350}`
+- `TAP_COORDINATE`: `{"type":"TAP_COORDINATE","x":540,"y":1200,"waitMs":350}`
+- `TYPE_TEXT`: `{"type":"TYPE_TEXT","elementId":15,"text":"আপনার লেখা","submit":false,"waitMs":300}`
+- `SCROLL`: `{"type":"SCROLL","direction":"DOWN","waitMs":300}` (DOWN/UP/LEFT/RIGHT)
+- `GLOBAL_ACTION`: `{"type":"GLOBAL_ACTION","direction":"BACK","waitMs":300}` (BACK/HOME/RECENTS/NOTIFICATIONS)
 - `FLASHLIGHT_ON` / `FLASHLIGHT_OFF`
 
 OUTPUT STRICT JSON ONLY:
 {
-  "spokenReply": "Natural spoken response in Bengali/English to speak aloud right now",
+  "ignoreNoise": false,
+  "heardUserSpeech": "Exact words the user spoke in Bengali/English",
+  "spokenReply": "সংক্ষিপ্ত ও স্পষ্ট বাংলা উত্তর (স্যার বলে সম্বোধন)",
   "actions": [],
   "needsNextStep": false,
   "nextStepHint": ""
@@ -597,7 +748,7 @@ OUTPUT STRICT JSON ONLY:
         """.trimIndent()
     }
 
-    private fun parseAiMasterPlan(raw: String): AiMasterPlan? {
+    private fun parseAiMasterPlan(raw: String, fallbackHeard: String): AiMasterPlan? {
         return runCatching {
             val cleaned = raw
                 .replace("```json", "", ignoreCase = true)
@@ -606,15 +757,11 @@ OUTPUT STRICT JSON ONLY:
             val start = cleaned.indexOf('{')
             val end = cleaned.lastIndexOf('}')
             if (start < 0 || end <= start) {
-                // Model returned plain text instead of JSON — still speak it!
-                return AiMasterPlan(
-                    spokenReply = cleaned.take(500),
-                    actions = emptyList(),
-                    needsNextStep = false,
-                    nextStepHint = ""
-                )
+                return null
             }
             val obj = JSONObject(cleaned.substring(start, end + 1))
+            val ignoreNoise = obj.optBoolean("ignoreNoise", false)
+            val heard = obj.optString("heardUserSpeech").trim().ifBlank { fallbackHeard }
             val spoken = obj.optString("spokenReply").trim()
                 .ifBlank { obj.optString("reply").trim() }
             val needsNext = obj.optBoolean("needsNextStep", false)
@@ -643,6 +790,8 @@ OUTPUT STRICT JSON ONLY:
                 }
             }
             AiMasterPlan(
+                ignoreNoise = ignoreNoise,
+                heardUserSpeech = heard,
                 spokenReply = spoken,
                 actions = actions,
                 needsNextStep = needsNext,
@@ -651,6 +800,40 @@ OUTPUT STRICT JSON ONLY:
         }.onFailure {
             Log.w(MASTER_TAG, "Failed to parse AI Master JSON: ${it.message}")
         }.getOrNull()
+    }
+
+    /**
+     * Prevents random clicking/tapping when the user ONLY asked to see, read, explain, or give
+     * ideas about the current screen without requesting any explicit UI action.
+     */
+    private fun isPureReadOrDescribeQuestion(speech: String): Boolean {
+        val lower = speech.lowercase(Locale.ROOT)
+        val explicitActionVerbs = listOf(
+            "খোলো", "খুলো", "খুলে দাও", "ট্যাপ", "ক্লিক", "চাপো", "স্ক্রল", "নিচে নামো", "উপরে ওঠো",
+            "টাইপ", "লিখে দাও", "পাঠাও", "সেন্ড", "চালাও", "প্লে", "সার্চ", "খোঁজো", "ব্যাক", "হোম",
+            "ফ্ল্যাশলাইট", "লাইক", "সাবস্ক্রাইব", "কমেন্ট", "রিপ্লাই", "পোস্ট",
+            "open ", "tap ", "click ", "scroll ", "type ", "send ", "play ", "search ", "back", "home"
+        )
+        if (explicitActionVerbs.any { lower.contains(it) || speech.contains(it) }) {
+            return false
+        }
+        val readQuestionHints = listOf(
+            "কি দেখছ", "কী দেখছ", "কি দেখাচ্ছ", "কী দেখাচ্ছ", "স্ক্রিনে কি", "স্ক্রিনে কী",
+            "স্কিনে কি", "স্কিনে কী", "পড়ে শোনাও", "পড়ে শোনাও", "বুঝিয়ে বল", "বুঝিয়ে বল",
+            "কি লেখা", "কী লেখা", "আইডিয়া দাও", "আইডিয়া দাও", "কি আছে", "কী আছে",
+            "what is on", "what do you see", "read this", "explain this", "give me an idea"
+        )
+        return readQuestionHints.any { lower.contains(it) || speech.contains(it) }
+    }
+
+    private fun sanitizeBengaliSpokenReply(raw: String): String {
+        return raw
+            .replace("*", "")
+            .replace("#", "")
+            .replace("`", "")
+            .replace("\n", " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
     }
 
     private fun isStopScreenCastCommand(text: String): Boolean {

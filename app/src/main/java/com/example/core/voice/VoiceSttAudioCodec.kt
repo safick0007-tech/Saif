@@ -423,9 +423,10 @@ internal object VoiceSttAudioCodec {
 
         val enhanced = enhanceVoicePcm16ForClarity(pcm16Bytes)
         if (enhanced.isEmpty()) return GeminiSttResult.SilenceOrNoise
+        // Always preserve crisp 16kHz speech bandwidth — 8kHz causes Whisper Bengali hallucinations!
         val wavBytes = encodeNormalizedWav(
             pcm16Bytes = enhanced,
-            downsampleTo8kHz = isSlowNetwork,
+            downsampleTo8kHz = false,
             alreadyEnhanced = true
         )
         if (wavBytes.size <= 44) return GeminiSttResult.SilenceOrNoise
@@ -444,11 +445,12 @@ internal object VoiceSttAudioCodec {
                         wavBytes.toRequestBody("audio/wav".toMediaType())
                     )
                     .addFormDataPart("model", model)
+                    .addFormDataPart("language", "bn")
                     .addFormDataPart("response_format", "json")
                     .addFormDataPart("temperature", "0")
                     .addFormDataPart(
                         "prompt",
-                        "বাংলা বা English Android ভয়েস কমান্ড (হোয়াটসঅ্যাপ, ইউটিউব, গান, খবর, ক্রিকেট, কল, মেসেজ, প্রশ্ন)।"
+                        "বাংলা Android ভয়েস কমান্ড: স্ক্রিনে কী দেখছো, হোয়াটসঅ্যাপ খোলো, ইউটিউব, গান চালাও, মেসেজ লেখো, নিচে স্ক্রল করো, ব্যাক করো, আইডিয়া দাও।"
                     )
                     .build()
 
@@ -473,16 +475,23 @@ internal object VoiceSttAudioCodec {
                             .trim(' ', '"', '\'', '\u200B')
                             .trim()
 
-                        // Filter classic Whisper silence hallucinations
+                        // Filter classic Whisper silence/noise hallucinations
                         val lower = text.lowercase()
                         val isHallucination = text.length < 2 ||
                             lower == "thank you" ||
                             lower == "thank you." ||
+                            lower == "thanks for watching" ||
                             lower == "thanks for watching." ||
+                            lower == "please subscribe" ||
                             lower == "you" ||
                             lower == "bye." ||
+                            lower.contains("subscribe to my channel") ||
+                            lower.contains("mbc news") ||
                             text == "ধন্যবাদ।" ||
-                            text == "সাবস্ক্রাইব করুন।"
+                            text == "ধন্যবাদ" ||
+                            text == "সাবস্ক্রাইব করুন।" ||
+                            text == "সাবস্ক্রাইব করুন" ||
+                            text.contains("বাংলা Android ভয়েস কমান্ড")
                         return if (isHallucination) {
                             GeminiSttResult.SilenceOrNoise
                         } else {

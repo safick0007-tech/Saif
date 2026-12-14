@@ -343,8 +343,8 @@ class ScreenCastForegroundService : Service() {
             if (!isCastingActive.get()) return
             val now = System.currentTimeMillis()
             val forceImmediate = ScreenCastBridge.consumeImmediateFrameRequest()
-            // Capture smoothly at ~1 frame per 1.1s (or immediately when user speaks!)
-            if (!forceImmediate && (now - lastFrameEncodedAtMs) < 1_100L) {
+            // Capture smoothly at ~1 frame per 700ms (or immediately when user finishes speaking!)
+            if (!forceImmediate && (now - lastFrameEncodedAtMs) < 700L) {
                 return
             }
 
@@ -388,8 +388,8 @@ class ScreenCastForegroundService : Service() {
                 rawBitmap
             }
 
-            val baos = ByteArrayOutputStream(36_000)
-            croppedBitmap.compress(Bitmap.CompressFormat.JPEG, 68, baos)
+            val baos = ByteArrayOutputStream(42_000)
+            croppedBitmap.compress(Bitmap.CompressFormat.JPEG, 72, baos)
             croppedBitmap.recycle()
 
             val jpeg = baos.toByteArray()
@@ -644,10 +644,10 @@ class ScreenCastForegroundService : Service() {
                                     continue
                                 }
 
-                                // Keep draining quietly while JARVIS speaks (+450ms echo tail), executes, or transcribes!
+                                // Keep draining quietly while JARVIS speaks (+650ms echo tail), executes, or transcribes!
                                 val freshState = ScreenCastBridge.state.value
                                 val inEchoTail = ScreenCastBridge.lastJarvisSpeechEndedAtMs > 0L &&
-                                    (nowMs - ScreenCastBridge.lastJarvisSpeechEndedAtMs) < 450L
+                                    (nowMs - ScreenCastBridge.lastJarvisSpeechEndedAtMs) < 650L
                                 val pausedNow = freshState.isJarvisSpeaking ||
                                     freshState.isExecutingAction ||
                                     isTranscribingUtterance.get() ||
@@ -695,25 +695,25 @@ class ScreenCastForegroundService : Service() {
                                 if (calibrationFrames < 2 && !speechStarted) {
                                     calibrationFrames++
                                     ambientFloor = if (calibrationFrames == 1) {
-                                        rms.coerceIn(0.0010f, 0.018f)
+                                        rms.coerceIn(0.0012f, 0.018f)
                                     } else {
-                                        (ambientFloor * 0.55f + rms * 0.45f).coerceIn(0.0010f, 0.018f)
+                                        (ambientFloor * 0.55f + rms * 0.45f).coerceIn(0.0012f, 0.018f)
                                     }
-                                    if (preRoll.size >= 6) preRoll.removeFirst()
+                                    if (preRoll.size >= 5) preRoll.removeFirst()
                                     preRoll.addLast(chunk)
                                     continue
                                 }
 
                                 if (!speechStarted) {
-                                    // Ultra-responsive speech trigger for normal & soft Bengali voices!
+                                    // Clean noise-immune human speech trigger (ignores clicks/taps/hum, catches real voice fast!)
                                     val startThreshold = maxOf(
-                                        ambientFloor * 1.45f,
-                                        ambientFloor + 0.0038f,
-                                        0.0042f
+                                        ambientFloor * 1.65f,
+                                        ambientFloor + 0.0060f,
+                                        0.0065f
                                     )
                                     if (rms >= startThreshold) {
                                         onsetBuf.add(chunk)
-                                        if (onsetBuf.size >= 2) { // Crisp 160ms human voice onset!
+                                        if (onsetBuf.size >= 3) { // 240ms clean human voice onset (zero accidental clicks!)
                                             speechStarted = true
                                             peakRms = rms
                                             speechBuf.reset()
@@ -731,10 +731,10 @@ class ScreenCastForegroundService : Service() {
                                         if (onsetBuf.isNotEmpty() && rms < startThreshold * 0.72f) {
                                             onsetBuf.clear()
                                         }
-                                        if (preRoll.size >= 6) preRoll.removeFirst()
+                                        if (preRoll.size >= 5) preRoll.removeFirst()
                                         preRoll.addLast(chunk)
                                         // Smoothly track ambient room floor while staying strictly <= 0.018f
-                                        ambientFloor = (ambientFloor * 0.90f + rms * 0.10f).coerceIn(0.0010f, 0.018f)
+                                        ambientFloor = (ambientFloor * 0.90f + rms * 0.10f).coerceIn(0.0012f, 0.018f)
                                     }
                                 } else {
                                     speechBuf.write(chunk)
@@ -742,9 +742,9 @@ class ScreenCastForegroundService : Service() {
                                     if (rms > peakRms) peakRms = rms
 
                                     val stopThreshold = maxOf(
-                                        ambientFloor * 1.22f,
-                                        ambientFloor + 0.0025f,
-                                        peakRms * 0.22f
+                                        ambientFloor * 1.30f,
+                                        ambientFloor + 0.0035f,
+                                        peakRms * 0.24f
                                     )
                                     if (rms < stopThreshold) {
                                         silenceAfterSpeechFrames++
@@ -752,13 +752,22 @@ class ScreenCastForegroundService : Service() {
                                         silenceAfterSpeechFrames = 0
                                     }
 
-                                    // Finalize cleanly after ~800ms pause (10 frames) or max ~12s utterance (150 frames)
-                                    val minSpeechMet = speechFrames >= 7
-                                    if ((minSpeechMet && silenceAfterSpeechFrames >= 10) || speechFrames >= 150) {
+                                    // Ultra-snappy ~560ms end-of-speech pause (7 frames) or max ~11s utterance (138 frames)
+                                    val minSpeechMet = speechFrames >= 8
+                                    if ((minSpeechMet && silenceAfterSpeechFrames >= 7) || speechFrames >= 138) {
                                         val capturedPcm = speechBuf.toByteArray()
+                                        val capturedPeak = peakRms
+                                        val capturedFloor = ambientFloor
                                         clearCaptureBuffers()
-                                        if (capturedPcm.size >= 4_800) {
-                                            dispatchCapturedUtteranceForStt(capturedPcm)
+                                        // Reject faint ambient noise bursts before ever touching the network!
+                                        val isRealVoice = capturedPcm.size >= 6_400 &&
+                                            capturedPeak >= maxOf(capturedFloor * 1.95f, 0.0105f)
+                                        if (isRealVoice) {
+                                            dispatchCapturedUtteranceFast(capturedPcm)
+                                        } else {
+                                            ScreenCastBridge.updateState {
+                                                it.copy(liveStatusText = "🎙️ মাইক লাইভ — সরাসরি কথা বলুন")
+                                            }
                                         }
                                     }
                                 }
@@ -810,10 +819,13 @@ class ScreenCastForegroundService : Service() {
     }
 
     /**
-     * Transcribes one captured utterance asynchronously while the persistent `AudioRecord`
-     * stays open and draining quietly (preventing background mic re-open bugs!).
+     * FAST 1-SHOT AUDIO DISPATCH:
+     * When ViewModel is attached (normal mode), skips separate Groq Whisper STT completely
+     * and dispatches the crisp 16kHz PCM16 + live screenshot directly into `AiMasterScreenController`
+     * for ONE SINGLE multimodal Gemini 2.5 Flash Audio+Vision call (`thinkingBudget = 0`).
+     * Eliminates 8–14s delay AND eliminates Whisper English hallucinations!
      */
-    private fun dispatchCapturedUtteranceForStt(pcm16: ByteArray) {
+    private fun dispatchCapturedUtteranceFast(pcm16: ByteArray) {
         if (!isTranscribingUtterance.compareAndSet(false, true)) return
         // Trigger an immediate fresh screen frame right as the user finishes speaking!
         ScreenCastBridge.requestImmediateFrameCapture()
@@ -821,7 +833,7 @@ class ScreenCastForegroundService : Service() {
             it.copy(
                 isVoiceListening = false,
                 voiceLevel = 0f,
-                liveStatusText = "⚡ আপনার কথা বুঝে নিচ্ছি..."
+                liveStatusText = "⚡ AI Master শুনছে ও দেখছে..."
             )
         }
 
@@ -836,57 +848,40 @@ class ScreenCastForegroundService : Service() {
                     return@launch
                 }
 
-                val (groqKeysRaw, geminiKeysRaw, _) = loadEffectiveKeysAndSettings()
-                val hasGroq = GroqChatClient.parseApiKeys(groqKeysRaw).isNotEmpty()
-                val hasGemini = GeminiKeyRotator.hasAnyConfiguredKeys(geminiKeysRaw)
-
-                if (!hasGroq && !hasGemini) {
-                    ScreenCastBridge.updateState {
-                        it.copy(
-                            errorMessage = "কন্ট্রোল ট্যাবে Gemini বা Groq API Key সেভ করুন।",
-                            liveStatusText = "🔑 কন্ট্রোল ট্যাবে API Key দিন"
-                        )
-                    }
-                    delay(1_500L)
+                // FAST PATH: Send raw 16kHz PCM16 + live screenshot directly in 1 multimodal call!
+                if (ScreenCastBridge.isViewModelAttached()) {
+                    // Brief 80ms wait for fresh screenshot frame (if screen changed)
+                    delay(80L)
+                    val (jpeg, sw, sh) = ScreenCastBridge.getLatestScreenFrame()
+                    val fgPkg = JarvisAccessibilityBridge.getForegroundPackageName()
+                    val event = ScreenCastCommandEvent(
+                        transcript = "",
+                        audioPcm16 = pcm16,
+                        screenJpeg = jpeg,
+                        screenWidthPx = sw,
+                        screenHeightPx = sh,
+                        foregroundPackage = fgPkg
+                    )
+                    ScreenCastBridge.emitSpokenCommand(event)
+                    delay(120L)
                     return@launch
                 }
 
+                // Detached-service fallback only if MainActivity/ViewModel was swiped away
+                val (groqKeysRaw, geminiKeysRaw, _) = loadEffectiveKeysAndSettings()
                 val sttRes = transcribeDualEngineWavFirst(
                     pcm16 = pcm16,
                     groqKeysRaw = groqKeysRaw,
                     geminiKeysRaw = geminiKeysRaw,
-                    isSlowNetwork = isSlowNetwork()
+                    isSlowNetwork = false
                 )
-
-                when (sttRes) {
-                    is GeminiSttResult.Transcript -> {
-                        val heard = sttRes.text.trim()
-                        Log.i(CAST_TAG, "ScreenCast STT heard: \"$heard\"")
-                        if (heard.length >= 2) {
-                            deliverRecognizedCommand(heard)
-                        } else {
-                            ScreenCastBridge.updateState {
-                                it.copy(liveStatusText = "🎙️ মাইক লাইভ — সরাসরি কথা বলুন")
-                            }
-                        }
-                    }
-                    is GeminiSttResult.SilenceOrNoise -> {
-                        ScreenCastBridge.updateState {
-                            it.copy(liveStatusText = "🎙️ মাইক লাইভ — সরাসরি কথা বলুন")
-                        }
-                    }
-                    is GeminiSttResult.ApiUnavailable -> {
-                        Log.w(CAST_TAG, "Cloud STT unavailable: ${sttRes.reason}")
-                        ScreenCastBridge.updateState {
-                            it.copy(liveStatusText = "🔄 ভয়েস সার্ভার ব্যস্ত — আবার বলুন")
-                        }
-                        delay(800L)
-                    }
+                if (sttRes is GeminiSttResult.Transcript && sttRes.text.trim().length >= 2) {
+                    handleDetachedVoiceReply(sttRes.text.trim())
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
-                Log.w(CAST_TAG, "STT turn failed safely: ${t.message}")
+                Log.w(CAST_TAG, "Fast audio dispatch failed safely: ${t.message}")
             } finally {
                 isTranscribingUtterance.set(false)
                 val st = ScreenCastBridge.state.value

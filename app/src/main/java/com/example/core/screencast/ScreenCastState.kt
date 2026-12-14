@@ -33,7 +33,8 @@ data class ScreenCastUiState(
 )
 
 data class ScreenCastCommandEvent(
-    val transcript: String,
+    val transcript: String = "",
+    val audioPcm16: ByteArray? = null,
     val screenJpeg: ByteArray?,
     val screenWidthPx: Int,
     val screenHeightPx: Int,
@@ -136,20 +137,29 @@ object ScreenCastBridge {
         latestFrameCapturedAtMs = 0L
     }
 
-    fun getLatestScreenFrame(maxAgeMs: Long = 12_000L): Triple<ByteArray?, Int, Int> {
+    /**
+     * Returns the current live screen JPEG.
+     * NOTE: On Android, VirtualDisplay only pushes frames when screen pixels change, so a static
+     * screen (reading WhatsApp/article/Home) still has the EXACT valid screenshot in `latestFrameJpeg`
+     * even 60+ seconds later! Never expire it while casting & Safety Shield is clear.
+     */
+    fun getLatestScreenFrame(): Triple<ByteArray?, Int, Int> {
+        val cur = _state.value
+        if (!cur.isCasting || cur.safetyShieldPaused) {
+            return Triple(null, latestScreenWidthPx, latestScreenHeightPx)
+        }
         val bytes = latestFrameJpeg.get()
-        val fresh = bytes != null && (System.currentTimeMillis() - latestFrameCapturedAtMs <= maxAgeMs)
-        return Triple(if (fresh) bytes else null, latestScreenWidthPx, latestScreenHeightPx)
+        return Triple(bytes?.takeIf { it.isNotEmpty() }, latestScreenWidthPx, latestScreenHeightPx)
     }
 
     fun emitSpokenCommand(event: ScreenCastCommandEvent) {
         executingActionSinceMs = System.currentTimeMillis()
         _state.update {
             it.copy(
-                lastUserSpeech = event.transcript,
+                lastUserSpeech = event.transcript.ifBlank { it.lastUserSpeech },
                 isVoiceListening = false,
                 isExecutingAction = true,
-                liveStatusText = "⚡ AI Master স্ক্রিন বিশ্লেষণ করছে..."
+                liveStatusText = "⚡ AI Master দ্রুত কাজ করছে..."
             )
         }
         _spokenCommands.tryEmit(event)

@@ -5,6 +5,8 @@ import android.accessibilityservice.GestureDescription
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Path
 import android.graphics.PixelFormat
@@ -14,8 +16,12 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
 import android.util.Log
+import android.view.Display
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
@@ -24,20 +30,32 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.example.core.appagent.InteractiveScreenSnapshot
+import com.example.core.screencast.AiMasterAssistantBridge
+import com.example.core.screencast.AiMasterCapturedContext
+import com.example.ui.AiMasterOverlayActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayOutputStream
 import java.util.Locale
+import kotlin.coroutines.resume
 import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.roundToInt
 
 private const val TAG = "JarvisAccessibilitySvc"
 
 class JarvisAccessibilityService : AccessibilityService() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     @Volatile
     private var currentForegroundPkg: String = ""
@@ -56,10 +74,57 @@ class JarvisAccessibilityService : AccessibilityService() {
     @Volatile
     private var lastExternalSnapshotAtMs: Long = 0L
 
+    @Volatile
+    private var lastVolDownPressMs: Long = 0L
+
+    @Volatile
+    private var lastVolDownConsumedMs: Long = 0L
+
+    @Volatile
+    private var lastAiMasterLaunchMs: Long = 0L
+
     override fun onServiceConnected() {
         super.onServiceConnected()
-        Log.d(TAG, "JarvisAccessibilityService connected with Safety Shield armed.")
+        Log.d(TAG, "JarvisAccessibilityService connected with Safety Shield & Direct Screenshot armed.")
+        AiMasterAssistantBridge.ensurePrefsLoaded(this)
         JarvisAccessibilityBridge.attachService(this)
+    }
+
+    override fun onKeyEvent(event: KeyEvent?): Boolean {
+        if (event == null) return false
+        if (event.keyCode != KeyEvent.KEYCODE_VOLUME_DOWN) return false
+        if (!AiMasterAssistantBridge.isVolumeShortcutEnabled()) return false
+
+        val now = System.currentTimeMillis()
+        // Eat the matching ACTION_UP right after a consumed double-press so volume slider stays clean
+        if (event.action == KeyEvent.ACTION_UP && now - lastVolDownConsumedMs <= 350L) {
+            return true
+        }
+        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+            val delta = now - lastVolDownPressMs
+            if (delta in 45L..420L && !AiMasterAssistantBridge.state.value.isOverlayOpen) {
+                lastVolDownPressMs = 0L
+                lastVolDownConsumedMs = now
+                triggerSubtleHapticTick()
+                launchAiMasterWithFreshCapture("VOLUME_DOUBLE_PRESS")
+                return true
+            }
+            lastVolDownPressMs = now
+        }
+        // Single press passes through untouched so normal phone volume works 100%
+        return false
+    }
+
+    private fun triggerSubtleHapticTick() {
+        runCatching {
+            val vib = getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                vib.vibrate(VibrationEffect.createOneShot(28L, VibrationEffect.DEFAULT_AMPLITUDE))
+            } else {
+                @Suppress("DEPRECATION")
+                vib.vibrate(28L)
+            }
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -147,6 +212,7 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        serviceScope.cancel()
         dismissOverlaySafely()
         JarvisAccessibilityBridge.clearPendingWhatsAppAutoSend()
         JarvisAccessibilityBridge.clearPendingYouTubeAutoPlay()
@@ -1516,6 +1582,188 @@ class JarvisAccessibilityService : AccessibilityService() {
             }
         }
         return AccessibilityActionResult(typed, if (typed) "Typed '$text'" else "Could not type text")
+    }
+
+    /**
+     * Captures the REAL full phone screen via Android 11+ `AccessibilityService.takeScreenshot()`.
+     * Works across WhatsApp, YouTube, Facebook, Chrome, Home Screen, etc. with ZERO black screens
+     * and ZERO recurring MediaProjection permission dialogs!
+     * Strictly blocked on Banking/UPI/Password screens via Safety Shield.
+     */
+    suspend fun captureRealScreenJpeg(maxDimPx: Int = 960): Triple<ByteArray?, Int, Int> {
+        val metrics = resources.displayMetrics
+        val screenW = metrics.widthPixels.coerceAtLeast(360)
+        val screenH = metrics.heightPixels.coerceAtLeast(640)
+
+        // Strict Safety Shield check BEFORE touching pixels
+        val safety = withContext(Dispatchers.Main) { reverifyForegroundSafety() }
+        if (safety.isBlocked || safetyShieldPaused) {
+            return Triple(null, screenW, screenH)
+        }
+        val fgLower = getActiveForegroundPackageName().lowercase(Locale.ROOT)
+        if (fgLower in AccessibilitySafetyShield.WHATSAPP_PACKAGES &&
+            withContext(Dispatchers.Main) { detectWhatsAppPaymentInHeader() }
+        ) {
+            withContext(Dispatchers.Main) {
+                engageSafetyShield(AccessibilitySafetyShield.FINANCIAL_SHIELD_STATUS)
+            }
+            return Triple(null, screenW, screenH)
+        }
+
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return Triple(null, screenW, screenH)
+        }
+
+        val capturedBitmap: Bitmap? = withTimeoutOrNull(2_200L) {
+            suspendCancellableCoroutine { cont ->
+                try {
+                    takeScreenshot(
+                        Display.DEFAULT_DISPLAY,
+                        mainExecutor,
+                        object : TakeScreenshotCallback {
+                            override fun onSuccess(screenshot: ScreenshotResult) {
+                                var softwareBmp: Bitmap? = null
+                                try {
+                                    val hwBuf = screenshot.hardwareBuffer
+                                    val cs = screenshot.colorSpace
+                                    try {
+                                        val wrapped = Bitmap.wrapHardwareBuffer(hwBuf, cs)
+                                        if (wrapped != null) {
+                                            softwareBmp = wrapped.copy(Bitmap.Config.ARGB_8888, false)
+                                            wrapped.recycle()
+                                        }
+                                    } finally {
+                                        hwBuf.close()
+                                    }
+                                } catch (t: Throwable) {
+                                    Log.w(TAG, "HardwareBuffer screenshot wrap error: ${t.message}")
+                                }
+                                if (cont.isActive) cont.resume(softwareBmp)
+                            }
+
+                            override fun onFailure(errorCode: Int) {
+                                Log.w(TAG, "Accessibility takeScreenshot failed with code=$errorCode")
+                                if (cont.isActive) cont.resume(null)
+                            }
+                        }
+                    )
+                } catch (t: Throwable) {
+                    Log.w(TAG, "takeScreenshot threw: ${t.message}")
+                    if (cont.isActive) cont.resume(null)
+                }
+            }
+        }
+
+        if (capturedBitmap == null) {
+            return Triple(null, screenW, screenH)
+        }
+
+        val jpegBytes = withContext(Dispatchers.Default) {
+            try {
+                val bw = capturedBitmap.width.coerceAtLeast(1)
+                val bh = capturedBitmap.height.coerceAtLeast(1)
+                val longest = max(bw, bh)
+                val finalBmp = if (longest > maxDimPx) {
+                    val scale = maxDimPx.toFloat() / longest.toFloat()
+                    val tw = (bw * scale).roundToInt().coerceAtLeast(1)
+                    val th = (bh * scale).roundToInt().coerceAtLeast(1)
+                    Bitmap.createScaledBitmap(capturedBitmap, tw, th, true)
+                } else {
+                    capturedBitmap
+                }
+                val out = ByteArrayOutputStream(65_536)
+                finalBmp.compress(Bitmap.CompressFormat.JPEG, 78, out)
+                if (finalBmp !== capturedBitmap) {
+                    finalBmp.recycle()
+                }
+                out.toByteArray()
+            } catch (t: Throwable) {
+                Log.w(TAG, "JPEG encode error: ${t.message}")
+                null
+            } finally {
+                runCatching { capturedBitmap.recycle() }
+            }
+        }
+
+        return Triple(jpegBytes?.takeIf { it.isNotEmpty() }, screenW, screenH)
+    }
+
+    /**
+     * Captures the complete unobstructed screen context (JPEG screenshot + interactive UI tree +
+     * visible screen text + Safety Shield status) BEFORE the AI Master bottom sheet opens.
+     */
+    suspend fun captureFullAiMasterContext(triggerSource: String): AiMasterCapturedContext {
+        val metrics = resources.displayMetrics
+        val screenW = metrics.widthPixels.coerceAtLeast(360)
+        val screenH = metrics.heightPixels.coerceAtLeast(640)
+
+        val fgPkg = withContext(Dispatchers.Main) { getActiveForegroundPackageName() }
+        val safety = withContext(Dispatchers.Main) { reverifyForegroundSafety() }
+        if (safety.isBlocked || safetyShieldPaused) {
+            val ctx = AiMasterCapturedContext(
+                screenJpeg = null,
+                screenWidthPx = screenW,
+                screenHeightPx = screenH,
+                foregroundPackage = fgPkg,
+                safetyShieldBlocked = true,
+                safetyShieldReason = safety.reason.ifBlank { AccessibilitySafetyShield.FINANCIAL_SHIELD_STATUS },
+                isAccessibilityReady = true,
+                triggerSource = triggerSource
+            )
+            AiMasterAssistantBridge.storeCapturedContext(ctx)
+            return ctx
+        }
+
+        val interactive = withContext(Dispatchers.Main) {
+            runCatching { captureInteractiveScreenElements() }
+                .getOrElse { InteractiveScreenSnapshot(success = false, packageName = fgPkg) }
+        }
+        val visibleText = withContext(Dispatchers.Main) {
+            runCatching { captureVisibleScreenText().extractedText }.getOrDefault("")
+        }
+        val (jpeg, sw, sh) = captureRealScreenJpeg(maxDimPx = 960)
+
+        val ctx = AiMasterCapturedContext(
+            screenJpeg = jpeg,
+            screenWidthPx = sw,
+            screenHeightPx = sh,
+            foregroundPackage = fgPkg.ifBlank { interactive.packageName },
+            interactiveSnapshot = interactive,
+            visibleText = visibleText,
+            safetyShieldBlocked = false,
+            isAccessibilityReady = true,
+            triggerSource = triggerSource
+        )
+        AiMasterAssistantBridge.storeCapturedContext(ctx)
+        return ctx
+    }
+
+    /**
+     * Captures the underlying app screen FIRST, then launches the Google Gemini-style translucent
+     * `AiMasterOverlayActivity` so the screenshot is 100% unobstructed and the mic gets foreground priority!
+     */
+    fun launchAiMasterWithFreshCapture(triggerSource: String) {
+        val now = System.currentTimeMillis()
+        if (now - lastAiMasterLaunchMs < 600L) return
+        lastAiMasterLaunchMs = now
+
+        serviceScope.launch {
+            runCatching {
+                captureFullAiMasterContext(triggerSource)
+                val intent = Intent(this@JarvisAccessibilityService, AiMasterOverlayActivity::class.java).apply {
+                    addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    )
+                    putExtra(AiMasterOverlayActivity.EXTRA_TRIGGER_SOURCE, triggerSource)
+                    putExtra(AiMasterOverlayActivity.EXTRA_HAS_PRECAPTURE, true)
+                }
+                startActivity(intent)
+            }.onFailure { t ->
+                Log.e(TAG, "Failed to launch AI Master overlay: ${t.message}", t)
+            }
+        }
     }
 
 }

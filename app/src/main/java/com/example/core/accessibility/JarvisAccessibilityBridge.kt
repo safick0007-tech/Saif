@@ -744,13 +744,66 @@ object JarvisAccessibilityBridge {
             pkg != "com.android.systemui"
     }
 
+    suspend fun captureLiveScreenJpeg(maxDimPx: Int = 960): Triple<ByteArray?, Int, Int> {
+        val service = serviceRef?.get() ?: return Triple(null, 1080, 2400)
+        return runCatching { service.captureRealScreenJpeg(maxDimPx) }
+            .getOrElse { Triple(null, 1080, 2400) }
+    }
+
+    suspend fun captureFullAiMasterContext(
+        triggerSource: String
+    ): com.example.core.screencast.AiMasterCapturedContext {
+        val service = serviceRef?.get()
+        if (service == null) {
+            val ctx = com.example.core.screencast.AiMasterCapturedContext(
+                isAccessibilityReady = false,
+                triggerSource = triggerSource
+            )
+            com.example.core.screencast.AiMasterAssistantBridge.storeCapturedContext(ctx)
+            return ctx
+        }
+        return runCatching { service.captureFullAiMasterContext(triggerSource) }
+            .getOrElse {
+                com.example.core.screencast.AiMasterCapturedContext(
+                    isAccessibilityReady = true,
+                    triggerSource = triggerSource
+                )
+            }
+    }
+
+    fun triggerAiMasterFromAnywhere(context: Context, triggerSource: String) {
+        val service = serviceRef?.get()
+        if (service != null) {
+            service.launchAiMasterWithFreshCapture(triggerSource)
+            return
+        }
+        // Accessibility not enabled yet — still launch AI Master overlay cleanly so voice & app opening work!
+        val ctx = com.example.core.screencast.AiMasterCapturedContext(
+            isAccessibilityReady = false,
+            triggerSource = triggerSource
+        )
+        com.example.core.screencast.AiMasterAssistantBridge.storeCapturedContext(ctx)
+        runCatching {
+            val intent = Intent(context, com.example.ui.AiMasterOverlayActivity::class.java).apply {
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP
+                )
+                putExtra(com.example.ui.AiMasterOverlayActivity.EXTRA_TRIGGER_SOURCE, triggerSource)
+                putExtra(com.example.ui.AiMasterOverlayActivity.EXTRA_HAS_PRECAPTURE, false)
+            }
+            context.startActivity(intent)
+        }
+    }
+
     fun showAgentStopBanner(
         statusText: String,
         onStop: () -> Unit,
         onVoiceTap: (() -> Unit)? = null,
         isListeningNow: Boolean = false
     ) {
-        // Floating Iron Man Control removed — replaced by AI Master Live Screen Sharing (MediaProjection).
+        // Floating Iron Man Control removed — replaced by Google Gemini-Style AI Master Assistant.
     }
 
     fun updatePilotOrbState(statusText: String, isListeningNow: Boolean) {

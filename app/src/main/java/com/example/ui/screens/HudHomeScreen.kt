@@ -225,10 +225,8 @@ fun HudHomeScreen(
     onConfirmSendNotificationReply: () -> Unit,
     onDismissNotificationBanner: () -> Unit,
     onToggleHoloCanvas: () -> Unit = {},
-    screenCastState: com.example.core.screencast.ScreenCastUiState = com.example.core.screencast.ScreenCastUiState(),
-    onStartScreenCast: () -> Unit = {},
-    onStopScreenCast: () -> Unit = {},
-    onToggleScreenCastMute: () -> Unit = {},
+    aiMasterState: com.example.core.screencast.AiMasterUiState = com.example.core.screencast.AiMasterUiState(),
+    onLaunchAiMaster: () -> Unit = {},
     onSelectHoloStyle: (HoloStyle) -> Unit = {},
     onToggleHoloArCamera: (Boolean) -> Unit = {},
     onSwitchHoloCameraFacing: () -> Unit = {},
@@ -772,26 +770,12 @@ fun HudHomeScreen(
                                     onClick = { onToggleGirlfriendMode(!gfActive) }
                                 )
                                 HudMiniToggleIconButton(
-                                    icon = if (screenCastState.isCasting) {
-                                        Icons.Default.StopScreenShare
-                                    } else {
-                                        Icons.Default.ScreenShare
-                                    },
-                                    isActive = screenCastState.isCasting || screenCastState.isConnecting,
-                                    accentColor = if (screenCastState.isCasting) HudEmerald else ArcCyanBright,
-                                    contentDescription = if (screenCastState.isCasting) {
-                                        "Stop AI Master Live Screen Share"
-                                    } else {
-                                        "Start AI Master Live Screen Share"
-                                    },
-                                    testTagName = "hud_screen_cast_home_toggle",
-                                    onClick = {
-                                        if (screenCastState.isCasting || screenCastState.isConnecting) {
-                                            onStopScreenCast()
-                                        } else {
-                                            onStartScreenCast()
-                                        }
-                                    }
+                                    icon = Icons.Default.AutoAwesome,
+                                    isActive = aiMasterState.isOverlayOpen || aiMasterState.isExecutingAction,
+                                    accentColor = if (aiMasterState.isOverlayOpen) HudEmerald else ArcCyanBright,
+                                    contentDescription = "Launch AI Master Instant Assistant",
+                                    testTagName = "hud_ai_master_home_button",
+                                    onClick = onLaunchAiMaster
                                 )
                                 HudMiniToggleIconButton(
                                     icon = androidx.compose.material.icons.Icons.Default.ViewInAr,
@@ -809,108 +793,6 @@ fun HudHomeScreen(
                                     testTagName = "mood_sensor_home_switch",
                                     onClick = { handleMoodSensorToggle(!moodOn) }
                                 )
-                            }
-                        }
-
-                        if (screenCastState.isCasting) {
-                            Spacer(Modifier.height(6.dp))
-                            Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = HudEmerald.copy(alpha = 0.14f),
-                                border = BorderStroke(1.dp, HudEmerald.copy(alpha = 0.8f)),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 4.dp)
-                                    .testTag("hud_active_screen_cast_bar")
-                            ) {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 10.dp, vertical = 6.dp)
-                                ) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.SpaceBetween
-                                    ) {
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = "AI MASTER LIVE • ${screenCastState.liveStatusText}",
-                                                style = MaterialTheme.typography.labelSmall.copy(
-                                                    color = HudEmerald,
-                                                    fontWeight = FontWeight.Bold
-                                                ),
-                                                maxLines = 1
-                                            )
-                                            if (screenCastState.lastActionExecuted.isNotBlank()) {
-                                                Text(
-                                                    text = "⚡ ${screenCastState.lastActionExecuted}",
-                                                    style = MaterialTheme.typography.labelSmall.copy(
-                                                        color = ArcCyanBright
-                                                    ),
-                                                    maxLines = 1
-                                                )
-                                            }
-                                        }
-                                        Spacer(Modifier.width(4.dp))
-                                        Text(
-                                            text = "রিসেট",
-                                            style = MaterialTheme.typography.labelSmall.copy(
-                                                color = ArcCyanBright,
-                                                fontWeight = FontWeight.Bold
-                                            ),
-                                            modifier = Modifier
-                                                .clickable {
-                                                    com.example.core.screencast.ScreenCastForegroundService.restartMic(context)
-                                                }
-                                                .padding(horizontal = 6.dp, vertical = 6.dp)
-                                                .testTag("hud_screen_cast_reset_mic_btn")
-                                        )
-                                        Text(
-                                            text = if (screenCastState.isMuted) "আনমিউট" else "মিউট",
-                                            style = MaterialTheme.typography.labelSmall.copy(
-                                                color = JarvisGoldBright,
-                                                fontWeight = FontWeight.Bold
-                                            ),
-                                            modifier = Modifier
-                                                .clickable { onToggleScreenCastMute() }
-                                                .padding(horizontal = 6.dp, vertical = 6.dp)
-                                                .testTag("hud_screen_cast_mute_btn")
-                                        )
-                                        Text(
-                                            text = "বন্ধ",
-                                            style = MaterialTheme.typography.labelSmall.copy(
-                                                color = HudCrimsonAlert,
-                                                fontWeight = FontWeight.Bold
-                                            ),
-                                            modifier = Modifier
-                                                .clickable { onStopScreenCast() }
-                                                .padding(horizontal = 6.dp, vertical = 6.dp)
-                                                .testTag("hud_screen_cast_stop_btn")
-                                        )
-                                    }
-                                    Spacer(Modifier.height(4.dp))
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(4.dp)
-                                            .clip(RoundedCornerShape(4.dp))
-                                            .background(HudDeepSpace.copy(alpha = 0.65f))
-                                    ) {
-                                        val lvl = if (screenCastState.isMuted || !screenCastState.isVoiceListening) {
-                                            0f
-                                        } else {
-                                            screenCastState.voiceLevel.coerceIn(0.05f, 1f)
-                                        }
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxWidth(lvl)
-                                                .height(4.dp)
-                                                .clip(RoundedCornerShape(4.dp))
-                                                .background(if (lvl > 0.35f) HudEmerald else ArcCyanBright)
-                                        )
-                                    }
-                                }
                             }
                         }
 

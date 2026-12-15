@@ -18,17 +18,16 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Apps
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.ScreenShare
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SettingsVoice
 import androidx.compose.material.icons.filled.Shield
-import androidx.compose.material.icons.filled.StopScreenShare
+import androidx.compose.material.icons.filled.VolumeDown
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -42,6 +41,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -51,15 +52,15 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.core.InstalledAppItem
 import com.example.core.accessibility.AccessibilityShieldUiState
 import com.example.core.appagent.AppGuideEntry
 import com.example.core.appagent.InAppAgentUiState
 import com.example.core.appagent.PhoneAppGuideUiState
-import com.example.core.screencast.ScreenCastUiState
+import com.example.core.screencast.AiMasterUiState
 import com.example.ui.components.HudGlassCard
 import com.example.ui.theme.ArcCyan
 import com.example.ui.theme.ArcCyanBright
@@ -72,7 +73,6 @@ import com.example.ui.theme.HudPanelDark
 import com.example.ui.theme.HudTextMuted
 import com.example.ui.theme.HudTextPrimary
 import com.example.ui.theme.HudTextSecondary
-import com.example.core.InstalledAppItem
 import com.example.ui.theme.JarvisGold
 import com.example.ui.theme.JarvisGoldBright
 
@@ -81,7 +81,7 @@ internal fun AppGuideAndTaskAgentCard(
     installedApps: List<InstalledAppItem>,
     appGuide: PhoneAppGuideUiState,
     inAppAgent: InAppAgentUiState,
-    screenCastState: ScreenCastUiState,
+    aiMasterState: AiMasterUiState,
     accessibilityState: AccessibilityShieldUiState,
     onOpenAccessibilitySettings: () -> Unit,
     onLaunchApp: (String) -> Unit,
@@ -89,9 +89,9 @@ internal fun AppGuideAndTaskAgentCard(
     onSelectAppGuide: (AppGuideEntry?) -> Unit,
     onStartInAppTask: (appQuery: String, goal: String) -> Unit,
     onStopInAppTask: () -> Unit,
-    onStartScreenCast: () -> Unit = {},
-    onStopScreenCast: () -> Unit = {},
-    onToggleScreenCastMute: () -> Unit = {},
+    onLaunchAiMaster: () -> Unit = {},
+    onToggleAiMasterVolumeShortcut: (Boolean) -> Unit = {},
+    onOpenDefaultAssistantSettings: () -> Unit = {},
     onOpenAndGuideApp: (String?) -> Unit = {}
 ) {
     var targetAppInput by rememberSaveable { mutableStateOf("") }
@@ -100,7 +100,7 @@ internal fun AppGuideAndTaskAgentCard(
     var selectedCategory by rememberSaveable { mutableStateOf("সব") }
     var showAllGuideEntries by rememberSaveable { mutableStateOf(false) }
 
-    HudGlassCard(accentGold = inAppAgent.isRunning || screenCastState.isCasting) {
+    HudGlassCard(accentGold = inAppAgent.isRunning || aiMasterState.isOverlayOpen) {
         // Header + Safety Shield Badge
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -112,14 +112,14 @@ internal fun AppGuideAndTaskAgentCard(
                 modifier = Modifier.weight(1f)
             ) {
                 Icon(
-                    imageVector = Icons.Default.AutoFixHigh,
-                    contentDescription = "AI Master Screen Share and Task Agent",
+                    imageVector = Icons.Default.AutoAwesome,
+                    contentDescription = "AI Master Instant Assistant",
                     tint = ArcCyanBright,
                     modifier = Modifier.size(20.dp)
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = "AI MASTER • SCREEN SHARE & AGENT",
+                    text = "AI MASTER • INSTANT ASSISTANT",
                     style = MaterialTheme.typography.labelLarge.copy(
                         color = ArcCyanBright,
                         fontWeight = FontWeight.Bold
@@ -155,28 +155,25 @@ internal fun AppGuideAndTaskAgentCard(
 
         Spacer(Modifier.height(6.dp))
         Text(
-            text = "লাইভ স্ক্রিন শেয়ারিং (Casting) চালু করলে JARVIS AI Master আপনার পুরো স্ক্রিন চোখে দেখবে, আপনার কথা স্পষ্ট শুনবে ও উত্তর দেবে—এবং যেকোনো অ্যাপে পড়া, লেখা, বিশ্লেষণ, স্মার্ট আইডিয়া দেওয়া ও A-to-Z কাজ মুহূর্তেই করে দেবে।",
+            text = "Google Gemini-এর মতো যেকোনো অ্যাপের (WhatsApp, YouTube, Facebook, Chrome) উপরে মুহূর্তেই AI Master চলে আসবে—সরাসরি পরিষ্কার স্ক্রিন দেখবে, আপনার ভয়েস ১০০% ক্লিয়ার শুনবে, বাংলায় উত্তর ও আইডিয়া দেবে এবং A-to-Z কাজ করে দেবে।",
             style = MaterialTheme.typography.bodySmall.copy(color = HudTextSecondary)
         )
 
         Spacer(Modifier.height(10.dp))
         Surface(
             shape = RoundedCornerShape(14.dp),
-            color = if (screenCastState.isCasting) ArcCyan.copy(alpha = 0.14f) else HudDeepSpace,
+            color = if (accessibilityState.isServiceConnected) ArcCyan.copy(alpha = 0.11f) else HudDeepSpace,
             border = BorderStroke(
                 1.dp,
-                when {
-                    screenCastState.safetyShieldPaused -> JarvisGold
-                    screenCastState.isCasting -> ArcCyan
-                    else -> HudBorderCyan.copy(alpha = 0.6f)
-                }
+                if (accessibilityState.isServiceConnected) ArcCyan.copy(alpha = 0.8f) else HudBorderCyan.copy(alpha = 0.6f)
             ),
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(12.dp)
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -188,194 +185,167 @@ internal fun AppGuideAndTaskAgentCard(
                         modifier = Modifier.weight(1f)
                     ) {
                         Icon(
-                            imageVector = if (screenCastState.isCasting) {
-                                Icons.Default.ScreenShare
-                            } else {
-                                Icons.Default.StopScreenShare
-                            },
-                            contentDescription = "AI Master Live Screen Share",
-                            tint = if (screenCastState.isCasting) HudEmerald else ArcCyanBright,
+                            imageVector = Icons.Default.AutoAwesome,
+                            contentDescription = "AI Master Instant Assistant",
+                            tint = if (accessibilityState.isServiceConnected) HudEmerald else ArcCyanBright,
                             modifier = Modifier.size(26.dp)
                         )
                         Spacer(Modifier.width(10.dp))
                         Column {
                             Text(
-                                text = "AI Master লাইভ স্ক্রিন শেয়ারিং",
+                                text = "AI Master ইনস্ট্যান্ট অ্যাসিস্ট্যান্ট",
                                 style = MaterialTheme.typography.titleSmall.copy(
-                                    color = if (screenCastState.isCasting) ArcCyanBright else HudTextPrimary,
+                                    color = ArcCyanBright,
                                     fontWeight = FontWeight.Bold
                                 )
                             )
                             Text(
-                                text = screenCastState.liveStatusText.ifBlank {
-                                    "চালু করলে সব অ্যাপে টু-ওয়ে ভয়েস + লাইভ স্ক্রিন ভিশন কাজ করবে"
+                                text = if (accessibilityState.isServiceConnected) {
+                                    "সরাসরি স্ক্রিন ভিশন + ফোরগ্রাউন্ড ভয়েস প্রস্তুত"
+                                } else {
+                                    "সব অ্যাপ দেখতে নিচে থেকে Accessibility চালু করুন"
                                 },
                                 style = MaterialTheme.typography.labelSmall.copy(
-                                    color = if (screenCastState.isCasting) HudEmerald else HudTextSecondary
+                                    color = if (accessibilityState.isServiceConnected) HudEmerald else JarvisGoldBright
                                 )
                             )
                         }
                     }
-                    if (screenCastState.isCasting) {
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = HudEmerald.copy(alpha = 0.18f),
-                            border = BorderStroke(1.dp, HudEmerald)
-                        ) {
-                            Text(
-                                text = "LIVE • ${screenCastState.framesCapturedCount}f",
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    color = HudEmerald,
-                                    fontWeight = FontWeight.Bold
-                                ),
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                            )
-                        }
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (accessibilityState.isServiceConnected) HudEmerald.copy(alpha = 0.18f) else JarvisGold.copy(alpha = 0.16f),
+                        border = BorderStroke(
+                            1.dp,
+                            if (accessibilityState.isServiceConnected) HudEmerald else JarvisGold
+                        )
+                    ) {
+                        Text(
+                            text = if (accessibilityState.isServiceConnected) "প্রস্তুত ✓" else "সেটআপ",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                color = if (accessibilityState.isServiceConnected) HudEmerald else JarvisGoldBright,
+                                fontWeight = FontWeight.Bold
+                            ),
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
                     }
                 }
 
-                Spacer(Modifier.height(10.dp))
+                // Primary 1-Tap Launch + Default Assistant (Home Long-Press)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Button(
-                        onClick = {
-                            if (screenCastState.isCasting || screenCastState.isConnecting) {
-                                onStopScreenCast()
-                            } else {
-                                onStartScreenCast()
-                            }
-                        },
+                        onClick = onLaunchAiMaster,
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = if (screenCastState.isCasting) HudCrimsonAlert else ArcCyan,
-                            contentColor = if (screenCastState.isCasting) HudTextPrimary else HudDeepSpace
+                            containerColor = ArcCyan,
+                            contentColor = HudDeepSpace
                         ),
                         modifier = Modifier
                             .weight(1f)
                             .heightIn(min = 48.dp)
-                            .testTag("ai_master_screen_cast_toggle_button")
+                            .testTag("ai_master_instant_launch_button")
                     ) {
                         Icon(
-                            imageVector = if (screenCastState.isCasting) {
-                                Icons.Default.StopScreenShare
-                            } else {
-                                Icons.Default.ScreenShare
-                            },
+                            imageVector = Icons.Default.AutoAwesome,
                             contentDescription = null,
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            text = when {
-                                screenCastState.isConnecting -> "কানেক্ট হচ্ছে..."
-                                screenCastState.isCasting -> "স্ক্রিন শেয়ারিং বন্ধ করুন"
-                                else -> "স্ক্রিন শেয়ারিং চালু করুন"
-                            },
+                            text = "AI Master চালু করুন",
                             fontWeight = FontWeight.Bold
                         )
                     }
 
-                    if (screenCastState.isCasting) {
-                        val cardContext = LocalContext.current
-                        OutlinedButton(
-                            onClick = onToggleScreenCastMute,
-                            border = BorderStroke(
-                                1.dp,
-                                if (screenCastState.isMuted) JarvisGold else ArcCyan
-                            ),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .testTag("ai_master_screen_cast_mute_button")
-                        ) {
-                            Icon(
-                                imageVector = if (screenCastState.isMuted) {
-                                    Icons.Default.MicOff
-                                } else {
-                                    Icons.Default.Mic
-                                },
-                                contentDescription = if (screenCastState.isMuted) "Unmute Mic" else "Mute Mic",
-                                tint = if (screenCastState.isMuted) JarvisGoldBright else ArcCyanBright,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(Modifier.width(4.dp))
-                            Text(
-                                text = if (screenCastState.isMuted) "আনমিউট" else "মিউট",
-                                color = if (screenCastState.isMuted) JarvisGoldBright else ArcCyanBright,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                com.example.core.screencast.ScreenCastForegroundService.restartMic(cardContext)
-                            },
-                            border = BorderStroke(1.dp, HudEmerald.copy(alpha = 0.75f)),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .testTag("ai_master_screen_cast_reset_mic_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Refresh,
-                                contentDescription = "Reset Live Mic",
-                                tint = HudEmerald,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                    }
-                }
-
-                if (screenCastState.isCasting) {
-                    Spacer(Modifier.height(8.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    OutlinedButton(
+                        onClick = onOpenDefaultAssistantSettings,
+                        border = BorderStroke(1.dp, ArcCyan.copy(alpha = 0.7f)),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("ai_master_default_assistant_button")
                     ) {
                         Icon(
-                            imageVector = if (screenCastState.isMuted) Icons.Default.MicOff else Icons.Default.Mic,
-                            contentDescription = "Live Mic Signal",
-                            tint = when {
-                                screenCastState.isMuted -> JarvisGold
-                                screenCastState.isVoiceListening -> HudEmerald
-                                else -> ArcCyanBright
-                            },
-                            modifier = Modifier.size(15.dp)
+                            imageVector = Icons.Default.SettingsVoice,
+                            contentDescription = "Default Assistant Settings",
+                            tint = ArcCyanBright,
+                            modifier = Modifier.size(18.dp)
                         )
-                        LinearProgressIndicator(
-                            progress = {
-                                if (screenCastState.isMuted || !screenCastState.isVoiceListening) {
-                                    0f
-                                } else {
-                                    screenCastState.voiceLevel.coerceIn(0.05f, 1f)
-                                }
-                            },
-                            color = if (screenCastState.voiceLevel > 0.35f) HudEmerald else ArcCyanBright,
-                            trackColor = HudPanelDark,
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(6.dp)
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = "হোম লং-প্রেস",
+                            color = ArcCyanBright,
+                            fontWeight = FontWeight.Bold
                         )
-                        if (screenCastState.activeMicSource.isNotBlank()) {
-                            Text(
-                                text = screenCastState.activeMicSource,
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    color = HudTextSecondary,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            )
-                        }
                     }
                 }
 
-                if (screenCastState.isCasting &&
-                    (screenCastState.lastUserSpeech.isNotBlank() ||
-                        screenCastState.lastJarvisReply.isNotBlank() ||
-                        screenCastState.lastActionExecuted.isNotBlank())
+                // Volume-Down Double-Press Trigger Toggle (Works from ANY app!)
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = HudPanelDark,
+                    border = BorderStroke(1.dp, HudBorderCyan.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.VolumeDown,
+                                contentDescription = "Volume Down Shortcut",
+                                tint = ArcCyanBright,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Column {
+                                Text(
+                                    text = "ভলিউম ডাউন ২ বার চাপলে চালু",
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        color = HudTextPrimary,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                )
+                                Text(
+                                    text = "যেকোনো অ্যাপে দ্রুত ভলিউম ডাউন ২ বার চাপলেই AI Master আসবে",
+                                    style = MaterialTheme.typography.labelSmall.copy(color = HudTextSecondary)
+                                )
+                            }
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Switch(
+                            checked = aiMasterState.volumeShortcutEnabled,
+                            onCheckedChange = onToggleAiMasterVolumeShortcut,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = HudDeepSpace,
+                                checkedTrackColor = HudEmerald,
+                                uncheckedThumbColor = HudTextSecondary,
+                                uncheckedTrackColor = HudDeepSpace
+                            ),
+                            modifier = Modifier.testTag("ai_master_volume_shortcut_switch")
+                        )
+                    }
+                }
+
+                // Crisp 3-trigger cheat sheet
+                Text(
+                    text = "যেকোনো অ্যাপ থেকে চালুর ৩ উপায়: ১) ভলিউম ডাউন ২ বার চাপুন  •  ২) উপরের নোটিফিকেশন 'AI Master' কুইক টাইল  •  ৩) হোম বাটন চেপে ধরুন (ডিফল্ট অ্যাসিস্ট্যান্ট সেট করলে)",
+                    style = MaterialTheme.typography.labelSmall.copy(color = HudTextMuted)
+                )
+
+                if (aiMasterState.lastUserSpeech.isNotBlank() ||
+                    aiMasterState.lastJarvisReply.isNotBlank() ||
+                    aiMasterState.lastActionExecuted.isNotBlank()
+                ) {
                     Surface(
                         shape = RoundedCornerShape(10.dp),
                         color = HudPanelDark,
@@ -386,37 +356,29 @@ internal fun AppGuideAndTaskAgentCard(
                             modifier = Modifier.padding(10.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            if (screenCastState.lastUserSpeech.isNotBlank()) {
+                            if (aiMasterState.lastUserSpeech.isNotBlank()) {
                                 Text(
-                                    text = "আপনি: ${screenCastState.lastUserSpeech}",
+                                    text = "আপনি: ${aiMasterState.lastUserSpeech}",
                                     style = MaterialTheme.typography.labelSmall.copy(
                                         color = ArcCyanBright,
                                         fontWeight = FontWeight.SemiBold
                                     )
                                 )
                             }
-                            if (screenCastState.lastActionExecuted.isNotBlank()) {
+                            if (aiMasterState.lastActionExecuted.isNotBlank()) {
                                 Text(
-                                    text = "⚡ অ্যাকশন: ${screenCastState.lastActionExecuted}",
+                                    text = "⚡ অ্যাকশন: ${aiMasterState.lastActionExecuted}",
                                     style = MaterialTheme.typography.labelSmall.copy(color = HudEmerald)
                                 )
                             }
-                            if (screenCastState.lastJarvisReply.isNotBlank()) {
+                            if (aiMasterState.lastJarvisReply.isNotBlank()) {
                                 Text(
-                                    text = "JARVIS: ${screenCastState.lastJarvisReply}",
+                                    text = "JARVIS: ${aiMasterState.lastJarvisReply}",
                                     style = MaterialTheme.typography.bodySmall.copy(color = HudTextPrimary)
                                 )
                             }
                         }
                     }
-                }
-
-                screenCastState.errorMessage?.takeIf { it.isNotBlank() }?.let { err ->
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        text = err,
-                        style = MaterialTheme.typography.labelSmall.copy(color = HudCrimsonAlert)
-                    )
                 }
             }
         }

@@ -48,8 +48,8 @@ data class AiMasterTurnResult(
     val heardUserSpeech: String = "",
     val spokenReply: String,
     val actionSummary: String,
-    val ignoredNoise: Boolean = false,
-    val stopScreenCastRequested: Boolean = false
+    val executedAnyAction: Boolean = false,
+    val ignoredNoise: Boolean = false
 )
 
 private data class AiMasterPlan(
@@ -93,14 +93,15 @@ class AiMasterScreenController(
         synchronized(recentTurns) { recentTurns.clear() }
     }
 
-    suspend fun handleLiveVoiceCommand(
-        event: ScreenCastCommandEvent,
+    suspend fun handleAssistantRequest(
+        request: AiMasterRequest,
         settings: AssistantSettings,
         explicitGeminiKeys: String,
-        explicitGroqKeys: String
+        explicitGroqKeys: String,
+        onBeforeExecuteActions: suspend () -> Unit = {}
     ): AiMasterTurnResult = withContext(Dispatchers.IO) {
-        val rawAudioPcm = event.audioPcm16
-        val initialTranscript = event.transcript.trim()
+        val rawAudioPcm = request.audioPcm16
+        val initialTranscript = request.transcript.trim()
         if (initialTranscript.isBlank() && (rawAudioPcm == null || rawAudioPcm.size < 3_200)) {
             return@withContext AiMasterTurnResult(
                 spokenReply = "",
@@ -109,13 +110,12 @@ class AiMasterScreenController(
             )
         }
 
-        // Instant voice stop check if transcript already exists
-        if (initialTranscript.isNotBlank() && isStopScreenCastCommand(initialTranscript)) {
+        val preCtx = request.capturedContext
+        if (preCtx.safetyShieldBlocked) {
             return@withContext AiMasterTurnResult(
                 heardUserSpeech = initialTranscript,
-                spokenReply = "ঠিক আছে স্যার, লাইভ স্ক্রিন শেয়ারিং বন্ধ করে দিচ্ছি।",
-                actionSummary = "স্ক্রিন শেয়ারিং বন্ধ",
-                stopScreenCastRequested = true
+                spokenReply = "স্যার, সেফটি শিল্ড চালু আছে—ব্যাংক, পেমেন্ট বা পাসওয়ার্ড স্ক্রিনে আমি কোনো কাজ করি না।",
+                actionSummary = "সেফটি শিল্ড সক্রিয়"
             )
         }
 
@@ -140,9 +140,10 @@ class AiMasterScreenController(
         var latestSpokenReply = ""
         var resolvedUserSpeech = initialTranscript
         var currentGoalPrompt = initialTranscript
-        var currentJpeg = event.screenJpeg ?: ScreenCastBridge.getLatestScreenFrame().first
-        var currentSw = event.screenWidthPx
-        var currentSh = event.screenHeightPx
+        var currentJpeg = preCtx.screenJpeg
+        var currentSw = preCtx.screenWidthPx
+        var currentSh = preCtx.screenHeightPx
+        var overlayDismissedForActions = false
 
         val resolvedGeminiKeys = FirebaseSafeGuard.resolveDirectGeminiApiKey(
             explicitGeminiKeys.ifBlank { settings.geminiApiKey }
@@ -152,7 +153,11 @@ class AiMasterScreenController(
         for (stepIdx in 1..MAX_MASTER_CHAIN_STEPS) {
             // 1. Strict Safety Shield check before EVERY vision/action step
             val a11yState = JarvisAccessibilityBridge.state.value
-            val fgPkg = JarvisAccessibilityBridge.getForegroundPackageName().ifBlank { event.foregroundPackage }
+            val fgPkg = if (stepIdx == 1 && preCtx.foregroundPackage.isNotBlank()) {
+                preCtx.foregroundPackage
+            } else {
+                JarvisAccessibilityBridge.getForegroundPackageName().ifBlank { preCtx.foregroundPackage }
+            }
             val excluded = JarvisAccessibilityBridge.userExcludedPackages.value
             val shieldCheck = AccessibilitySafetyShield.evaluatePackage(fgPkg, null, excluded)
             if (a11yState.safetyShieldActive || shieldCheck.isBlocked) {
@@ -160,30 +165,33 @@ class AiMasterScreenController(
                 return@withContext AiMasterTurnResult(
                     heardUserSpeech = resolvedUserSpeech,
                     spokenReply = msg,
-                    actionSummary = "সেফটি শিল্ড সক্রিয়"
+                    actionSummary = "সেফটি শিল্ড সক্রিয়",
+                    executedAnyAction = overlayDismissedForActions
                 )
             }
 
-            // 2. Capture live Accessibility interactive tree + visible text (if enabled)
-            val interactiveSnapshot = if (a11yState.isOperational) {
+            // 2. Use unobstructed pre-captured UI tree & screenshot on Step 1; capture fresh direct Accessibility screenshot on Steps 2–4!
+            val interactiveSnapshot = if (stepIdx == 1 && preCtx.interactiveSnapshot.elements.isNotEmpty()) {
+                preCtx.interactiveSnapshot
+            } else if (a11yState.isOperational) {
                 runCatching { JarvisAccessibilityBridge.captureInteractiveScreenElements() }
                     .getOrElse { InteractiveScreenSnapshot(success = false) }
             } else {
                 InteractiveScreenSnapshot(success = false)
             }
 
-            val visibleText = if (a11yState.isOperational) {
+            val visibleText = if (stepIdx == 1 && preCtx.visibleText.isNotBlank()) {
+                preCtx.visibleText
+            } else if (a11yState.isOperational) {
                 runCatching { JarvisAccessibilityBridge.captureVisibleScreenText().extractedText }
                     .getOrDefault("")
             } else {
                 ""
             }
 
-            // On follow-up steps (stepIdx > 1), capture a fresh updated screenshot after previous action!
-            if (stepIdx > 1) {
-                ScreenCastBridge.requestImmediateFrameCapture()
-                delay(240L)
-                val (freshJpeg, sw, sh) = ScreenCastBridge.getLatestScreenFrame()
+            if (stepIdx > 1 && a11yState.isOperational) {
+                delay(280L)
+                val (freshJpeg, sw, sh) = JarvisAccessibilityBridge.captureLiveScreenJpeg(maxDimPx = 960)
                 if (freshJpeg != null) {
                     currentJpeg = freshJpeg
                     currentSw = sw
@@ -211,7 +219,6 @@ class AiMasterScreenController(
 
             if (plan == null) {
                 if (stepIdx == 1 && resolvedUserSpeech.isBlank()) {
-                    // Network or API momentarily failed on audio — stay clean & non-annoying
                     return@withContext AiMasterTurnResult(
                         spokenReply = "স্যার, নেটওয়ার্ক সাময়িক ব্যস্ত—আরেকবার বলুন।",
                         actionSummary = ""
@@ -223,7 +230,8 @@ class AiMasterScreenController(
                 return@withContext AiMasterTurnResult(
                     heardUserSpeech = resolvedUserSpeech,
                     spokenReply = fallback,
-                    actionSummary = combinedActionsLog.joinToString(" → ")
+                    actionSummary = combinedActionsLog.joinToString(" → "),
+                    executedAnyAction = overlayDismissedForActions
                 )
             }
 
@@ -239,15 +247,7 @@ class AiMasterScreenController(
 
             if (stepIdx == 1 && plan.heardUserSpeech.isNotBlank()) {
                 resolvedUserSpeech = plan.heardUserSpeech
-                ScreenCastBridge.updateState { it.copy(lastUserSpeech = resolvedUserSpeech) }
-                if (isStopScreenCastCommand(resolvedUserSpeech)) {
-                    return@withContext AiMasterTurnResult(
-                        heardUserSpeech = resolvedUserSpeech,
-                        spokenReply = "ঠিক আছে স্যার, লাইভ স্ক্রিন শেয়ারিং বন্ধ করে দিচ্ছি।",
-                        actionSummary = "স্ক্রিন শেয়ারিং বন্ধ",
-                        stopScreenCastRequested = true
-                    )
-                }
+                AiMasterAssistantBridge.updateState { it.copy(lastUserSpeech = resolvedUserSpeech) }
             }
 
             if (plan.spokenReply.isNotBlank()) {
@@ -262,6 +262,13 @@ class AiMasterScreenController(
                 plan.actions.take(4)
             }
 
+            // Dismiss the translucent AI Master bottom sheet FIRST before executing any UI tap/type/scroll
+            // so the underlying app regains 100% focus and receives every click cleanly!
+            if (safeActions.isNotEmpty() && !overlayDismissedForActions) {
+                overlayDismissedForActions = true
+                onBeforeExecuteActions()
+            }
+
             // 4. Execute ordered device / accessibility actions IMMEDIATELY!
             var anyActionExecuted = false
             for (act in safeActions) {
@@ -269,7 +276,7 @@ class AiMasterScreenController(
                 if (outcomeLabel.isNotBlank()) {
                     anyActionExecuted = true
                     combinedActionsLog.add(outcomeLabel)
-                    ScreenCastBridge.setExecutingAction(
+                    AiMasterAssistantBridge.setExecutingAction(
                         executing = true,
                         actionSummary = outcomeLabel,
                         replyText = latestSpokenReply
@@ -313,7 +320,8 @@ class AiMasterScreenController(
         AiMasterTurnResult(
             heardUserSpeech = resolvedUserSpeech,
             spokenReply = finalReply,
-            actionSummary = combinedActionsLog.joinToString(" → ")
+            actionSummary = combinedActionsLog.joinToString(" → "),
+            executedAnyAction = overlayDismissedForActions || combinedActionsLog.isNotEmpty()
         )
     }
 
@@ -834,24 +842,5 @@ OUTPUT STRICT JSON ONLY:
             .replace("\n", " ")
             .replace(Regex("\\s+"), " ")
             .trim()
-    }
-
-    private fun isStopScreenCastCommand(text: String): Boolean {
-        val lower = text.lowercase(Locale.ROOT)
-        val triggers = listOf(
-            "stop screen share",
-            "stop casting",
-            "stop screen casting",
-            "end screen share",
-            "স্ক্রিন শেয়ার বন্ধ",
-            "স্ক্রিন শেয়ার বন্ধ",
-            "স্কিন শেয়ার বন্ধ",
-            "স্কিন শেয়ার বন্ধ",
-            "কাস্টিং বন্ধ",
-            "কাস্ট বন্ধ",
-            "স্ক্রিন কাস্ট বন্ধ",
-            "এআই মাস্টার বন্ধ"
-        )
-        return triggers.any { lower.contains(it) || text.contains(it) }
     }
 }

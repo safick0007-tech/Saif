@@ -150,10 +150,10 @@ fun ActionsHubScreen(
     onSelectAppGuide: (AppGuideEntry?) -> Unit = {},
     onStartInAppTask: (String, String) -> Unit = { _, _ -> },
     onStopInAppTask: () -> Unit = {},
-    screenCastState: com.example.core.screencast.ScreenCastUiState = com.example.core.screencast.ScreenCastUiState(),
-    onStartScreenCast: () -> Unit = {},
-    onStopScreenCast: () -> Unit = {},
-    onToggleScreenCastMute: () -> Unit = {},
+    aiMasterState: com.example.core.screencast.AiMasterUiState = com.example.core.screencast.AiMasterUiState(),
+    onLaunchAiMaster: () -> Unit = {},
+    onToggleAiMasterVolumeShortcut: (Boolean) -> Unit = {},
+    onOpenDefaultAssistantSettings: () -> Unit = {},
     onOpenAndGuideApp: (String?) -> Unit = {}
 ) {
     var selectedSection by rememberSaveable { mutableStateOf(ActionsSubSection.DEVICE) }
@@ -241,10 +241,10 @@ fun ActionsHubScreen(
                 onSelectAppGuide = onSelectAppGuide,
                 onStartInAppTask = onStartInAppTask,
                 onStopInAppTask = onStopInAppTask,
-                screenCastState = screenCastState,
-                onStartScreenCast = onStartScreenCast,
-                onStopScreenCast = onStopScreenCast,
-                onToggleScreenCastMute = onToggleScreenCastMute,
+                aiMasterState = aiMasterState,
+                onLaunchAiMaster = onLaunchAiMaster,
+                onToggleAiMasterVolumeShortcut = onToggleAiMasterVolumeShortcut,
+                onOpenDefaultAssistantSettings = onOpenDefaultAssistantSettings,
                 onOpenAndGuideApp = onOpenAndGuideApp
             )
             ActionsSubSection.ROUTINES -> RoutinesSection(
@@ -306,10 +306,10 @@ private fun DeviceAndMediaSection(
     onSelectAppGuide: (AppGuideEntry?) -> Unit,
     onStartInAppTask: (String, String) -> Unit,
     onStopInAppTask: () -> Unit,
-    screenCastState: com.example.core.screencast.ScreenCastUiState,
-    onStartScreenCast: () -> Unit,
-    onStopScreenCast: () -> Unit,
-    onToggleScreenCastMute: () -> Unit,
+    aiMasterState: com.example.core.screencast.AiMasterUiState,
+    onLaunchAiMaster: () -> Unit,
+    onToggleAiMasterVolumeShortcut: (Boolean) -> Unit,
+    onOpenDefaultAssistantSettings: () -> Unit,
     onOpenAndGuideApp: (String?) -> Unit
 ) {
     var volumeSlider by remember(hudState.mediaVolumePercent) {
@@ -546,13 +546,13 @@ private fun DeviceAndMediaSection(
             }
         }
 
-        // 1.5 AI Master Live Screen Sharing & Safe In-App Task Agent
+        // 1.5 AI Master Instant Assistant (Google Gemini-Style) & Safe In-App Task Agent
         item {
             AppGuideAndTaskAgentCard(
                 installedApps = hubState.installedApps,
                 appGuide = hubState.appGuide,
                 inAppAgent = hubState.inAppAgent,
-                screenCastState = screenCastState,
+                aiMasterState = aiMasterState,
                 accessibilityState = accessibilityState,
                 onOpenAccessibilitySettings = onOpenAccessibilitySettings,
                 onLaunchApp = onLaunchApp,
@@ -560,9 +560,9 @@ private fun DeviceAndMediaSection(
                 onSelectAppGuide = onSelectAppGuide,
                 onStartInAppTask = onStartInAppTask,
                 onStopInAppTask = onStopInAppTask,
-                onStartScreenCast = onStartScreenCast,
-                onStopScreenCast = onStopScreenCast,
-                onToggleScreenCastMute = onToggleScreenCastMute,
+                onLaunchAiMaster = onLaunchAiMaster,
+                onToggleAiMasterVolumeShortcut = onToggleAiMasterVolumeShortcut,
+                onOpenDefaultAssistantSettings = onOpenDefaultAssistantSettings,
                 onOpenAndGuideApp = onOpenAndGuideApp
             )
         }

@@ -223,55 +223,7 @@ private fun MarkLviiApp(
     val studioUnreadCount by studioViewModel.unreadViralCount.collectAsStateWithLifecycle()
     val studioScheduledUploads by studioViewModel.scheduledUploads.collectAsStateWithLifecycle()
     val openStudioSubTabEvent by pendingOpenStudioSubTab.collectAsStateWithLifecycle()
-    val screenCastState by viewModel.screenCastState.collectAsStateWithLifecycle()
-
-    val castContext = LocalContext.current
-    val mediaProjectionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        val data = result.data
-        if (result.resultCode == android.app.Activity.RESULT_OK && data != null) {
-            viewModel.onScreenCastPermissionGranted(result.resultCode, data)
-        } else {
-            viewModel.onScreenCastPermissionDenied()
-        }
-    }
-
-    val launchMediaProjectionDialog: () -> Unit = {
-        val mpm = castContext.getSystemService(android.content.Context.MEDIA_PROJECTION_SERVICE)
-            as? android.media.projection.MediaProjectionManager
-        if (mpm != null) {
-            runCatching {
-                mediaProjectionLauncher.launch(mpm.createScreenCaptureIntent())
-            }.onFailure {
-                viewModel.onScreenCastPermissionDenied()
-            }
-        } else {
-            viewModel.onScreenCastPermissionDenied()
-        }
-    }
-
-    val screenCastMicPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) {
-            launchMediaProjectionDialog()
-        } else {
-            viewModel.onScreenCastPermissionDenied()
-        }
-    }
-
-    val requestStartScreenCast: () -> Unit = {
-        val hasMic = androidx.core.content.ContextCompat.checkSelfPermission(
-            castContext,
-            Manifest.permission.RECORD_AUDIO
-        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
-        if (hasMic) {
-            launchMediaProjectionDialog()
-        } else {
-            screenCastMicPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-        }
-    }
+    val aiMasterState by viewModel.aiMasterState.collectAsStateWithLifecycle()
 
     // Full-screen theatrical Iron Man lighting + Dolby 3D surround launch intro on every app open
     // (automatically bypassed if launched directly by a "Hey Jarvis" wake command or deep link)
@@ -628,10 +580,8 @@ private fun MarkLviiApp(
                                 onConfirmSendNotificationReply = { viewModel.confirmSendNotificationDirectReply() },
                                 onDismissNotificationBanner = { viewModel.dismissNotificationBanner() },
                                 onToggleHoloCanvas = { viewModel.toggleHoloCanvasOpen() },
-                                screenCastState = screenCastState,
-                                onStartScreenCast = requestStartScreenCast,
-                                onStopScreenCast = { viewModel.stopLiveScreenCast() },
-                                onToggleScreenCastMute = { viewModel.toggleLiveScreenCastMute() },
+                                aiMasterState = aiMasterState,
+                                onLaunchAiMaster = { viewModel.launchAiMasterAssistant("HUD_TOP_BUTTON") },
                                 onSelectHoloStyle = { viewModel.selectHoloCanvasStyle(it) },
                                 onToggleHoloArCamera = { viewModel.toggleHoloCanvasArCamera(it) },
                                 onSwitchHoloCameraFacing = { viewModel.switchHoloCameraFacing() },
@@ -787,10 +737,10 @@ private fun MarkLviiApp(
                                     viewModel.startInAppTaskAgent(appQuery = app, goal = goal, speakResult = true)
                                 },
                                 onStopInAppTask = { viewModel.stopInAppTaskAgent(disablePilot = true) },
-                                screenCastState = screenCastState,
-                                onStartScreenCast = requestStartScreenCast,
-                                onStopScreenCast = { viewModel.stopLiveScreenCast() },
-                                onToggleScreenCastMute = { viewModel.toggleLiveScreenCastMute() },
+                                aiMasterState = aiMasterState,
+                                onLaunchAiMaster = { viewModel.launchAiMasterAssistant("ACTIONS_HUB") },
+                                onToggleAiMasterVolumeShortcut = { viewModel.toggleAiMasterVolumeShortcut(it) },
+                                onOpenDefaultAssistantSettings = { viewModel.openDefaultAssistantSettings() },
                                 onOpenAndGuideApp = { viewModel.openAndGuideAppScreen(it, speakResult = true) }
                             )
 

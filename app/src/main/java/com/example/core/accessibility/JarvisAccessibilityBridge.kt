@@ -21,7 +21,9 @@ enum class SafeGlobalAction(val label: String) {
     HOME("Home"),
     RECENTS("Recents"),
     NOTIFICATIONS("Notifications"),
-    SCREENSHOT("Screenshot")
+    SCREENSHOT("Screenshot"),
+    QUICK_SETTINGS("Quick Settings"),
+    LOCK_SCREEN("Lock Screen")
 }
 
 enum class SafeGestureDirection(val label: String) {
@@ -718,6 +720,15 @@ object JarvisAccessibilityBridge {
         }
     }
 
+    suspend fun longPressAtCoordinate(x: Int, y: Int, holdMs: Long = 620L): AccessibilityActionResult {
+        val service = serviceRef?.get()
+            ?: return AccessibilityActionResult(false, "Accessibility Service is disabled.")
+        return withContext(Dispatchers.Main) {
+            runCatching { service.executeLongPressAtCoordinate(x, y, holdMs) }
+                .getOrElse { AccessibilityActionResult(false, it.localizedMessage ?: "Long press failed") }
+        }
+    }
+
     suspend fun tapElementWithFallback(x: Int, y: Int, label: String = ""): AccessibilityActionResult {
         val service = serviceRef?.get()
             ?: return AccessibilityActionResult(false, "Accessibility Service is disabled.")
@@ -791,6 +802,20 @@ object JarvisAccessibilityBridge {
         return withContext(Dispatchers.Main) {
             runCatching { service.executeSubmitInputAction(queryHint) }.getOrDefault(false)
         }
+    }
+
+    suspend fun clearRamRecents(): AccessibilityActionResult {
+        val service = serviceRef?.get()
+            ?: return AccessibilityActionResult(false, "Jarvis Accessibility Service is disabled.")
+        return runCatching { service.executeClearRamRecents() }
+            .getOrElse { AccessibilityActionResult(false, it.localizedMessage ?: "RAM clear failed") }
+    }
+
+    suspend fun clearAllNotifications(): AccessibilityActionResult {
+        val service = serviceRef?.get()
+            ?: return AccessibilityActionResult(false, "Jarvis Accessibility Service is disabled.")
+        return runCatching { service.executeClearAllNotifications() }
+            .getOrElse { AccessibilityActionResult(false, it.localizedMessage ?: "Notification clear failed") }
     }
 
     fun launchActivityIntent(intent: android.content.Intent): Boolean {

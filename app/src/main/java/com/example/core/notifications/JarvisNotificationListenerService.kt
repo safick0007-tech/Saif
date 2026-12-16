@@ -25,6 +25,30 @@ private const val TAG = "JarvisNotifListener"
  */
 class JarvisNotificationListenerService : NotificationListenerService() {
 
+    companion object {
+        @Volatile
+        private var activeListener: java.lang.ref.WeakReference<JarvisNotificationListenerService>? = null
+
+        fun clearAllCancelableNotifications(): Boolean {
+            val svc = activeListener?.get() ?: return false
+            return runCatching {
+                val active = svc.activeNotifications ?: return@runCatching false
+                var cleared = 0
+                for (sbn in active) {
+                    val isOngoing = (sbn.notification.flags and Notification.FLAG_ONGOING_EVENT) != 0
+                    if (!sbn.isOngoing && !isOngoing && sbn.packageName != svc.packageName) {
+                        svc.cancelNotification(sbn.key)
+                        cleared++
+                    }
+                }
+                if (cleared == 0) {
+                    svc.cancelAllNotifications()
+                }
+                true
+            }.getOrDefault(false)
+        }
+    }
+
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     @Volatile
@@ -35,17 +59,20 @@ class JarvisNotificationListenerService : NotificationListenerService() {
 
     override fun onListenerConnected() {
         super.onListenerConnected()
+        activeListener = java.lang.ref.WeakReference(this)
         NotificationReaderBridge.onServiceConnected()
         Log.i(TAG, "JarvisNotificationListenerService connected.")
     }
 
     override fun onListenerDisconnected() {
         super.onListenerDisconnected()
+        activeListener = null
         NotificationReaderBridge.onServiceDisconnected()
         Log.i(TAG, "JarvisNotificationListenerService disconnected.")
     }
 
     override fun onDestroy() {
+        activeListener = null
         serviceScope.cancel()
         NotificationReaderBridge.onServiceDisconnected()
         super.onDestroy()

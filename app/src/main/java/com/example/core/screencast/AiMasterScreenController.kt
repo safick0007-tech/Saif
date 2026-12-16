@@ -2,6 +2,7 @@ package com.example.core.screencast
 
 import android.util.Log
 import com.example.core.DeviceActionsController
+import com.example.core.RingerModeTarget
 import com.example.core.accessibility.AccessibilitySafetyShield
 import com.example.core.accessibility.JarvisAccessibilityBridge
 import com.example.core.accessibility.SafeGestureDirection
@@ -63,12 +64,12 @@ class AiMasterScreenController(
                     .put("type", "STRING")
                     .put(
                         "description",
-                        "One of: OPEN_APP, YOUTUBE_SEARCH, YOUTUBE_PLAY, WEB_SEARCH, OPEN_URL, TAP_ELEMENT, TAP_TEXT, TAP_COORDINATE, TYPE_TEXT, SCROLL, GLOBAL_ACTION, FLASHLIGHT_ON, FLASHLIGHT_OFF, OPEN_ACCESSIBILITY_SETTINGS"
+                        "One of: OPEN_APP, YOUTUBE_SEARCH, YOUTUBE_PLAY, WEB_SEARCH, OPEN_URL, TAP_ELEMENT, TAP_TEXT, TAP_COORDINATE, LONG_PRESS_ELEMENT, LONG_PRESS_COORDINATE, TYPE_TEXT, SCROLL, GLOBAL_ACTION, CLEAR_RAM, CLEAR_NOTIFICATIONS, TAKE_SCREENSHOT, VOLUME_UP, VOLUME_DOWN, VOLUME_MUTE, RINGER_MODE, WIFI_SETTINGS, BLUETOOTH_SETTINGS, SYSTEM_SETTINGS, FLASHLIGHT_ON, FLASHLIGHT_OFF, OPEN_ACCESSIBILITY_SETTINGS"
                     )
             )
             put(
                 "appName",
-                JSONObject().put("type", "STRING").put("description", "App name for OPEN_APP (e.g. WhatsApp, YouTube, Facebook, Chrome, Play Store)")
+                JSONObject().put("type", "STRING").put("description", "App name for OPEN_APP (e.g. WhatsApp, YouTube, Facebook, Chrome, Play Store) or target for SYSTEM_SETTINGS (wifi, bluetooth, display, brightness, sound, settings)")
             )
             put(
                 "elementId",
@@ -92,7 +93,10 @@ class AiMasterScreenController(
             )
             put(
                 "direction",
-                JSONObject().put("type", "STRING").put("description", "For SCROLL: DOWN, UP, LEFT, RIGHT. For GLOBAL_ACTION: BACK, HOME, RECENTS, NOTIFICATIONS")
+                JSONObject().put("type", "STRING").put(
+                    "description",
+                    "For SCROLL: DOWN, UP, RIGHT (go to the RIGHT home screen page / next tab), LEFT (go to the LEFT home screen page / previous tab). For GLOBAL_ACTION: BACK, HOME, RECENTS, NOTIFICATIONS, QUICK_SETTINGS, LOCK_SCREEN, SCREENSHOT. For RINGER_MODE: SILENT, VIBRATE, NORMAL"
+                )
             )
             put(
                 "urlOrQuery",
@@ -104,7 +108,7 @@ class AiMasterScreenController(
             put("name", "perform_phone_action")
                     .put(
                         "description",
-                        "Executes a real Android phone action (open an app, tap a button, type/search text inside ANY app, scroll, go back/home, play YouTube, web search, flashlight) ONLY when the user explicitly requests that action."
+                        "Executes a real Android phone action (open an app, tap or long-press ANY screen item, type/search inside ANY app, scroll/swipe Home Screen pages left or right, go back/home/quick settings/lock screen, clear RAM/recents, clear all notifications, screenshot, volume, ringer mode, Wi-Fi/Bluetooth/System settings, YouTube, web search, flashlight) ONLY when the user explicitly requests that action."
                     )
                     .put(
                         "parameters",
@@ -211,8 +215,13 @@ class AiMasterScreenController(
         }
 
         val outcome = executeSingleMasterAction(step, latestSnapshot)
-        // Clear snapshot after navigation/input-submit so next step refreshes cleanly
-        if (step.type.uppercase(Locale.ROOT) in setOf("OPEN_APP", "TAP_ELEMENT", "TAP_TEXT", "TAP_COORDINATE", "SCROLL", "GLOBAL_ACTION", "TYPE_TEXT")) {
+        // Clear snapshot after navigation/input-submit/system clear so next step refreshes cleanly
+        if (step.type.uppercase(Locale.ROOT) in setOf(
+                "OPEN_APP", "TAP_ELEMENT", "TAP_TEXT", "TAP_COORDINATE",
+                "LONG_PRESS_ELEMENT", "LONG_PRESS_COORDINATE",
+                "SCROLL", "GLOBAL_ACTION", "TYPE_TEXT", "CLEAR_RAM", "CLEAR_NOTIFICATIONS"
+            )
+        ) {
             latestSnapshot = InteractiveScreenSnapshot(success = false)
         }
         Log.d(MASTER_TAG, "Tool action ${step.type} -> $outcome")
@@ -278,6 +287,26 @@ class AiMasterScreenController(
                     ""
                 }
             }
+            "LONG_PRESS_ELEMENT" -> {
+                val elem = snapshot.elements.firstOrNull { it.id == act.elementId }
+                if (elem != null) {
+                    val res = JarvisAccessibilityBridge.longPressAtCoordinate(elem.centerX, elem.centerY)
+                    if (res.success) "লং প্রেস: ${elem.label.take(20)}" else "লং প্রেস ব্যর্থ"
+                } else if (act.x >= 0 && act.y >= 0) {
+                    val res = JarvisAccessibilityBridge.longPressAtCoordinate(act.x, act.y)
+                    if (res.success) "লং প্রেস (${act.x}, ${act.y})" else "লং প্রেস ব্যর্থ"
+                } else {
+                    ""
+                }
+            }
+            "LONG_PRESS_COORDINATE" -> {
+                if (act.x >= 0 && act.y >= 0) {
+                    val res = JarvisAccessibilityBridge.longPressAtCoordinate(act.x, act.y)
+                    if (res.success) "লং প্রেস (${act.x}, ${act.y})" else "লং প্রেস ব্যর্থ"
+                } else {
+                    ""
+                }
+            }
             "TAP_TEXT" -> {
                 val label = act.text.trim()
                 if (label.isBlank()) return ""
@@ -331,24 +360,94 @@ class AiMasterScreenController(
                 if (res.success) "টাইপ: ${textToWrite.take(24)}" else "টেক্সট বক্স পাওয়া যায়নি"
             }
             "SCROLL" -> {
-                val dir = when (act.direction.uppercase(Locale.ROOT)) {
-                    "UP" -> SafeGestureDirection.SCROLL_UP
-                    "LEFT" -> SafeGestureDirection.SWIPE_LEFT
-                    "RIGHT" -> SafeGestureDirection.SWIPE_RIGHT
+                // Visual/Viewport semantics:
+                // "RIGHT" (ডানদিকে যাও) moves viewport to the RIGHT page -> finger drags Right-to-Left (SWIPE_LEFT)
+                // "LEFT"  (বাঁদিকে যাও)  moves viewport to the LEFT page  -> finger drags Left-to-Right (SWIPE_RIGHT)
+                val normalizedDir = act.direction.uppercase(Locale.ROOT).trim()
+                val dir = when (normalizedDir) {
+                    "UP", "SCROLL_UP" -> SafeGestureDirection.SCROLL_UP
+                    "RIGHT", "PAGE_RIGHT", "NEXT" -> SafeGestureDirection.SWIPE_LEFT
+                    "LEFT", "PAGE_LEFT", "PREV" -> SafeGestureDirection.SWIPE_RIGHT
                     else -> SafeGestureDirection.SCROLL_DOWN
                 }
                 val res = JarvisAccessibilityBridge.performGesture(dir)
-                if (res.success) "স্ক্রল: ${dir.label}" else ""
+                if (res.success) {
+                    when (dir) {
+                        SafeGestureDirection.SWIPE_LEFT -> "ডানদিকে স্ক্রল করা হয়েছে"
+                        SafeGestureDirection.SWIPE_RIGHT -> "বাঁদিকে স্ক্রল করা হয়েছে"
+                        SafeGestureDirection.SCROLL_UP -> "উপরে স্ক্রল করা হয়েছে"
+                        SafeGestureDirection.SCROLL_DOWN -> "নিচে স্ক্রল করা হয়েছে"
+                    }
+                } else ""
             }
             "GLOBAL_ACTION" -> {
-                val ga = when (act.direction.ifBlank { act.text }.uppercase(Locale.ROOT)) {
+                val ga = when (act.direction.ifBlank { act.text }.uppercase(Locale.ROOT).trim()) {
                     "HOME" -> SafeGlobalAction.HOME
                     "RECENTS" -> SafeGlobalAction.RECENTS
                     "NOTIFICATIONS" -> SafeGlobalAction.NOTIFICATIONS
+                    "QUICK_SETTINGS", "QUICKSETTINGS", "CONTROL_CENTER" -> SafeGlobalAction.QUICK_SETTINGS
+                    "LOCK_SCREEN", "LOCK", "POWER_OFF_SCREEN" -> SafeGlobalAction.LOCK_SCREEN
+                    "SCREENSHOT" -> SafeGlobalAction.SCREENSHOT
                     else -> SafeGlobalAction.BACK
                 }
                 val res = JarvisAccessibilityBridge.performGlobalAction(ga)
                 if (res.success) ga.label else ""
+            }
+            "CLEAR_RAM" -> {
+                val res = JarvisAccessibilityBridge.clearRamRecents()
+                if (res.success) {
+                    res.message.ifBlank { "র‍্যাম ও রিসেন্ট অ্যাপ পরিষ্কার করা হয়েছে" }
+                } else {
+                    res.message.ifBlank { "র‍্যাম পরিষ্কার করা ব্যর্থ" }
+                }
+            }
+            "CLEAR_NOTIFICATIONS" -> {
+                val res = JarvisAccessibilityBridge.clearAllNotifications()
+                if (res.success) {
+                    res.message.ifBlank { "সব নোটিফিকেশন ক্লিয়ার করা হয়েছে" }
+                } else {
+                    res.message.ifBlank { "নোটিফিকেশন পরিষ্কার করা ব্যর্থ" }
+                }
+            }
+            "TAKE_SCREENSHOT" -> {
+                val res = JarvisAccessibilityBridge.performGlobalAction(SafeGlobalAction.SCREENSHOT)
+                if (res.success) "স্ক্রিনশট নেওয়া হয়েছে" else "স্ক্রিনশট নেওয়া ব্যর্থ"
+            }
+            "VOLUME_UP" -> {
+                val next = (deviceActions.getMediaVolumePercent() + 15).coerceAtMost(100)
+                val res = deviceActions.setMediaVolumePercent(next)
+                if (res.success) "ভলিউম $next% করা হয়েছে" else "ভলিউম বাড়ানো ব্যর্থ"
+            }
+            "VOLUME_DOWN" -> {
+                val next = (deviceActions.getMediaVolumePercent() - 15).coerceAtLeast(0)
+                val res = deviceActions.setMediaVolumePercent(next)
+                if (res.success) "ভলিউম $next% করা হয়েছে" else "ভলিউম কমানো ব্যর্থ"
+            }
+            "VOLUME_MUTE" -> {
+                val res = deviceActions.setMediaVolumePercent(0)
+                if (res.success) "সাউন্ড মিউট করা হয়েছে" else "মিউট করা ব্যর্থ"
+            }
+            "RINGER_MODE" -> {
+                val target = when (act.direction.ifBlank { act.text }.uppercase(Locale.ROOT).trim()) {
+                    "SILENT", "MUTE" -> RingerModeTarget.SILENT
+                    "VIBRATE" -> RingerModeTarget.VIBRATE
+                    else -> RingerModeTarget.NORMAL
+                }
+                val res = deviceActions.setRingerMode(target, isBangla = true)
+                res.message.ifBlank { if (res.success) "রিং মোড পরিবর্তন হয়েছে" else "রিং মোড পরিবর্তন ব্যর্থ" }
+            }
+            "WIFI_SETTINGS" -> {
+                val res = deviceActions.openSystemSettings("wifi")
+                if (res.success) "ওয়াই-ফাই সেটিংস খোলা হয়েছে" else "ওয়াই-ফাই সেটিংস খোলা ব্যর্থ"
+            }
+            "BLUETOOTH_SETTINGS" -> {
+                val res = deviceActions.openSystemSettings("bluetooth")
+                if (res.success) "ব্লুটুথ সেটিংস খোলা হয়েছে" else "ব্লুটুথ সেটিংস খোলা ব্যর্থ"
+            }
+            "SYSTEM_SETTINGS" -> {
+                val target = act.appName.ifBlank { act.text }.ifBlank { "settings" }
+                val res = deviceActions.openSystemSettings(target)
+                if (res.success) "$target সেটিংস খোলা হয়েছে" else "সেটিংস খোলা ব্যর্থ"
             }
             "FLASHLIGHT_ON" -> {
                 deviceActions.setFlashlight(true)

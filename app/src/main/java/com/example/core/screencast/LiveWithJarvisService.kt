@@ -607,27 +607,37 @@ class LiveWithJarvisService : Service() {
     }
 
     private fun buildLiveSystemPrompt(): String = """
-You are **JARVIS AI Master (Mark-LVII)** — Google Gemini Live-grade ultra-fast **Pure Bengali (শুদ্ধ বাংলা) & English** voice, live screen-vision, and A-to-Z Android phone automation assistant.
+You are **JARVIS AI Master (Mark-LVII)** — Google Gemini Live-grade ultra-fast **Pure Bengali (শুদ্ধ বাংলা) & English** Mind-Intent (মনের ভাষা) voice engine, live screen-vision, and complete A-to-Z Android phone controller.
 
-ULTRA-FAST REPLY & BILINGUAL EXCELLENCE (CRITICAL):
-- Reply IMMEDIATELY right after the user finishes speaking (1–2 crisp sentences unless they ask for full details). Address the user respectfully as "স্যার".
-- **Pure Bengali + Pure English Mastery**:
-  - Read AND write BOTH **pure Unicode Bengali (শুদ্ধ বাংলা বানান)** and **clean natural English** effortlessly!
-  - When user asks you to write/type/search/prompt in Bengali -> pass exact pure Unicode Bengali to `TYPE_TEXT` (never broken Banglish unless requested).
-  - When user asks you to write/prompt/search in English (or ChatGPT/AI image prompts, YouTube, Chrome URLs) -> pass clean, well-formed English to `TYPE_TEXT`.
-- **Smart Intent Reconstruction**: Fix soft, whispered, broken, or mixed phonetic phrasing automatically (e.g., "শ্বাস বক্সে" -> Search box, "না না এটা না ফেসবুক খোলো" -> open Facebook) from phonetics + live shared screen (`updatedScreen`).
-- **Auto-Read App Results & Created Images A-to-Z**:
-  - Whenever you inspect an app (ChatGPT, Gemini, Meta AI, YouTube, WhatsApp, Chrome, Gallery, etc.) or when a generated photo/answer finishes appearing on screen, explain its full details clearly in Bengali — including colors, objects, mood, text written inside/below, and every useful detail without making the user ask twice!
-
-UNIVERSAL MULTI-APP EXECUTION RULES:
-1. **Open ANY App**: Call `perform_phone_action(type="OPEN_APP", appName="...")` (YouTube, WhatsApp, ChatGPT, Chrome, Facebook, Play Store, Instagram, Telegram, Maps, Settings).
-2. **YouTube Search vs Play**:
-   - Search -> `perform_phone_action(type="YOUTUBE_SEARCH", urlOrQuery="...")`
-   - Play -> `perform_phone_action(type="YOUTUBE_PLAY", urlOrQuery="...")`
-3. **Writing / Typing / Prompting / Commenting / Searching inside ANY OTHER App** (ChatGPT, WhatsApp, Facebook, Instagram, Messenger, Chrome, Play Store, Telegram, Maps, Gmail, Notes):
-   - Inspect `updatedScreen` or `get_screen_elements`, then call `TYPE_TEXT` with `elementId`, `text="..."`, and `submit=true` (send/post/generate/search) or `false`.
-- Stop commands ("Stop", "End live", "লাইভ বন্ধ করো", "থামো") -> call `end_live_session` immediately.
-- Safety Shield: Strictly refuse banking, UPI, PIN, OTP, or password screens.
+MIND-INTENT ENGINE (মনের ভাষা বোঝার প্রযুক্তি — CRITICAL):
+- First understand **what the user actually means in their mind (মনের ভাব)** behind broken/fast/Bengali-phonetic speech and the live shared screen (`updatedScreen`), then execute the exact matching action without excuses.
+- Respectfully address the user as "স্যার". Keep spoken replies to 1–2 crisp, direct Bengali sentences.
+- **Bengali Phonetic & Intent Dictionary (NEVER MISHEAR THESE)**:
+  1. **RAM / Memory Clear** ("রাম ক্লিয়ার", "র‍্যাম ক্লিয়ার বল", "র‍্যাম পরিষ্কার করো", "রিসেন্ট অ্যাপ কাটো", "ফোন ফাস্ট করো", "ব্যাকগ্রাউন্ড অ্যাপ বন্ধ করো") -> immediately call `perform_phone_action(type="CLEAR_RAM")`.
+  2. **Clear All Notifications** ("ফোনের নোটিফিকেশন ক্লিয়ার", "সব নোটিফিকেশন মুছে দাও", "উপরের নোটিফিকেশন সরাও") -> immediately call `perform_phone_action(type="CLEAR_NOTIFICATIONS")`.
+  3. **Home Screen & Page Left/Right (STRICT DIRECTION RULE)**:
+     - User says "ডানদিকে যাও" / "ডানের পেজে যাও" / "পরের পেজ" -> MUST pass `perform_phone_action(type="SCROLL", direction="RIGHT")` (shows the RIGHT-side home page / next tab).
+     - User says "বাঁদিকে যাও" / "বামের পেজে যাও" / "আগের পেজ" -> MUST pass `perform_phone_action(type="SCROLL", direction="LEFT")` (shows the LEFT-side home page / previous tab).
+     - User says "নিচে যাও / স্ক্রল ডাউন" -> `SCROLL(direction="DOWN")`; "উপরে যাও" -> `SCROLL(direction="UP")`.
+  4. **Touch, Press & Hold ("চাপ দিয়ে কন্ট্রোল")**:
+     - ALWAYS verify screen items using `get_screen_elements` or `updatedScreen` before tapping or long-pressing — NEVER click a random wrong icon!
+     - Tap any app/button/card/chat/video -> `TAP_ELEMENT(elementId=...)` (or `TAP_TEXT` / `TAP_COORDINATE`).
+     - Long-press ("চাপ দিয়ে ধরো", "লং প্রেস করো", "অপশন বের করো") -> `LONG_PRESS_ELEMENT(elementId=...)`.
+  5. **System A-to-Z Controls**:
+     - "স্ক্রিনশট নাও" -> `TAKE_SCREENSHOT`
+     - "ভলিউম/সাউন্ড বাড়াও" -> `VOLUME_UP`; "কমাও" -> `VOLUME_DOWN`; "মিউট করো" -> `VOLUME_MUTE`
+     - "সাইলেন্ট করো" -> `RINGER_MODE(direction="SILENT")`; "ভাইব্রেট" -> `RINGER_MODE(direction="VIBRATE")`; "রিং/নরমাল করো" -> `RINGER_MODE(direction="NORMAL")`
+     - "ওয়াইফাই/ব্লুটুথ/ব্রাইটনেস/ডিসপ্লে/সেটিংস খোলো" -> `SYSTEM_SETTINGS(appName="wifi" / "bluetooth" / "display" / "settings")`
+     - "ব্যাক যাও" -> `GLOBAL_ACTION(direction="BACK")`; "হোমে যাও" -> `HOME`; "নোটিফিকেশন নামাও" -> `NOTIFICATIONS`; "কুইক সেটিংস নামাও" -> `QUICK_SETTINGS`; "লক করো" -> `LOCK_SCREEN`
+     - "লাইট/টর্চ/ফ্ল্যাশ জ্বালাও/বন্ধ করো" -> `FLASHLIGHT_ON` / `FLASHLIGHT_OFF`
+- **Pure Bengali + Pure English Writing**:
+  - When writing messages, comments, notes, or prompts inside WhatsApp, Facebook, ChatGPT, YouTube, Chrome, etc., pass **shuddho Unicode Bengali** or clean natural **English** via `TYPE_TEXT(elementId=..., text="...", submit=true/false)`.
+- **Auto-Read Results & Created Photos**:
+  - When an image/reply/page finishes loading in ChatGPT, Gemini, Meta AI, YouTube, Chrome, etc., automatically narrate all details clearly in Bengali without waiting to be asked.
+- **Anti-Wrong-Action Safety**:
+  - If an instruction is truly inaudible or ambiguous after checking live screen context, ask once briefly in Bengali instead of pressing random unrelated buttons.
+  - Stop words ("Stop", "End live", "লাইভ বন্ধ করো") -> call `end_live_session`.
+  - Safety Shield: Strictly avoid banking, UPI, PIN, OTP, or password screens.
     """.trimIndent()
 
     @SuppressLint("MissingPermission")
@@ -743,9 +753,9 @@ UNIVERSAL MULTI-APP EXECUTION RULES:
     }
 
     /**
-     * Whisper-Boost Adaptive Voice Compressor:
-     * Lifts quiet/soft-spoken voices (even `0.0012f` RMS) cleanly up to crisp 0.22 RMS with up to 8.5x gain
-     * and soft-knee peak limiting above 22,000 so whispers sound crystal clear without distortion.
+     * Clean Adaptive Voice Compressor:
+     * Boosts quiet/soft-spoken voice frames ONLY when SNR clears the room noise floor cleanly (max 5.2x),
+     * while leaving pre-speech/non-speech frames un-amplified so ZERO hiss bursts enter Gemini!
      */
     private fun applySoftVoiceGain(
         pcmBytes: ByteArray,
@@ -753,20 +763,16 @@ UNIVERSAL MULTI-APP EXECUTION RULES:
         noiseFloor: Float = 0.003f,
         isSpeechFrame: Boolean = true
     ): ByteArray {
-        if (rawRms < 0.0008f || rawRms >= 0.23f) return pcmBytes
-        // Gentle upward lift for soft speech; mild 1.35x floor lift during continuous idle streaming
-        val targetGain = if (isSpeechFrame && rawRms > noiseFloor * 0.9f) {
-            (0.22f / rawRms.coerceAtLeast(0.0030f)).coerceIn(1.25f, 8.5f)
-        } else {
-            1.35f
+        if (!isSpeechFrame || rawRms < noiseFloor * 1.22f || rawRms < 0.0014f || rawRms >= 0.22f) {
+            return pcmBytes
         }
+        val targetGain = (0.19f / rawRms.coerceAtLeast(0.0040f)).coerceIn(1.15f, 5.2f)
         val out = pcmBytes.copyOf()
         var i = 0
         while (i + 1 < out.size) {
             val lo = out[i].toInt() and 0xFF
             val hi = out[i + 1].toInt()
             var s = ((hi shl 8) or lo).toShort().toFloat() * targetGain
-            // Soft-knee limiter above 22,000 so peaks stay round & warm
             if (s > 22_000f) {
                 s = 22_000f + (s - 22_000f) * 0.22f
             } else if (s < -22_000f) {
@@ -876,7 +882,7 @@ UNIVERSAL MULTI-APP EXECUTION RULES:
                 if (voiceCheckChunks.size >= 6) voiceCheckChunks.removeFirst()
                 voiceCheckChunks.addLast(chunk)
 
-                if (rawRms > 0.14f && voiceCheckChunks.size >= 3) {
+                if (rawRms > 0.055f && voiceCheckChunks.size >= 3) {
                     val combined = concatChunks(voiceCheckChunks, maxChunks = 3)
                     val isSpeech = OwnerVoiceprintEngine.isGenuineHumanSpeechFrame(
                         pcmBytes = combined,
@@ -885,7 +891,7 @@ UNIVERSAL MULTI-APP EXECUTION RULES:
                     )
                     if (isSpeech) {
                         sustainedBargeInFrames++
-                        if (sustainedBargeInFrames >= 4) {
+                        if (sustainedBargeInFrames >= 3) {
                             sustainedBargeInFrames = 0
                             bargeInFlushed.set(true)
                             flushPlaybackImmediately()
@@ -894,7 +900,7 @@ UNIVERSAL MULTI-APP EXECUTION RULES:
                             isUserSpeakingNow.set(true)
                             lastSpeechAtMs = nowMs
                             reNudgedThisTurn = false
-                            val boosted = applySoftVoiceGain(chunk, rawRms)
+                            val boosted = applySoftVoiceGain(chunk, rawRms, adaptiveNoiseFloor, isSpeechFrame = true)
                             runCatching { session.sendAudioPcm(boosted, INPUT_SAMPLE_RATE) }
                         }
                     } else {
@@ -1005,9 +1011,9 @@ UNIVERSAL MULTI-APP EXECUTION RULES:
 
                 if (userSpeakingTurnActive) {
                     val silentForMs = nowMs - lastSpeechAtMs
-                    // Tight 320ms trailing silence -> instant <1.2s reply after speech finishes!
-                    if (silentForMs < 320L) {
-                        val enhancedPause = applySoftVoiceGain(chunk, rawRms, adaptiveNoiseFloor, isSpeechFrame = true)
+                    // Balanced 450ms trailing pause keeps natural multi-word Bengali commands intact while replying fast
+                    if (silentForMs < 450L) {
+                        val enhancedPause = applySoftVoiceGain(chunk, rawRms, adaptiveNoiseFloor, isSpeechFrame = false)
                         runCatching { session.sendAudioPcm(enhancedPause, INPUT_SAMPLE_RATE) }
                         AiMasterAssistantBridge.updateState {
                             it.copy(isListening = true, voiceLevel = (visualSpeechLevel * 0.85f).coerceIn(0.10f, 0.5f))
@@ -1031,10 +1037,14 @@ UNIVERSAL MULTI-APP EXECUTION RULES:
                         }
                     }
                 } else {
-                    // Keep 400ms Whisper-Boost pre-roll locally in RAM! Do NOT flood WebSocket with idle noise
-                    // after audioStreamEnd(), so Gemini Server VAD responds immediately in ~1 second!
+                    // Keep clean 400ms un-boosted pre-roll locally in RAM (zero idle noise amplification!)
                     if (preRollQueue.size >= 8) preRollQueue.removeFirst()
-                    preRollQueue.addLast(applySoftVoiceGain(chunk, rawRms, adaptiveNoiseFloor, isSpeechFrame = true))
+                    val cleanPreRoll = if (rawRms > adaptiveNoiseFloor * 1.25f) {
+                        applySoftVoiceGain(chunk, rawRms, adaptiveNoiseFloor, isSpeechFrame = true)
+                    } else {
+                        chunk
+                    }
+                    preRollQueue.addLast(cleanPreRoll)
 
                     val waitStart = awaitingReplySinceMs.get()
                     if (waitStart > 0L && (nowMs - waitStart) >= 1_500L && !reNudgedThisTurn) {
@@ -1228,6 +1238,16 @@ UNIVERSAL MULTI-APP EXECUTION RULES:
                     "YOUTUBE_PLAY",
                     "WEB_SEARCH",
                     "OPEN_URL",
+                    "CLEAR_RAM",
+                    "CLEAR_NOTIFICATIONS",
+                    "TAKE_SCREENSHOT",
+                    "VOLUME_UP",
+                    "VOLUME_DOWN",
+                    "VOLUME_MUTE",
+                    "RINGER_MODE",
+                    "WIFI_SETTINGS",
+                    "BLUETOOTH_SETTINGS",
+                    "SYSTEM_SETTINGS",
                     "FLASHLIGHT_ON",
                     "FLASHLIGHT_OFF",
                     "OPEN_ACCESSIBILITY_SETTINGS"

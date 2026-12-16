@@ -641,6 +641,14 @@ class JarvisAccessibilityService : AccessibilityService() {
             SafeGlobalAction.HOME -> GLOBAL_ACTION_HOME
             SafeGlobalAction.RECENTS -> GLOBAL_ACTION_RECENTS
             SafeGlobalAction.NOTIFICATIONS -> GLOBAL_ACTION_NOTIFICATIONS
+            SafeGlobalAction.QUICK_SETTINGS -> GLOBAL_ACTION_QUICK_SETTINGS
+            SafeGlobalAction.LOCK_SCREEN -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    GLOBAL_ACTION_LOCK_SCREEN
+                } else {
+                    return AccessibilityActionResult(false, "Lock screen requires Android 9 or newer.")
+                }
+            }
             SafeGlobalAction.SCREENSHOT -> {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     GLOBAL_ACTION_TAKE_SCREENSHOT
@@ -1390,7 +1398,12 @@ class JarvisAccessibilityService : AccessibilityService() {
         val elements = mutableListOf<com.example.core.appagent.ScreenUiElement>()
         val seenKeys = HashSet<String>()
         val queue = ArrayDeque<AccessibilityNodeInfo>()
-        getSafeApplicationRoots(root).forEach { queue.addLast(it) }
+        val roots = if (rootPkg == "com.android.systemui") {
+            getAllVisibleRootsIncludingSystem(root)
+        } else {
+            getSafeApplicationRoots(root)
+        }
+        roots.forEach { queue.addLast(it) }
         var visited = 0
 
         while (queue.isNotEmpty() && visited < 580 && elements.size < 65) {
@@ -1398,7 +1411,8 @@ class JarvisAccessibilityService : AccessibilityService() {
             visited++
 
             val nodePkg = node.packageName?.toString().orEmpty()
-            if (nodePkg == "com.android.systemui" || nodePkg == packageName) continue
+            if (nodePkg == packageName) continue
+            if (nodePkg == "com.android.systemui" && rootPkg != "com.android.systemui") continue
             if (node.isPassword) continue
 
             val viewIdLower = node.viewIdResourceName.orEmpty().lowercase(Locale.ROOT)
@@ -1524,6 +1538,203 @@ class JarvisAccessibilityService : AccessibilityService() {
         return roots
     }
 
+    private fun getAllVisibleRootsIncludingSystem(primaryRoot: AccessibilityNodeInfo? = runCatching { rootInActiveWindow }.getOrNull()): List<AccessibilityNodeInfo> {
+        val roots = mutableListOf<AccessibilityNodeInfo>()
+        if (primaryRoot != null) roots.add(primaryRoot)
+        runCatching {
+            windows.forEach { win ->
+                val r = win.root ?: return@forEach
+                val pkg = r.packageName?.toString().orEmpty()
+                if (pkg.isNotBlank() && pkg != packageName && r != primaryRoot) {
+                    roots.add(r)
+                }
+            }
+        }
+        return roots
+    }
+
+    suspend fun executeClearRamRecents(): AccessibilityActionResult {
+        val opened = withContext(Dispatchers.Main) {
+            runCatching { performGlobalAction(GLOBAL_ACTION_RECENTS) }.getOrDefault(false)
+        }
+        if (!opened) {
+            return AccessibilityActionResult(false, "রিসেন্ট স্ক্রিন খোলা যায়নি")
+        }
+        kotlinx.coroutines.delay(580L)
+
+        val clearIds = listOf(
+            "com.android.systemui:id/clearAnimView",
+            "com.android.systemui:id/clear_all_recents",
+            "com.android.systemui:id/clear_all",
+            "com.android.systemui:id/btn_clear_all",
+            "com.mi.android.globallauncher:id/clearAnimView",
+            "com.miui.home:id/clearAnimView",
+            "com.sec.android.app.launcher:id/clear_all",
+            "com.android.launcher3:id/clear_all"
+        )
+        val clearKeywords = listOf(
+            "clear all", "close all", "clean up", "free up", "clear memory",
+            "সব মুছুন", "সব বন্ধ করুন", "পরিষ্কার"
+        )
+
+        val clicked = withContext(Dispatchers.Main) {
+            val roots = getAllVisibleRootsIncludingSystem()
+            // 1. Try known MIUI / Android Recents Clear button IDs
+            for (r in roots) {
+                for (resId in clearIds) {
+                    val found = runCatching { r.findAccessibilityNodeInfosByViewId(resId) }.getOrNull()
+                    val target = found?.firstOrNull { it.isVisibleToUser && it.isEnabled }
+                    if (target != null) {
+                        val clk = findClickableAncestor(target) ?: target
+                        if (runCatching { clk.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)) {
+                            return@withContext true
+                        }
+                        val rect = android.graphics.Rect()
+                        target.getBoundsInScreen(rect)
+                        if (rect.width() > 4 && rect.height() > 4 &&
+                            executeTapAtCoordinate(rect.centerX(), rect.centerY()).success
+                        ) {
+                            return@withContext true
+                        }
+                    }
+                }
+            }
+            // 2. Try matching label/contentDescription ("Clear all", "Close all", "সব মুছুন", "X")
+            for (r in roots) {
+                for (kw in clearKeywords) {
+                    val m = findMatchingNode(r, kw)?.node
+                    if (m != null && m.isVisibleToUser) {
+                        val clk = findClickableAncestor(m) ?: m
+                        if (runCatching { clk.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)) {
+                            return@withContext true
+                        }
+                        val rect = android.graphics.Rect()
+                        m.getBoundsInScreen(rect)
+                        if (rect.width() > 4 && rect.height() > 4 &&
+                            executeTapAtCoordinate(rect.centerX(), rect.centerY()).success
+                        ) {
+                            return@withContext true
+                        }
+                    }
+                }
+            }
+            // 3. Fallback: isolated bottom-center clickable Clear/X button in MIUI/Android Recents (center 36%..64%, bottom 76%..94%)
+            val metrics = resources.displayMetrics
+            val minX = (metrics.widthPixels * 0.36f).toInt()
+            val maxX = (metrics.widthPixels * 0.64f).toInt()
+            val minY = (metrics.heightPixels * 0.76f).toInt()
+            val maxY = (metrics.heightPixels * 0.94f).toInt()
+            val queue = ArrayDeque<AccessibilityNodeInfo>()
+            roots.forEach { queue.addLast(it) }
+            var visited = 0
+            while (queue.isNotEmpty() && visited < 380) {
+                val n = queue.removeFirst()
+                visited++
+                if (n.isVisibleToUser && n.isEnabled && n.isClickable) {
+                    val rect = android.graphics.Rect()
+                    n.getBoundsInScreen(rect)
+                    if (rect.centerX() in minX..maxX && rect.centerY() in minY..maxY &&
+                        rect.width() in 48..280 && rect.height() in 48..220
+                    ) {
+                        if (runCatching { n.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)) {
+                            return@withContext true
+                        }
+                    }
+                }
+                for (i in 0 until n.childCount) {
+                    n.getChild(i)?.let { queue.addLast(it) }
+                }
+            }
+            false
+        }
+
+        kotlinx.coroutines.delay(350L)
+        if (!clicked) {
+            withContext(Dispatchers.Main) {
+                runCatching { performGlobalAction(GLOBAL_ACTION_HOME) }
+            }
+        }
+        return AccessibilityActionResult(
+            success = clicked,
+            message = if (clicked) "র‍্যাম ও ব্যাকগ্রাউন্ড অ্যাপ ক্লিয়ার করা হয়েছে" else "রিসেন্ট স্ক্রিনে কোনো রানিং অ্যাপ পাওয়া যায়নি বা ক্লিয়ার বাটন মেলেনি"
+        )
+    }
+
+    suspend fun executeClearAllNotifications(): AccessibilityActionResult {
+        val listenerCleared = com.example.core.notifications.JarvisNotificationListenerService.clearAllCancelableNotifications()
+        val opened = withContext(Dispatchers.Main) {
+            runCatching { performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS) }.getOrDefault(false)
+        }
+        if (!opened) {
+            return if (listenerCleared) {
+                AccessibilityActionResult(true, "সব নোটিফিকেশন ক্লিয়ার করা হয়েছে")
+            } else {
+                AccessibilityActionResult(false, "নোটিফিকেশন প্যানেল খোলা যায়নি")
+            }
+        }
+        kotlinx.coroutines.delay(560L)
+
+        val clearIds = listOf(
+            "com.android.systemui:id/dismiss_view",
+            "com.android.systemui:id/clear_all",
+            "com.android.systemui:id/notification_clear_all",
+            "com.android.systemui:id/clear_notifications",
+            "com.android.systemui:id/clear_all_notifications"
+        )
+        val clearKeywords = listOf(
+            "clear all", "dismiss all", "clear notifications", "সব মুছুন", "পরিষ্কার", "clear"
+        )
+
+        val uiCleared = withContext(Dispatchers.Main) {
+            val roots = getAllVisibleRootsIncludingSystem()
+            for (r in roots) {
+                for (resId in clearIds) {
+                    val found = runCatching { r.findAccessibilityNodeInfosByViewId(resId) }.getOrNull()
+                    val target = found?.firstOrNull { it.isVisibleToUser && it.isEnabled }
+                    if (target != null) {
+                        val clk = findClickableAncestor(target) ?: target
+                        if (runCatching { clk.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)) {
+                            return@withContext true
+                        }
+                        val rect = android.graphics.Rect()
+                        target.getBoundsInScreen(rect)
+                        if (rect.width() > 4 && rect.height() > 4 &&
+                            executeTapAtCoordinate(rect.centerX(), rect.centerY()).success
+                        ) {
+                            return@withContext true
+                        }
+                    }
+                }
+            }
+            for (r in roots) {
+                for (kw in clearKeywords) {
+                    val m = findMatchingNode(r, kw)?.node
+                    if (m != null && m.isVisibleToUser) {
+                        val clk = findClickableAncestor(m) ?: m
+                        if (runCatching { clk.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)) {
+                            return@withContext true
+                        }
+                    }
+                }
+            }
+            false
+        }
+
+        kotlinx.coroutines.delay(350L)
+        withContext(Dispatchers.Main) {
+            val fgPkg = getActiveForegroundPackageName()
+            if (fgPkg == "com.android.systemui") {
+                runCatching { performGlobalAction(GLOBAL_ACTION_BACK) }
+            }
+        }
+
+        val ok = listenerCleared || uiCleared
+        return AccessibilityActionResult(
+            success = ok,
+            message = if (ok) "সব নোটিফিকেশন ক্লিয়ার করা হয়েছে" else "নোটিফিকেশন প্যানেলে ক্লিয়ার করার মতো কোনো নোটিফিকেশন নেই"
+        )
+    }
+
     fun getActiveForegroundPackageName(): String {
         val rootPkg = runCatching { rootInActiveWindow?.packageName?.toString()?.trim().orEmpty() }.getOrDefault("")
         return rootPkg.ifBlank { currentForegroundPkg }
@@ -1549,10 +1760,35 @@ class JarvisAccessibilityService : AccessibilityService() {
         }
     }
 
+    fun executeLongPressAtCoordinate(x: Int, y: Int, holdMs: Long = 620L): AccessibilityActionResult {
+        val safety = reverifyForegroundSafety()
+        if (safety.isBlocked) {
+            return AccessibilityActionResult(false, safety.reason)
+        }
+        return try {
+            val metrics = resources.displayMetrics
+            val safeX = x.coerceIn(4, (metrics.widthPixels - 4).coerceAtLeast(4)).toFloat()
+            val safeY = y.coerceIn(4, (metrics.heightPixels - 4).coerceAtLeast(4)).toFloat()
+            val path = Path().apply { moveTo(safeX, safeY) }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, holdMs.coerceIn(480L, 1_500L))
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            val ok = dispatchGesture(gesture, null, null)
+            AccessibilityActionResult(ok, if (ok) "Long pressed ($x, $y)" else "Long press failed")
+        } catch (t: Throwable) {
+            Log.w(TAG, "Coordinate long-press failed safely: ${t.message}")
+            AccessibilityActionResult(false, "Long press error: ${t.localizedMessage}")
+        }
+    }
+
     fun performClickAtNodeNear(x: Int, y: Int): Boolean {
         val safety = reverifyForegroundSafety()
         if (safety.isBlocked) return false
-        val roots = getSafeApplicationRoots()
+        val fgPkg = getActiveForegroundPackageName()
+        val roots = if (fgPkg == "com.android.systemui") {
+            getAllVisibleRootsIncludingSystem()
+        } else {
+            getSafeApplicationRoots()
+        }
         if (roots.isEmpty()) return false
 
         var bestNode: AccessibilityNodeInfo? = null

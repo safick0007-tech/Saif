@@ -135,7 +135,10 @@ class AiMasterScreenController(
             .put(endLiveDecl)
     }
 
-    suspend fun readScreenDetailsJson(): JSONObject = withContext(Dispatchers.IO) {
+    suspend fun readScreenDetailsJson(
+        maxElements: Int = 60,
+        maxTextChars: Int = 2_600
+    ): JSONObject = withContext(Dispatchers.IO) {
         val a11yState = JarvisAccessibilityBridge.state.value
         val fgPkg = JarvisAccessibilityBridge.getForegroundPackageName()
         val excluded = JarvisAccessibilityBridge.userExcludedPackages.value
@@ -162,7 +165,7 @@ class AiMasterScreenController(
             .getOrDefault("")
 
         val elementsArr = JSONArray()
-        snapshot.elements.take(60).forEach { el ->
+        snapshot.elements.take(maxElements).forEach { el ->
             elementsArr.put(
                 JSONObject()
                     .put("id", el.id)
@@ -179,7 +182,7 @@ class AiMasterScreenController(
         JSONObject()
             .put("accessibilityEnabled", true)
             .put("foregroundPackage", fgPkg.ifBlank { snapshot.packageName })
-            .put("visibleText", visibleText.take(2_600))
+            .put("visibleText", visibleText.take(maxTextChars))
             .put("elements", elementsArr)
     }
 

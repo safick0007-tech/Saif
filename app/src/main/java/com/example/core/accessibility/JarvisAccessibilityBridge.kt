@@ -730,9 +730,9 @@ object JarvisAccessibilityBridge {
             withContext(Dispatchers.Main) {
                 runCatching { service.executeTapAtCoordinate(x, y) }
             }
-            // Poll up to ~1.1s so expandable search bars & new SearchActivity transitions (YouTube, Play Store, Chrome) acquire focus
-            for (attempt in 0 until 8) {
-                delay(140L)
+            // Poll up to ~900ms in 90ms steps so fast boxes type immediately while SearchActivity transitions still finish reliably
+            for (attempt in 0 until 10) {
+                delay(90L)
                 val ready = withContext(Dispatchers.Main) {
                     runCatching { service.hasVisibleEditableNode() }.getOrDefault(false)
                 }

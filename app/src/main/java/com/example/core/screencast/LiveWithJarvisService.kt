@@ -18,6 +18,7 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import android.os.Build
@@ -146,6 +147,7 @@ class LiveWithJarvisService : Service() {
 
     private val audioRecordLock = Any()
     private var audioRecord: AudioRecord? = null
+    private var acousticEchoCanceler: AcousticEchoCanceler? = null
     private var noiseSuppressor: NoiseSuppressor? = null
     private var automaticGainControl: AutomaticGainControl? = null
     private var audioTrack: AudioTrack? = null
@@ -163,6 +165,8 @@ class LiveWithJarvisService : Service() {
     private val jarvisTranscriptBuffer = StringBuilder()
     private var hpPrevX: Float = 0f
     private var hpPrevY: Float = 0f
+    // Band-pass speech detector state (300Hz..3400Hz energy ratio to isolate close human speech from bass/beats)
+    private var bpLowPrevY: Float = 0f
 
     override fun onCreate() {
         super.onCreate()
@@ -277,8 +281,9 @@ class LiveWithJarvisService : Service() {
             try {
                 // Release wake-word mic completely so HAL has zero conflict before opening AudioRecord
                 JarvisWakeWordService.releaseMicrophoneSync(applicationContext)
-                delay(220L)
-                requestVoiceAudioFocus()
+                delay(140L)
+                // Do NOT hold permanent media-ducking focus so user's YouTube music keeps playing;
+                // focus is requested transiently only when JARVIS speaks!
 
                 val prefsSettings = runCatching {
                     JarvisPreferences(applicationContext).settingsFlow.first()
@@ -445,11 +450,14 @@ FAST A-TO-Z MULTI-STEP IN-APP EXECUTION (CRITICAL):
             INPUT_SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(3_200)
+        ).coerceAtLeast(2_560)
 
+        // Prefer VOICE_COMMUNICATION first: engages hardware AEC + dual-mic beamforming so YouTube/speaker audio is cancelled!
+        // Falls back cleanly to VOICE_RECOGNITION -> MIC -> DEFAULT if OEM firmware mutes a source.
         val sources = intArrayOf(
-            MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
             MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.MIC,
             MediaRecorder.AudioSource.DEFAULT
         )
         var created: AudioRecord? = null
@@ -476,13 +484,19 @@ FAST A-TO-Z MULTI-STEP IN-APP EXECUTION (CRITICAL):
 
         val sid = activeRec.audioSessionId
         runCatching {
+            if (AcousticEchoCanceler.isAvailable()) {
+                acousticEchoCanceler = AcousticEchoCanceler.create(sid)?.apply { enabled = true }
+            }
+        }
+        runCatching {
             if (NoiseSuppressor.isAvailable()) {
                 noiseSuppressor = NoiseSuppressor.create(sid)?.apply { enabled = true }
             }
         }
+        // Keep hardware AGC disabled when available so quiet gaps never pump up background music!
         runCatching {
             if (AutomaticGainControl.isAvailable()) {
-                automaticGainControl = AutomaticGainControl.create(sid)?.apply { enabled = true }
+                automaticGainControl = AutomaticGainControl.create(sid)?.apply { enabled = false }
             }
         }
         runCatching { activeRec.startRecording() }
@@ -490,6 +504,8 @@ FAST A-TO-Z MULTI-STEP IN-APP EXECUTION (CRITICAL):
     }
 
     private fun releaseAudioRecordLocked() {
+        runCatching { acousticEchoCanceler?.release() }
+        acousticEchoCanceler = null
         runCatching { noiseSuppressor?.release() }
         noiseSuppressor = null
         runCatching { automaticGainControl?.release() }
@@ -507,31 +523,52 @@ FAST A-TO-Z MULTI-STEP IN-APP EXECUTION (CRITICAL):
         audioRecord = null
     }
 
-    private fun applyWindHighPassFilter(pcmBytes: ByteArray) {
-        val alpha = 0.968f // ~80Hz single-pole high-pass at 16kHz
+    /**
+     * Applies ~110Hz high-pass filter (strips fan rumble, bass, kick drums & wind) and computes
+     * both broadband RMS and 300-3400Hz speech-band dominance ratio to distinguish user speech from music.
+     */
+    private fun filterWindAndMeasureSpeechBand(pcmBytes: ByteArray): Pair<Float, Float> {
+        val alphaHp = 0.956f // ~110Hz high-pass @ 16kHz (cuts bass/wind while preserving Bengali speech pitch)
+        val alphaLp = 0.56f  // ~2800Hz single-pole low-pass to isolate core vocal formants
         var prevX = hpPrevX
         var prevY = hpPrevY
+        var lpY = bpLowPrevY
+        var totalSumSq = 0.0
+        var bandSumSq = 0.0
+        val samples = pcmBytes.size / 2
         var i = 0
         while (i + 1 < pcmBytes.size) {
             val lo = pcmBytes[i].toInt() and 0xFF
             val hi = pcmBytes[i + 1].toInt()
             val x = ((hi shl 8) or lo).toShort().toFloat()
-            val y = alpha * (prevY + x - prevX)
+            val hp = alphaHp * (prevY + x - prevX)
             prevX = x
-            prevY = y
-            val clamped = y.toInt().coerceIn(-32767, 32767)
+            prevY = hp
+            lpY += alphaLp * (hp - lpY)
+
+            val clamped = hp.toInt().coerceIn(-32767, 32767)
             pcmBytes[i] = (clamped and 0xFF).toByte()
             pcmBytes[i + 1] = ((clamped shr 8) and 0xFF).toByte()
+
+            val normHp = hp / 32768.0
+            val normBp = lpY / 32768.0
+            totalSumSq += normHp * normHp
+            bandSumSq += normBp * normBp
             i += 2
         }
         hpPrevX = prevX
         hpPrevY = prevY
+        bpLowPrevY = lpY
+        val rms = sqrt(totalSumSq / samples.coerceAtLeast(1)).toFloat()
+        val bandRms = sqrt(bandSumSq / samples.coerceAtLeast(1)).toFloat()
+        val speechBandRatio = if (rms > 1e-5f) (bandRms / rms).coerceIn(0f, 1.2f) else 0f
+        return rms to speechBandRatio
     }
 
     private fun applySoftVoiceGain(pcmBytes: ByteArray, rawRms: Float): ByteArray {
-        // Gently amplify quiet/normal voices so Gemini transcribes Bengali speech with high clarity
-        if (rawRms < 0.004f || rawRms >= 0.16f) return pcmBytes
-        val targetGain = (0.14f / rawRms.coerceAtLeast(0.015f)).coerceIn(1.25f, 3.6f)
+        // Gently normalize only confirmed close-mic speech; never boost ultra-quiet background music
+        if (rawRms < 0.008f || rawRms >= 0.16f) return pcmBytes
+        val targetGain = (0.14f / rawRms.coerceAtLeast(0.018f)).coerceIn(1.15f, 3.0f)
         val out = pcmBytes.copyOf()
         var i = 0
         while (i + 1 < out.size) {
@@ -547,15 +584,21 @@ FAST A-TO-Z MULTI-STEP IN-APP EXECUTION (CRITICAL):
     }
 
     private suspend fun runMicLoop(session: DirectGeminiLiveSession) {
-        val frameBytes = ByteArray(2_560) // 80ms @ 16kHz 16-bit mono
-        val silentTailFrame = ByteArray(2_560)
-        val preRollQueue = ArrayDeque<ByteArray>(3)
+        val frameBytes = ByteArray(1_280) // 40ms @ 16kHz 16-bit mono -> ultra-low capture jitter
+        val silentTailFrame = ByteArray(1_280)
+        val preRollQueue = ArrayDeque<ByteArray>(5) // 200ms rolling pre-roll
+        val voiceCheckChunks = ArrayDeque<ByteArray>(8) // 320ms sliding window for harmonicity/owner lock
         var zeroFramesCount = 0
         var sustainedBargeInFrames = 0
         var userSpeakingTurnActive = false
+        var turnStartedAtMs = 0L
         var lastSpeechAtMs = 0L
         var adaptiveNoiseFloor = 0.006f
         var reNudgedThisTurn = false
+        var externalMediaPlaying = false
+        var lastMediaProbeAtMs = 0L
+        var consecutiveNonOwnerWindows = 0
+        var framesSinceVoiceCheck = 0
 
         while (isSessionRunning.get() && serviceScope.isActive) {
             if (isMicMuted.get()) {
@@ -566,8 +609,9 @@ FAST A-TO-Z MULTI-STEP IN-APP EXECUTION (CRITICAL):
                     runCatching { session.sendAudioStreamEnd() }
                 }
                 preRollQueue.clear()
+                voiceCheckChunks.clear()
                 AiMasterAssistantBridge.updateState { it.copy(isListening = false, voiceLevel = 0f) }
-                delay(80L)
+                delay(60L)
                 continue
             }
 
@@ -585,7 +629,7 @@ FAST A-TO-Z MULTI-STEP IN-APP EXECUTION (CRITICAL):
             }
 
             if (bytesRead <= 0) {
-                delay(18L)
+                delay(12L)
                 continue
             }
 
@@ -603,54 +647,63 @@ FAST A-TO-Z MULTI-STEP IN-APP EXECUTION (CRITICAL):
 
             if (!nonZero) {
                 zeroFramesCount++
-                if (zeroFramesCount >= 28 && !isJarvisPlayingAudio.get()) {
+                if (zeroFramesCount >= 40 && !isJarvisPlayingAudio.get()) {
                     zeroFramesCount = 0
-                    val nextSrc = (currentAudioSourceIdx + 1) % 3
+                    val nextSrc = (currentAudioSourceIdx + 1) % 4
                     Log.w(LIVE_TAG, "Detected muted/zero AudioRecord frames — rotating to source #$nextSrc")
                     synchronized(audioRecordLock) {
                         createAndStartAudioRecordLocked(nextSrc)
                     }
-                    delay(60L)
+                    delay(40L)
                 }
                 continue
             }
             zeroFramesCount = 0
 
             val chunk = if (bytesRead == frameBytes.size) frameBytes.copyOf() else frameBytes.copyOf(bytesRead)
-            applyWindHighPassFilter(chunk)
+            val (rawRms, speechBandRatio) = filterWindAndMeasureSpeechBand(chunk)
 
-            var filtSumSq = 0.0
-            for (i in 0 until sampleCount) {
-                val lo = chunk[i * 2].toInt() and 0xFF
-                val hi = chunk[i * 2 + 1].toInt()
-                val s = ((hi shl 8) or lo).toShort().toDouble()
-                filtSumSq += s * s
+            val nowMs = System.currentTimeMillis()
+            if (nowMs - lastMediaProbeAtMs >= 350L) {
+                lastMediaProbeAtMs = nowMs
+                externalMediaPlaying = OwnerVoiceprintEngine.isExternalMediaPlayingOnPhoneSpeaker(
+                    context = applicationContext,
+                    ownActiveMediaPlayers = if (isJarvisPlayingAudio.get()) 1 else 0
+                )
             }
-            val rawRms = (sqrt(filtSumSq / sampleCount.coerceAtLeast(1)) / 32768.0).toFloat()
 
             // Close-speech barge-in while JARVIS is speaking out speaker
             if (isJarvisPlayingAudio.get()) {
                 userSpeakingTurnActive = false
                 isUserSpeakingNow.set(false)
                 preRollQueue.clear()
-                val strongSpeech = rawRms > 0.21f &&
-                    OwnerVoiceprintEngine.isGenuineHumanSpeechFrame(
-                        pcmBytes = chunk,
-                        isExternalMediaPlaying = false,
+                if (voiceCheckChunks.size >= 8) voiceCheckChunks.removeFirst()
+                voiceCheckChunks.addLast(chunk)
+
+                if (rawRms > 0.16f && speechBandRatio >= 0.45f && voiceCheckChunks.size >= 3) {
+                    val combined = concatChunks(voiceCheckChunks)
+                    val isSpeech = OwnerVoiceprintEngine.isGenuineHumanSpeechFrame(
+                        pcmBytes = combined,
+                        isExternalMediaPlaying = true,
                         alreadyHighPassFiltered = true
                     )
-                if (strongSpeech) {
-                    sustainedBargeInFrames++
-                    if (sustainedBargeInFrames >= 4) {
+                    if (isSpeech) {
+                        sustainedBargeInFrames++
+                        if (sustainedBargeInFrames >= 5) {
+                            sustainedBargeInFrames = 0
+                            bargeInFlushed.set(true)
+                            flushPlaybackImmediately()
+                            userSpeakingTurnActive = true
+                            turnStartedAtMs = nowMs
+                            isUserSpeakingNow.set(true)
+                            lastSpeechAtMs = nowMs
+                            reNudgedThisTurn = false
+                            consecutiveNonOwnerWindows = 0
+                            val boosted = applySoftVoiceGain(chunk, rawRms)
+                            runCatching { session.sendAudioPcm(boosted, INPUT_SAMPLE_RATE) }
+                        }
+                    } else {
                         sustainedBargeInFrames = 0
-                        bargeInFlushed.set(true)
-                        flushPlaybackImmediately()
-                        userSpeakingTurnActive = true
-                        isUserSpeakingNow.set(true)
-                        lastSpeechAtMs = System.currentTimeMillis()
-                        reNudgedThisTurn = false
-                        val boosted = applySoftVoiceGain(chunk, rawRms)
-                        runCatching { session.sendAudioPcm(boosted, INPUT_SAMPLE_RATE) }
                     }
                 } else {
                     sustainedBargeInFrames = 0
@@ -659,30 +712,127 @@ FAST A-TO-Z MULTI-STEP IN-APP EXECUTION (CRITICAL):
             }
             sustainedBargeInFrames = 0
 
-            val nowMs = System.currentTimeMillis()
             // Short echo tail right after speaker playback finishes
-            if (playbackEndedAtMs.get() > 0L && (nowMs - playbackEndedAtMs.get()) < 130L) {
+            if (playbackEndedAtMs.get() > 0L && (nowMs - playbackEndedAtMs.get()) < 110L) {
                 preRollQueue.clear()
+                voiceCheckChunks.clear()
                 continue
             }
 
-            // Adaptive local VAD so silent room hum is NEVER streamed to Gemini (cuts 15-20s lag to 1-2s!)
-            val speechStartThreshold = maxOf(adaptiveNoiseFloor * 1.85f, 0.0115f)
-            val speechKeepThreshold = maxOf(adaptiveNoiseFloor * 1.30f, 0.0075f)
-            val isVoiceNow = if (userSpeakingTurnActive) rawRms >= speechKeepThreshold else rawRms >= speechStartThreshold
+            if (voiceCheckChunks.size >= 8) voiceCheckChunks.removeFirst()
+            voiceCheckChunks.addLast(chunk)
+
+            // Music / Background-Noise / YouTube Speaker Bleed Rejection:
+            // When YouTube or room music is playing, raise SNR threshold & verify speech periodicity/formants
+            val musicOrLoudBg = externalMediaPlaying || adaptiveNoiseFloor >= 0.017f
+            val speechStartThreshold = if (musicOrLoudBg) {
+                maxOf(adaptiveNoiseFloor * 1.95f, 0.025f)
+            } else {
+                maxOf(adaptiveNoiseFloor * 1.75f, 0.0115f)
+            }
+            val speechKeepThreshold = if (musicOrLoudBg) {
+                maxOf(adaptiveNoiseFloor * 1.40f, 0.016f)
+            } else {
+                maxOf(adaptiveNoiseFloor * 1.28f, 0.0075f)
+            }
+
+            var isVoiceNow = if (userSpeakingTurnActive) rawRms >= speechKeepThreshold else rawRms >= speechStartThreshold
+
+            // Vocal-band dominance + Pitch harmonicity check when music/noise is present
+            if (isVoiceNow && musicOrLoudBg) {
+                if (speechBandRatio < 0.42f) {
+                    // Predominantly bass/percussion/cymbals — background music, NOT close speech
+                    isVoiceNow = false
+                } else if (!userSpeakingTurnActive && voiceCheckChunks.size >= 3) {
+                    val probePcm = concatChunks(voiceCheckChunks, maxChunks = 4)
+                    val isPitchedHuman = OwnerVoiceprintEngine.isGenuineHumanSpeechFrame(
+                        pcmBytes = probePcm,
+                        isExternalMediaPlaying = externalMediaPlaying,
+                        alreadyHighPassFiltered = true
+                    )
+                    if (!isPitchedHuman) {
+                        isVoiceNow = false
+                    } else if (OwnerVoiceprintEngine.hasEnrolledProfile(applicationContext) && probePcm.size >= 1_024) {
+                        val verify = OwnerVoiceprintEngine.verifyPcm16Bytes(
+                            pcmBytes = probePcm,
+                            context = applicationContext,
+                            strictness = if (externalMediaPlaying) 0.50f else 0.38f,
+                            isExternalMediaPlaying = externalMediaPlaying,
+                            alreadyHighPassFiltered = true
+                        )
+                        if (!verify.isOwner && verify.similarity < 0.44f) {
+                            isVoiceNow = false
+                        }
+                    }
+                }
+            }
 
             if (isVoiceNow) {
                 if (!userSpeakingTurnActive) {
                     userSpeakingTurnActive = true
+                    turnStartedAtMs = nowMs
                     isUserSpeakingNow.set(true)
                     awaitingReplySinceMs.set(0L)
                     reNudgedThisTurn = false
-                    // Flush pre-roll frames first so opening consonant ("জা...", "ইউ...") is 100% preserved
+                    consecutiveNonOwnerWindows = 0
+                    framesSinceVoiceCheck = 0
+                    if (musicOrLoudBg) {
+                        while (preRollQueue.size > 2) preRollQueue.removeFirst()
+                    }
                     while (preRollQueue.isNotEmpty()) {
                         val pre = preRollQueue.removeFirst()
                         runCatching { session.sendAudioPcm(pre, INPUT_SAMPLE_RATE) }
                     }
+                } else if (musicOrLoudBg && OwnerVoiceprintEngine.hasEnrolledProfile(applicationContext)) {
+                    // Ongoing anti-singing guard during active turn so a YouTube singer never hijacks the mic
+                    framesSinceVoiceCheck++
+                    if (framesSinceVoiceCheck >= 6 && voiceCheckChunks.size >= 6) {
+                        framesSinceVoiceCheck = 0
+                        val windowPcm = concatChunks(voiceCheckChunks, maxChunks = 6)
+                        val verify = OwnerVoiceprintEngine.verifyPcm16Bytes(
+                            pcmBytes = windowPcm,
+                            context = applicationContext,
+                            strictness = if (externalMediaPlaying) 0.50f else 0.36f,
+                            isExternalMediaPlaying = externalMediaPlaying,
+                            alreadyHighPassFiltered = true
+                        )
+                        if (!verify.isOwner && verify.similarity < 0.42f) {
+                            consecutiveNonOwnerWindows++
+                            if (consecutiveNonOwnerWindows >= 2) {
+                                // Caught sustained YouTube song/non-owner audio — close turn quietly & adapt floor
+                                userSpeakingTurnActive = false
+                                isUserSpeakingNow.set(false)
+                                preRollQueue.clear()
+                                adaptiveNoiseFloor = (adaptiveNoiseFloor * 0.65f + rawRms * 0.35f).coerceIn(0.006f, 0.060f)
+                                AiMasterAssistantBridge.updateState {
+                                    it.copy(
+                                        isListening = true,
+                                        voiceLevel = 0.08f,
+                                        liveStatusText = "🛡️ মিউজিক ফিল্টার: আপনার কথা শুনছি..."
+                                    )
+                                }
+                                continue
+                            }
+                        } else {
+                            consecutiveNonOwnerWindows = 0
+                        }
+                    }
                 }
+
+                // Prevent sustained background singing from ever holding a turn open > 9 seconds
+                if (nowMs - turnStartedAtMs >= 9_000L) {
+                    userSpeakingTurnActive = false
+                    isUserSpeakingNow.set(false)
+                    preRollQueue.clear()
+                    runCatching {
+                        session.sendAudioPcm(silentTailFrame, INPUT_SAMPLE_RATE)
+                        session.sendAudioStreamEnd()
+                    }
+                    awaitingReplySinceMs.set(nowMs)
+                    adaptiveNoiseFloor = (adaptiveNoiseFloor * 0.70f + rawRms * 0.30f).coerceIn(0.006f, 0.055f)
+                    continue
+                }
+
                 lastSpeechAtMs = nowMs
                 val level = (rawRms * 5.2f).coerceIn(0.10f, 1f)
                 AiMasterAssistantBridge.updateState {
@@ -695,12 +845,14 @@ FAST A-TO-Z MULTI-STEP IN-APP EXECUTION (CRITICAL):
                     Log.w(LIVE_TAG, "Mic send failed: ${t.message}")
                 }
             } else {
-                // Slowly update ambient noise floor when room is quiet
-                adaptiveNoiseFloor = (adaptiveNoiseFloor * 0.94f + rawRms * 0.06f).coerceIn(0.0045f, 0.024f)
+                // Continuously track ambient / speaker music floor on EVERY non-speech/rejected frame (up to 0.060f)
+                val adaptRate = if (rawRms > adaptiveNoiseFloor) 0.08f else 0.14f
+                adaptiveNoiseFloor = (adaptiveNoiseFloor * (1f - adaptRate) + rawRms * adaptRate)
+                    .coerceIn(0.0045f, 0.060f)
 
                 if (userSpeakingTurnActive) {
                     val silentForMs = nowMs - lastSpeechAtMs
-                    if (silentForMs < 380L) {
+                    if (silentForMs < 260L) {
                         // Brief intra-word pause: stream cleanly so Bengali phrasing stays smooth
                         runCatching { session.sendAudioPcm(chunk, INPUT_SAMPLE_RATE) }
                     } else {
@@ -718,30 +870,54 @@ FAST A-TO-Z MULTI-STEP IN-APP EXECUTION (CRITICAL):
                             it.copy(
                                 isListening = true,
                                 voiceLevel = 0.05f,
-                                liveStatusText = "⚡ প্রসেস ও কাজ করছে..."
+                                liveStatusText = "⚡ দ্রুত উত্তর আসছে..."
                             )
                         }
                     }
                 } else {
-                    // Maintain 240ms rolling pre-roll without uploading silence
-                    if (preRollQueue.size >= 3) preRollQueue.removeFirst()
+                    // Maintain 200ms rolling pre-roll without uploading music or silence
+                    if (preRollQueue.size >= 5) preRollQueue.removeFirst()
                     preRollQueue.addLast(applySoftVoiceGain(chunk, rawRms))
 
                     val waitStart = awaitingReplySinceMs.get()
-                    if (waitStart > 0L && (nowMs - waitStart) >= 3_800L && !reNudgedThisTurn) {
+                    if (waitStart > 0L && (nowMs - waitStart) >= 2_200L && !reNudgedThisTurn) {
                         reNudgedThisTurn = true
                         runCatching { session.sendAudioStreamEnd() }
-                    } else if (waitStart > 0L && (nowMs - waitStart) >= 9_000L) {
+                    } else if (waitStart > 0L && (nowMs - waitStart) >= 7_000L) {
                         awaitingReplySinceMs.set(0L)
                         reNudgedThisTurn = false
                     }
 
                     AiMasterAssistantBridge.updateState {
-                        it.copy(isListening = true, voiceLevel = (rawRms * 3.5f).coerceIn(0.04f, 0.25f))
+                        it.copy(
+                            isListening = true,
+                            voiceLevel = if (musicOrLoudBg) 0.06f else (rawRms * 3.5f).coerceIn(0.04f, 0.22f)
+                        )
                     }
                 }
             }
         }
+    }
+
+    private fun concatChunks(queue: ArrayDeque<ByteArray>, maxChunks: Int = queue.size): ByteArray {
+        val count = minOf(maxChunks, queue.size)
+        if (count <= 0) return ByteArray(0)
+        val startIdx = queue.size - count
+        var total = 0
+        var idx = 0
+        for (c in queue) {
+            if (idx++ >= startIdx) total += c.size
+        }
+        val out = ByteArray(total)
+        var pos = 0
+        idx = 0
+        for (c in queue) {
+            if (idx++ >= startIdx) {
+                System.arraycopy(c, 0, out, pos, c.size)
+                pos += c.size
+            }
+        }
+        return out
     }
 
     private suspend fun runReceiveLoop(
@@ -820,9 +996,15 @@ FAST A-TO-Z MULTI-STEP IN-APP EXECUTION (CRITICAL):
                             return
                         }
                         if (needPostActionFrame && isScreenSharing.get() && JarvisAccessibilityBridge.state.value.isOperational) {
-                            val (freshJpeg, _, _) = JarvisAccessibilityBridge.captureLiveScreenJpeg(maxDimPx = 512)
-                            if (freshJpeg != null && freshJpeg.isNotEmpty()) {
-                                session.sendImageFrameJpeg(freshJpeg)
+                            // Fire-and-forget screenshot so tool response processing & voice reply NEVER stall
+                            serviceScope.launch {
+                                delay(220L)
+                                if (isSessionRunning.get() && isScreenSharing.get()) {
+                                    val (freshJpeg, _, _) = JarvisAccessibilityBridge.captureLiveScreenJpeg(maxDimPx = 512)
+                                    if (freshJpeg != null && freshJpeg.isNotEmpty()) {
+                                        session.sendImageFrameJpeg(freshJpeg)
+                                    }
+                                }
                             }
                         }
                     }
@@ -878,19 +1060,26 @@ FAST A-TO-Z MULTI-STEP IN-APP EXECUTION (CRITICAL):
                 val res = screenController.executeToolAction(step)
                 val summary = res.optString("summary", "")
 
-                // Wait cleanly for target window transition / animation, then return fresh UI state
                 val upperType = type.uppercase(Locale.ROOT)
-                val settleMs = when (upperType) {
-                    "OPEN_APP", "YOUTUBE_PLAY", "WEB_SEARCH", "OPEN_URL" -> 620L
-                    "TAP_ELEMENT", "TAP_TEXT", "TAP_COORDINATE", "SCROLL", "GLOBAL_ACTION", "TYPE_TEXT" -> 320L
-                    else -> 180L
+                // One-shot actions (YOUTUBE_PLAY, WEB_SEARCH, OPEN_URL, FLASHLIGHT) respond IMMEDIATELY with zero settle sleep!
+                val isInstantOneShot = upperType in setOf(
+                    "YOUTUBE_PLAY",
+                    "WEB_SEARCH",
+                    "OPEN_URL",
+                    "FLASHLIGHT_ON",
+                    "FLASHLIGHT_OFF",
+                    "OPEN_ACCESSIBILITY_SETTINGS"
+                )
+                val settleMs = when {
+                    isInstantOneShot -> 0L
+                    upperType == "OPEN_APP" -> 360L
+                    upperType in setOf("TAP_ELEMENT", "TAP_TEXT", "TAP_COORDINATE", "SCROLL", "GLOBAL_ACTION", "TYPE_TEXT") -> 180L
+                    else -> 100L
                 }
-                delay(settleMs)
+                if (settleMs > 0L) delay(settleMs)
 
-                if (upperType !in setOf("FLASHLIGHT_ON", "FLASHLIGHT_OFF", "OPEN_ACCESSIBILITY_SETTINGS") &&
-                    JarvisAccessibilityBridge.state.value.isOperational
-                ) {
-                    val updated = screenController.readScreenDetailsJson()
+                if (!isInstantOneShot && JarvisAccessibilityBridge.state.value.isOperational) {
+                    val updated = screenController.readScreenDetailsJson(maxElements = 32, maxTextChars = 1_200)
                     res.put("updatedScreen", updated)
                 }
 
@@ -898,7 +1087,7 @@ FAST A-TO-Z MULTI-STEP IN-APP EXECUTION (CRITICAL):
                 if (summary.isNotBlank()) {
                     AiMasterAssistantBridge.emitTranscriptLog(isUser = false, text = "", actionSummary = summary)
                 }
-                Triple(res, false, true)
+                Triple(res, false, !isInstantOneShot)
             }
 
             "end_live_session" -> {
@@ -996,8 +1185,8 @@ FAST A-TO-Z MULTI-STEP IN-APP EXECUTION (CRITICAL):
             OUTPUT_SAMPLE_RATE,
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(4_096)
-        val alignedBufBytes = ((maxOf(rawMinPlayBuf * 4, 16_384) + 63) / 64) * 64
+        ).coerceAtLeast(2_048)
+        val alignedBufBytes = ((maxOf(rawMinPlayBuf * 2, 4_096) + 63) / 64) * 64
 
         val attrs = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -1015,7 +1204,7 @@ FAST A-TO-Z MULTI-STEP IN-APP EXECUTION (CRITICAL):
             .setTransferMode(AudioTrack.MODE_STREAM)
             .setBufferSizeInBytes(alignedBufBytes)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_NONE)
+            builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
         }
         return builder.build()
     }
@@ -1028,12 +1217,13 @@ FAST A-TO-Z MULTI-STEP IN-APP EXECUTION (CRITICAL):
             while (isSessionRunning.get() && serviceScope.isActive) {
                 val nextChunk = channel.tryReceive().getOrNull()
                 if (nextChunk == null) {
-                    if (isJarvisPlayingAudio.get() && System.currentTimeMillis() - lastChunkAtMs >= 260L) {
+                    if (isJarvisPlayingAudio.get() && System.currentTimeMillis() - lastChunkAtMs >= 220L) {
                         isJarvisPlayingAudio.set(false)
                         playbackEndedAtMs.set(System.currentTimeMillis())
                         AiMasterAssistantBridge.setJarvisSpeaking(false)
+                        abandonVoiceAudioFocus()
                     }
-                    delay(18L)
+                    delay(12L)
                     continue
                 }
                 if (bargeInFlushed.get()) continue
@@ -1042,8 +1232,10 @@ FAST A-TO-Z MULTI-STEP IN-APP EXECUTION (CRITICAL):
                     if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
                         runCatching { track.play() }
                     }
-                    isJarvisPlayingAudio.set(true)
-                    AiMasterAssistantBridge.setJarvisSpeaking(true)
+                    if (isJarvisPlayingAudio.compareAndSet(false, true)) {
+                        requestVoiceAudioFocus()
+                        AiMasterAssistantBridge.setJarvisSpeaking(true)
+                    }
                     var offset = 0
                     while (offset < nextChunk.size && !bargeInFlushed.get() && isSessionRunning.get()) {
                         val written = track.write(
@@ -1056,7 +1248,7 @@ FAST A-TO-Z MULTI-STEP IN-APP EXECUTION (CRITICAL):
                             offset += written
                             lastChunkAtMs = System.currentTimeMillis()
                         } else if (written == 0) {
-                            delay(10L)
+                            delay(8L)
                         } else {
                             break
                         }
@@ -1067,6 +1259,7 @@ FAST A-TO-Z MULTI-STEP IN-APP EXECUTION (CRITICAL):
             isJarvisPlayingAudio.set(false)
             playbackEndedAtMs.set(System.currentTimeMillis())
             AiMasterAssistantBridge.setJarvisSpeaking(false)
+            abandonVoiceAudioFocus()
             runCatching {
                 if (track.state == AudioTrack.STATE_INITIALIZED) {
                     track.pause()
@@ -1095,6 +1288,7 @@ FAST A-TO-Z MULTI-STEP IN-APP EXECUTION (CRITICAL):
         isJarvisPlayingAudio.set(false)
         playbackEndedAtMs.set(System.currentTimeMillis())
         AiMasterAssistantBridge.setJarvisSpeaking(false)
+        abandonVoiceAudioFocus()
     }
 
     private fun isVoiceStopPhrase(text: String): Boolean {
@@ -1114,9 +1308,11 @@ FAST A-TO-Z MULTI-STEP IN-APP EXECUTION (CRITICAL):
             clean.contains("লাইভ বন্ধ")
     }
 
+    @Synchronized
     private fun requestVoiceAudioFocus() {
         val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (audioFocusRequest != null) return
             val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
                 .setAudioAttributes(
                     AudioAttributes.Builder()

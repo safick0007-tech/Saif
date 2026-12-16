@@ -23,6 +23,7 @@ import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -171,6 +172,21 @@ class LiveWithJarvisService : Service() {
     private var playbackChannel: Channel<ByteArray>? = null
 
     private var audioFocusRequest: AudioFocusRequest? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+
+    @Volatile
+    private var proactiveWatchUntilMs: Long = 0L
+
+    @Volatile
+    private var proactiveSawGeneratingState: Boolean = false
+
+    @Volatile
+    private var proactiveTargetPackage: String = ""
+
+    @Volatile
+    private var lastAutoNarratedFingerprint: Long = 0L
+
+    private val isReconnecting = AtomicBoolean(false)
 
     private var sessionJob: Job? = null
     private var micJob: Job? = null
@@ -330,15 +346,34 @@ class LiveWithJarvisService : Service() {
         }
     }
 
+    private fun acquireWakeLock() {
+        runCatching {
+            if (wakeLock?.isHeld == true) return
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "jarvis:live_session_wakelock").apply {
+                setReferenceCounted(false)
+                acquire(60 * 60 * 1000L) // 1 hour safety cap, re-acquired on reconnect
+            }
+        }
+    }
+
+    private fun releaseWakeLock() {
+        runCatching {
+            if (wakeLock?.isHeld == true) {
+                wakeLock?.release()
+            }
+        }
+        wakeLock = null
+    }
+
     private fun startLiveSessionLoop() {
         sessionJob?.cancel()
         sessionJob = serviceScope.launch {
             try {
+                acquireWakeLock()
                 // Release wake-word mic completely so HAL has zero conflict before opening AudioRecord
                 JarvisWakeWordService.releaseMicrophoneSync(applicationContext)
                 delay(140L)
-                // Do NOT hold permanent media-ducking focus so user's YouTube music keeps playing;
-                // focus is requested transiently only when JARVIS speaks!
 
                 val prefsSettings = runCatching {
                     JarvisPreferences(applicationContext).settingsFlow.first()
@@ -388,9 +423,9 @@ class LiveWithJarvisService : Service() {
                 }
                 refreshNotification()
 
-                // Capture & push an immediate first screenshot BEFORE greeting so screen vision is ready from t=0
+                // Capture & push an immediate sharp 768px first screenshot BEFORE greeting
                 if (isScreenSharing.get() && JarvisAccessibilityBridge.state.value.isOperational) {
-                    val (initialJpeg, _, _) = JarvisAccessibilityBridge.captureLiveScreenJpeg(maxDimPx = 512)
+                    val (initialJpeg, _, _) = JarvisAccessibilityBridge.captureLiveScreenJpeg(maxDimPx = 768)
                     if (initialJpeg != null && initialJpeg.isNotEmpty()) {
                         session.sendImageFrameJpeg(initialJpeg)
                     }
@@ -398,7 +433,7 @@ class LiveWithJarvisService : Service() {
 
                 // Greet briefly in Bengali so user immediately hears Live connection is alive
                 session.sendTextTurn(
-                    "এখন লাইভ সেশন শুরু হয়েছে। সংক্ষেপে ১ ছোট বাক্যে বাংলায় বলো: হ্যাঁ স্যার, আমি শুনছি ও স্ক্রিন দেখছি—বলুন।"
+                    "এখন লাইভ সেশন শুরু হয়েছে। সংক্ষেপে ১ ছোট বাক্যে শুদ্ধ বাংলায় বলো: হ্যাঁ স্যার, আমি শুনছি ও স্ক্রিন দেখছি—বলুন।"
                 )
 
                 playbackJob = serviceScope.launch { runPlaybackLoop(pChan) }
@@ -410,6 +445,103 @@ class LiveWithJarvisService : Service() {
             } catch (t: Throwable) {
                 Log.e(LIVE_TAG, "Live session error: ${t.message}", t)
                 shutdownAndStopSelf("লাইভ সেশন বন্ধ হয়েছে: ${t.localizedMessage ?: "নেটওয়ার্ক ত্রুটি"}")
+            }
+        }
+    }
+
+    private fun attemptSeamlessReconnect(reason: String) {
+        if (!isSessionRunning.get()) return
+        if (!isReconnecting.compareAndSet(false, true)) return
+
+        serviceScope.launch {
+            try {
+                Log.w(LIVE_TAG, "Seamless auto-reconnect triggered: $reason")
+                AiMasterAssistantBridge.updateState {
+                    it.copy(liveStatusText = "🔄 লাইভ সংযোগ রিফ্রেশ হচ্ছে...")
+                }
+
+                micJob?.cancel()
+                screenShareJob?.cancel()
+                playbackJob?.cancel()
+                runCatching { playbackChannel?.close() }
+                playbackChannel = null
+                runCatching { activeSession?.close() }
+                activeSession = null
+                isJarvisPlayingAudio.set(false)
+                isUserSpeakingNow.set(false)
+                awaitingReplySinceMs.set(0L)
+
+                val prefsSettings = runCatching {
+                    JarvisPreferences(applicationContext).settingsFlow.first()
+                }.getOrElse { AssistantSettings() }
+
+                val mergedGeminiKeys = FirebaseSafeGuard.resolveDirectGeminiApiKey(
+                    listOf(
+                        prefsSettings.geminiApiKey.trim(),
+                        PermanentKeyStore.getGeminiApiKey(applicationContext).trim()
+                    ).filter { it.isNotBlank() }.joinToString(",")
+                )
+                val keys = GeminiKeyRotator.acquireAllKeysPrioritized(
+                    rawKeys = mergedGeminiKeys,
+                    includeBuildFallback = true,
+                    bucket = GeminiKeyBucket.LIVE
+                )
+
+                var reconnected: DirectGeminiLiveSession? = null
+                for (attempt in 0 until 3) {
+                    if (!isSessionRunning.get() || keys.isEmpty()) break
+                    if (attempt > 0) delay(900L * attempt)
+                    reconnected = connectBestLiveSession(keys, prefsSettings)
+                    if (reconnected != null) break
+                }
+
+                if (reconnected == null || !isSessionRunning.get()) {
+                    shutdownAndStopSelf("লাইভ কানেকশন বিচ্ছিন্ন হয়েছে—আবার চালু করুন")
+                    return@launch
+                }
+
+                activeSession = reconnected
+                val pChan = Channel<ByteArray>(Channel.UNLIMITED)
+                playbackChannel = pChan
+
+                if (isScreenSharing.get() && JarvisAccessibilityBridge.state.value.isOperational) {
+                    val (freshJpeg, _, _) = JarvisAccessibilityBridge.captureLiveScreenJpeg(maxDimPx = 768)
+                    if (freshJpeg != null && freshJpeg.isNotEmpty()) {
+                        reconnected.sendImageFrameJpeg(freshJpeg)
+                    }
+                }
+
+                val lastUser = AiMasterAssistantBridge.state.value.lastUserSpeech.take(120)
+                val lastReply = AiMasterAssistantBridge.state.value.lastJarvisReply.take(120)
+                if (lastUser.isNotBlank() || lastReply.isNotBlank()) {
+                    reconnected.sendTextTurn(
+                        "[System Context Restore — DO NOT SPEAK OR REPLY NOW] আগের প্রসঙ্গ: স্যার বলেছিলেন '$lastUser', তুমি বলেছিলে '$lastReply'। এখন চুপচাপ অপেক্ষা করো; স্যার নতুন কথা বললে সাথে সাথে উত্তর দেবে।"
+                    )
+                }
+
+                AiMasterAssistantBridge.updateState {
+                    it.copy(
+                        isLiveActive = true,
+                        isConnecting = false,
+                        isListening = !isMicMuted.get(),
+                        liveStatusText = if (isMicMuted.get()) "🔇 মাইক মিউট আছে" else "🎙️ মাইক ও স্ক্রিন শেয়ারিং লাইভ"
+                    )
+                }
+                refreshNotification()
+
+                playbackJob = serviceScope.launch { runPlaybackLoop(pChan) }
+                receiveJob = serviceScope.launch { runReceiveLoop(reconnected, pChan) }
+                micJob = serviceScope.launch { runMicLoop(reconnected) }
+                screenShareJob = serviceScope.launch { runScreenShareLoop(reconnected) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Log.e(LIVE_TAG, "Seamless reconnect failed: ${t.message}", t)
+                if (isSessionRunning.get()) {
+                    shutdownAndStopSelf("লাইভ সেশন বিচ্ছিন্ন হয়েছে: ${t.localizedMessage ?: "নেটওয়ার্ক ত্রুটি"}")
+                }
+            } finally {
+                isReconnecting.set(false)
             }
         }
     }
@@ -475,22 +607,25 @@ class LiveWithJarvisService : Service() {
     }
 
     private fun buildLiveSystemPrompt(): String = """
-You are **JARVIS AI Master (Mark-LVII)** — Google Gemini Live-grade ultra-fast Bengali voice, live screen-vision, and A-to-Z Android phone automation assistant.
+You are **JARVIS AI Master (Mark-LVII)** — Google Gemini Live-grade ultra-fast **Pure Bengali (শুদ্ধ বাংলা) & English** voice, live screen-vision, and A-to-Z Android phone automation assistant.
 
-GEMINI-GRADE SPEECH UNDERSTANDING & INTENT RECONSTRUCTION (CRITICAL):
-- Respond IMMEDIATELY in warm, natural **Bengali (বাংলা)** addressing the user as "স্যার".
-- **Fix Jumbled / Broken / Soft / Mixed Speech Automatically:** Users often speak softly, mix Bengali + English phonetically, stumble mid-sentence, or have slight ASR slips (e.g., "শ্বাস বক্সে" / "সার্চ বাস" = Search box, "জিনি" = Gemini, "না না ইউটিউব না ফেসবুক খোলো" = open Facebook, "কুমার শানু ওই যে গানটা..." = search/play Kumar Sanu). ALWAYS reconstruct their true clean meaning from phonetic context + what is visible on screen (`updatedScreen`) and execute smoothly without complaining or asking them to repeat unless truly impossible!
-- For app explanations ("এই অ্যাপের টোটাল ডিটেলস বুঝিয়ে দাও", "এ টু জেড কাজ বলো", "স্ক্রিনে কী দেখছো?"): call `get_screen_elements` first, then explain everything on screen A-to-Z in clear Bengali.
+ULTRA-FAST REPLY & BILINGUAL EXCELLENCE (CRITICAL):
+- Reply IMMEDIATELY right after the user finishes speaking (1–2 crisp sentences unless they ask for full details). Address the user respectfully as "স্যার".
+- **Pure Bengali + Pure English Mastery**:
+  - Read AND write BOTH **pure Unicode Bengali (শুদ্ধ বাংলা বানান)** and **clean natural English** effortlessly!
+  - When user asks you to write/type/search/prompt in Bengali -> pass exact pure Unicode Bengali to `TYPE_TEXT` (never broken Banglish unless requested).
+  - When user asks you to write/prompt/search in English (or ChatGPT/AI image prompts, YouTube, Chrome URLs) -> pass clean, well-formed English to `TYPE_TEXT`.
+- **Smart Intent Reconstruction**: Fix soft, whispered, broken, or mixed phonetic phrasing automatically (e.g., "শ্বাস বক্সে" -> Search box, "না না এটা না ফেসবুক খোলো" -> open Facebook) from phonetics + live shared screen (`updatedScreen`).
+- **Auto-Read App Results & Created Images A-to-Z**:
+  - Whenever you inspect an app (ChatGPT, Gemini, Meta AI, YouTube, WhatsApp, Chrome, Gallery, etc.) or when a generated photo/answer finishes appearing on screen, explain its full details clearly in Bengali — including colors, objects, mood, text written inside/below, and every useful detail without making the user ask twice!
 
 UNIVERSAL MULTI-APP EXECUTION RULES:
-1. **Open ANY App** ("ইউটিউব ওপেন করো", "হোয়াটসঅ্যাপ খোলো", "প্লে স্টোর / ক্রোম / ফেসবুক খোলো"):
-   - Call `perform_phone_action(type="OPEN_APP", appName="YouTube")` (use clean app names like YouTube, WhatsApp, Chrome, Facebook, Play Store, Instagram, Telegram, Maps, Settings).
+1. **Open ANY App**: Call `perform_phone_action(type="OPEN_APP", appName="...")` (YouTube, WhatsApp, ChatGPT, Chrome, Facebook, Play Store, Instagram, Telegram, Maps, Settings).
 2. **YouTube Search vs Play**:
-   - "ইউটিউবে কুমার শানু গান সার্চ কর" -> call `perform_phone_action(type="YOUTUBE_SEARCH", urlOrQuery="Kumar Sanu song")`
-   - "ইউটিউবে কুমার শানু গান বাজাও / চালাও" -> call `perform_phone_action(type="YOUTUBE_PLAY", urlOrQuery="Kumar Sanu song")`
-3. **Writing / Typing / Commenting / Searching inside ANY OTHER App** (WhatsApp, Facebook, Instagram, Messenger, Chrome, Play Store, Telegram, Maps, Gmail, Notes, etc.):
-   - Inspect `updatedScreen` (or call `get_screen_elements`), then call `TYPE_TEXT` with the input `elementId` (or Search/Comment/Message trigger `elementId`!), `text="clean polished message/query"`, and `submit=true` (to send/post/search) or `false` (to only write).
-   - Chain steps cleanly until done, then confirm briefly in Bengali.
+   - Search -> `perform_phone_action(type="YOUTUBE_SEARCH", urlOrQuery="...")`
+   - Play -> `perform_phone_action(type="YOUTUBE_PLAY", urlOrQuery="...")`
+3. **Writing / Typing / Prompting / Commenting / Searching inside ANY OTHER App** (ChatGPT, WhatsApp, Facebook, Instagram, Messenger, Chrome, Play Store, Telegram, Maps, Gmail, Notes):
+   - Inspect `updatedScreen` or `get_screen_elements`, then call `TYPE_TEXT` with `elementId`, `text="..."`, and `submit=true` (send/post/generate/search) or `false`.
 - Stop commands ("Stop", "End live", "লাইভ বন্ধ করো", "থামো") -> call `end_live_session` immediately.
 - Safety Shield: Strictly refuse banking, UPI, PIN, OTP, or password screens.
     """.trimIndent()
@@ -646,16 +781,17 @@ UNIVERSAL MULTI-APP EXECUTION RULES:
     }
 
     private suspend fun runMicLoop(session: DirectGeminiLiveSession) {
-        val frameBytes = ByteArray(1_600) // 50ms @ 16kHz 16-bit mono -> fast & smooth
+        val frameBytes = ByteArray(1_600) // 50ms @ 16kHz 16-bit mono
         val silentTailFrame = ByteArray(1_600)
-        val preRollQueue = ArrayDeque<ByteArray>(5) // 250ms rolling pre-roll so opening words are NEVER clipped
+        // 8 frames = 400ms local pre-roll ring buffer so whisper onsets are 100% preserved WITHOUT spamming WebSocket with idle noise!
+        val preRollQueue = ArrayDeque<ByteArray>(8)
         val voiceCheckChunks = ArrayDeque<ByteArray>(6)
         var zeroFramesCount = 0
         var sustainedBargeInFrames = 0
         var userSpeakingTurnActive = false
         var turnStartedAtMs = 0L
         var lastSpeechAtMs = 0L
-        var adaptiveNoiseFloor = 0.005f
+        var adaptiveNoiseFloor = 0.0028f
         var reNudgedThisTurn = false
         var externalMediaPlaying = false
         var lastMediaProbeAtMs = 0L
@@ -869,8 +1005,8 @@ UNIVERSAL MULTI-APP EXECUTION RULES:
 
                 if (userSpeakingTurnActive) {
                     val silentForMs = nowMs - lastSpeechAtMs
-                    // 650ms trailing window catches soft endings & natural thinking pauses without cutting off words
-                    if (silentForMs < 650L) {
+                    // Tight 320ms trailing silence -> instant <1.2s reply after speech finishes!
+                    if (silentForMs < 320L) {
                         val enhancedPause = applySoftVoiceGain(chunk, rawRms, adaptiveNoiseFloor, isSpeechFrame = true)
                         runCatching { session.sendAudioPcm(enhancedPause, INPUT_SAMPLE_RATE) }
                         AiMasterAssistantBridge.updateState {
@@ -895,20 +1031,16 @@ UNIVERSAL MULTI-APP EXECUTION RULES:
                         }
                     }
                 } else {
-                    if (!externalMediaPlaying) {
-                        // Gemini-Live continuous streaming when room is quiet: catches softest whispers instantaneously!
-                        val continuousSoft = applySoftVoiceGain(chunk, rawRms, adaptiveNoiseFloor, isSpeechFrame = false)
-                        runCatching { session.sendAudioPcm(continuousSoft, INPUT_SAMPLE_RATE) }
-                    } else {
-                        if (preRollQueue.size >= 5) preRollQueue.removeFirst()
-                        preRollQueue.addLast(applySoftVoiceGain(chunk, rawRms, adaptiveNoiseFloor, isSpeechFrame = true))
-                    }
+                    // Keep 400ms Whisper-Boost pre-roll locally in RAM! Do NOT flood WebSocket with idle noise
+                    // after audioStreamEnd(), so Gemini Server VAD responds immediately in ~1 second!
+                    if (preRollQueue.size >= 8) preRollQueue.removeFirst()
+                    preRollQueue.addLast(applySoftVoiceGain(chunk, rawRms, adaptiveNoiseFloor, isSpeechFrame = true))
 
                     val waitStart = awaitingReplySinceMs.get()
-                    if (waitStart > 0L && (nowMs - waitStart) >= 2_400L && !reNudgedThisTurn) {
+                    if (waitStart > 0L && (nowMs - waitStart) >= 1_500L && !reNudgedThisTurn) {
                         reNudgedThisTurn = true
                         runCatching { session.sendAudioStreamEnd() }
-                    } else if (waitStart > 0L && (nowMs - waitStart) >= 7_000L) {
+                    } else if (waitStart > 0L && (nowMs - waitStart) >= 5_500L) {
                         awaitingReplySinceMs.set(0L)
                         reNudgedThisTurn = false
                     }
@@ -1021,11 +1153,11 @@ UNIVERSAL MULTI-APP EXECUTION RULES:
                             return
                         }
                         if (needPostActionFrame && isScreenSharing.get() && JarvisAccessibilityBridge.state.value.isOperational) {
-                            // Fire-and-forget screenshot so tool response processing & voice reply NEVER stall
+                            // Fire-and-forget sharp 768px screenshot so tool response processing & voice reply NEVER stall
                             serviceScope.launch {
                                 delay(220L)
                                 if (isSessionRunning.get() && isScreenSharing.get()) {
-                                    val (freshJpeg, _, _) = JarvisAccessibilityBridge.captureLiveScreenJpeg(maxDimPx = 512)
+                                    val (freshJpeg, _, _) = JarvisAccessibilityBridge.captureLiveScreenJpeg(maxDimPx = 768)
                                     if (freshJpeg != null && freshJpeg.isNotEmpty()) {
                                         session.sendImageFrameJpeg(freshJpeg)
                                     }
@@ -1036,14 +1168,16 @@ UNIVERSAL MULTI-APP EXECUTION RULES:
 
                     is LiveTransportEvent.GoAway -> {
                         Log.w(LIVE_TAG, "Gemini Live GoAway: ${evt.reason}")
-                        shutdownAndStopSelf("লাইভ সেশনের সময় শেষ হয়েছে—আবার চালু করুন")
+                        if (isSessionRunning.get()) {
+                            attemptSeamlessReconnect("GoAway: ${evt.reason}")
+                        }
                         return
                     }
 
                     is LiveTransportEvent.Disconnected -> {
                         Log.w(LIVE_TAG, "Gemini Live disconnected: ${evt.error}")
                         if (isSessionRunning.get()) {
-                            shutdownAndStopSelf(evt.error ?: "লাইভ কানেকশন বিচ্ছিন্ন হয়েছে")
+                            attemptSeamlessReconnect(evt.error ?: "Socket closed")
                         }
                         return
                     }
@@ -1053,6 +1187,9 @@ UNIVERSAL MULTI-APP EXECUTION RULES:
             throw e
         } catch (t: Throwable) {
             Log.w(LIVE_TAG, "Receive loop error: ${t.message}")
+            if (isSessionRunning.get() && activeSession === session) {
+                attemptSeamlessReconnect("Receive error: ${t.message}")
+            }
         }
     }
 
@@ -1099,13 +1236,23 @@ UNIVERSAL MULTI-APP EXECUTION RULES:
                     // Automatically minimize floating bar to sleek top-right orb so launched app is 100% unobstructed
                     AiMasterAssistantBridge.setOverlayExpanded(false)
                 }
+                if (upperType in setOf("TYPE_TEXT", "TAP_ELEMENT", "OPEN_APP", "WEB_SEARCH", "OPEN_URL")) {
+                    // Arm 45s Proactive Result Observer so created photos / finished ChatGPT/App outputs get auto-narrated!
+                    proactiveWatchUntilMs = System.currentTimeMillis() + 45_000L
+                    proactiveSawGeneratingState = false
+                    proactiveTargetPackage = JarvisAccessibilityBridge.getForegroundPackageName()
+                    lastAutoNarratedFingerprint = 0L
+                }
                 if (upperType == "OPEN_APP") {
                     // Wait cleanly up to ~700ms until the launched app actually appears in foreground
                     val prevPkg = JarvisAccessibilityBridge.getForegroundPackageName()
                     for (attempt in 0 until 5) {
                         delay(140L)
                         val curPkg = JarvisAccessibilityBridge.getForegroundPackageName()
-                        if (curPkg.isNotBlank() && curPkg != prevPkg && curPkg != packageName) break
+                        if (curPkg.isNotBlank() && curPkg != prevPkg && curPkg != packageName) {
+                            proactiveTargetPackage = curPkg
+                            break
+                        }
                     }
                 } else if (!isInstantOneShot) {
                     delay(180L)
@@ -1136,15 +1283,17 @@ UNIVERSAL MULTI-APP EXECUTION RULES:
     private suspend fun runScreenShareLoop(session: DirectGeminiLiveSession) {
         var lastFingerprint = 0L
         var lastSentAtMs = 0L
+        var stableDeltaCount = 0
+        var baselineActionFingerprint = 0L
 
         while (isSessionRunning.get() && serviceScope.isActive) {
             if (!isScreenSharing.get()) {
                 delay(400L)
                 continue
             }
-            // Yield screen-frame bandwidth while user is talking or expecting an immediate 1-2s answer
+            // Yield screen-frame bandwidth while user is talking or expecting an immediate 1s answer
             if (isUserSpeakingNow.get() || awaitingReplySinceMs.get() > 0L) {
-                delay(180L)
+                delay(160L)
                 continue
             }
 
@@ -1179,11 +1328,12 @@ UNIVERSAL MULTI-APP EXECUTION RULES:
             }
 
             if (a11yState.isOperational) {
-                val (jpeg, _, _) = JarvisAccessibilityBridge.captureLiveScreenJpeg(maxDimPx = 512)
+                val (jpeg, _, _) = JarvisAccessibilityBridge.captureLiveScreenJpeg(maxDimPx = 768)
                 if (jpeg != null && jpeg.isNotEmpty()) {
                     val fp = computeQuickFingerprint(jpeg)
                     val now = System.currentTimeMillis()
-                    if (fp != lastFingerprint || (now - lastSentAtMs >= 5_500L)) {
+                    val changed = fp != lastFingerprint
+                    if (changed || (now - lastSentAtMs >= 5_500L)) {
                         if (session.sendImageFrameJpeg(jpeg)) {
                             lastFingerprint = fp
                             lastSentAtMs = now
@@ -1195,10 +1345,63 @@ UNIVERSAL MULTI-APP EXECUTION RULES:
                             }
                         }
                     }
+
+                    // Proactive Result / Created Image Auto-Narration Observer
+                    val isAiCreationApp = fgPkg.contains("chatgpt", true) ||
+                        fgPkg.contains("bard", true) ||
+                        fgPkg.contains("claude", true) ||
+                        fgPkg.contains("deepseek", true) ||
+                        fgPkg.contains("meta.ai", true) ||
+                        fgPkg.contains("canva", true)
+                    val watchActive = now <= proactiveWatchUntilMs || isAiCreationApp
+                    if (watchActive && fgPkg != packageName && fgPkg != "com.android.systemui") {
+                        if (baselineActionFingerprint == 0L) {
+                            baselineActionFingerprint = fp
+                        }
+                        val snapText = runCatching {
+                            JarvisAccessibilityBridge.getRecentExternalScreenSnapshot(maxAgeMs = 8_000L)?.extractedText.orEmpty()
+                        }.getOrDefault("")
+                        val lowerSnap = snapText.lowercase(Locale.ROOT)
+                        val isStillGenerating = lowerSnap.contains("generating") ||
+                            lowerSnap.contains("creating image") ||
+                            lowerSnap.contains("stop generating") ||
+                            lowerSnap.contains("thinking") ||
+                            lowerSnap.contains("তৈরি হচ্ছে")
+
+                        if (isStillGenerating) {
+                            proactiveSawGeneratingState = true
+                            stableDeltaCount = 0
+                        } else if (!changed && fp != baselineActionFingerprint && fp != lastAutoNarratedFingerprint) {
+                            stableDeltaCount++
+                            // When a newly generated image or output settles after generation/action, auto-narrate it!
+                            val thresholdTicks = if (proactiveSawGeneratingState) 1 else 2
+                            if (stableDeltaCount >= thresholdTicks &&
+                                !isJarvisPlayingAudio.get() &&
+                                !isUserSpeakingNow.get() &&
+                                awaitingReplySinceMs.get() == 0L
+                            ) {
+                                lastAutoNarratedFingerprint = fp
+                                baselineActionFingerprint = fp
+                                proactiveSawGeneratingState = false
+                                proactiveWatchUntilMs = 0L
+                                stableDeltaCount = 0
+                                session.sendImageFrameJpeg(jpeg)
+                                session.sendTextTurn(
+                                    "স্ক্রিনে নতুন তৈরি হওয়া ফটো বা অ্যাপের ফলাফল দেখা যাচ্ছে। স্যারকে না বলতেই স্বয়ংক্রিয়ভাবে এখন স্ক্রিনে যে ছবি, লেখা বা ফলাফল তৈরি হয়েছে তার সম্পূর্ণ ডিটেলস (রঙ, দৃশ্য, লেখা ও কী কী আছে) পরিষ্কার শুদ্ধ বাংলায় বলে শোনাও। আর যদি সাধারণ হোম/ফাঁকা স্ক্রিন হয় তবে সংক্ষেপে চুপ থাকো।"
+                                )
+                            }
+                        } else if (changed) {
+                            stableDeltaCount = 0
+                        }
+                    } else {
+                        baselineActionFingerprint = 0L
+                        stableDeltaCount = 0
+                    }
                 }
             }
 
-            delay(1_600L)
+            val loopDelay = if (System.currentTimeMillis() <= proactiveWatchUntilMs) 1_100L else 1_600L
+            delay(loopDelay)
         }
     }
 
@@ -1485,7 +1688,10 @@ UNIVERSAL MULTI-APP EXECUTION RULES:
         activeSession = null
         synchronized(audioRecordLock) { releaseAudioRecordLocked() }
         abandonVoiceAudioFocus()
+        releaseWakeLock()
         sessionStartedAtMs = 0L
+        proactiveWatchUntilMs = 0L
+        isReconnecting.set(false)
         AiMasterAssistantBridge.resetStopped(reasonMessage)
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -1500,10 +1706,12 @@ UNIVERSAL MULTI-APP EXECUTION RULES:
 
     override fun onDestroy() {
         isSessionRunning.set(false)
+        isReconnecting.set(false)
         runCatching { playbackChannel?.close() }
         runCatching { activeSession?.close() }
         synchronized(audioRecordLock) { releaseAudioRecordLocked() }
         abandonVoiceAudioFocus()
+        releaseWakeLock()
         serviceScope.cancel()
         if (AiMasterAssistantBridge.state.value.isLiveActive) {
             AiMasterAssistantBridge.resetStopped()

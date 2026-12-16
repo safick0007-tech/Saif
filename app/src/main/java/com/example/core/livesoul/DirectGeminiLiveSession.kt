@@ -109,8 +109,8 @@ internal class DirectGeminiLiveSession private constructor(
      */
     fun sendImageFrameJpeg(jpegBytes: ByteArray): Boolean {
         if (closed.get() || toolCallPending.get() || jpegBytes.isEmpty()) return false
-        // Priority guard: allow crisp 18-35KB screenshots while protecting slow 2G/3G audio links
-        if (queueSizeBytes() > 64_000L) return false
+        // Priority guard: allow crisp 768px screenshots while protecting slow 2G/3G audio links
+        if (queueSizeBytes() > 115_000L) return false
         val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
         val payload = JSONObject().put(
             "realtimeInput",
@@ -272,7 +272,7 @@ internal class DirectGeminiLiveSession private constructor(
                                         put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
                                         put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
                                         put("prefixPaddingMs", if (isLowBandwidth) 200 else 180)
-                                        put("silenceDurationMs", if (isLowBandwidth) 480 else 420)
+                                        put("silenceDurationMs", if (isLowBandwidth) 400 else 340)
                                     }
                                 )
                             )

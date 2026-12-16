@@ -81,6 +81,11 @@ class GeminiLiveFloatingOverlay(private val context: Context) {
     private var micGlyph: GeminiOverlayGlyphView? = null
 
     private var currentState: AiMasterUiState = AiMasterUiState()
+    private var lastRenderedCaptionsEnabled: Boolean? = null
+    private var lastRenderedSpeakerMuted: Boolean? = null
+    private var lastRenderedScreenSharing: Boolean? = null
+    private var lastRenderedMicMuted: Boolean? = null
+    private var lastRenderedCaptionText: String? = null
 
     fun startObserving() {
         if (collectJob != null) return
@@ -677,7 +682,7 @@ class GeminiLiveFloatingOverlay(private val context: Context) {
     }
 
     private fun updateExpandedWindows(state: AiMasterUiState) {
-        // Animate center Gemini glowing pill
+        // Animate center Gemini glowing pill (zero allocation!)
         pillOrbView?.updateLiveVisualState(
             voice = state.voiceLevel,
             micMuted = state.isMicMuted,
@@ -686,46 +691,56 @@ class GeminiLiveFloatingOverlay(private val context: Context) {
             safetyShield = state.safetyShieldPaused
         )
 
-        // Update Captions & Speaker buttons
-        captionsBtnContainer?.background = createPillRippleDrawable(
-            if (state.isCaptionsEnabled) Color.parseColor("#D8E4FA") else Color.parseColor("#F5FFFFFF"),
-            dpF(24f)
-        )
-        captionsGlyph?.setGlyph(
-            GeminiOverlayGlyphView.GlyphType.CAPTIONS,
-            if (state.isCaptionsEnabled) Color.parseColor("#1A56DB") else Color.parseColor("#5A6577")
-        )
+        // Rebuild button backgrounds ONLY when their toggle state changes (never every 50ms voice tick!)
+        if (lastRenderedCaptionsEnabled != state.isCaptionsEnabled) {
+            lastRenderedCaptionsEnabled = state.isCaptionsEnabled
+            captionsBtnContainer?.background = createPillRippleDrawable(
+                if (state.isCaptionsEnabled) Color.parseColor("#D8E4FA") else Color.parseColor("#F5FFFFFF"),
+                dpF(24f)
+            )
+            captionsGlyph?.setGlyph(
+                GeminiOverlayGlyphView.GlyphType.CAPTIONS,
+                if (state.isCaptionsEnabled) Color.parseColor("#1A56DB") else Color.parseColor("#5A6577")
+            )
+        }
 
-        speakerBtnContainer?.background = createPillRippleDrawable(
-            if (state.isSpeakerMuted) Color.parseColor("#FCE4E4") else Color.parseColor("#F5FFFFFF"),
-            dpF(24f)
-        )
-        speakerGlyph?.setGlyph(
-            if (state.isSpeakerMuted) GeminiOverlayGlyphView.GlyphType.SPEAKER_OFF else GeminiOverlayGlyphView.GlyphType.SPEAKER_ON,
-            if (state.isSpeakerMuted) Color.parseColor("#C62828") else Color.parseColor("#1D222B")
-        )
+        if (lastRenderedSpeakerMuted != state.isSpeakerMuted) {
+            lastRenderedSpeakerMuted = state.isSpeakerMuted
+            speakerBtnContainer?.background = createPillRippleDrawable(
+                if (state.isSpeakerMuted) Color.parseColor("#FCE4E4") else Color.parseColor("#F5FFFFFF"),
+                dpF(24f)
+            )
+            speakerGlyph?.setGlyph(
+                if (state.isSpeakerMuted) GeminiOverlayGlyphView.GlyphType.SPEAKER_OFF else GeminiOverlayGlyphView.GlyphType.SPEAKER_ON,
+                if (state.isSpeakerMuted) Color.parseColor("#C62828") else Color.parseColor("#1D222B")
+            )
+        }
 
-        // Update Screen Share pill
-        shareBtnContainer?.background = createPillRippleDrawable(
-            if (state.isScreenSharing) Color.parseColor("#D8E4FA") else Color.parseColor("#F5FFFFFF"),
-            dpF(24f)
-        )
-        shareGlyph?.setGlyph(
-            GeminiOverlayGlyphView.GlyphType.SCREEN_SHARE,
-            if (state.isScreenSharing) Color.parseColor("#1A56DB") else Color.parseColor("#5A6577")
-        )
+        if (lastRenderedScreenSharing != state.isScreenSharing) {
+            lastRenderedScreenSharing = state.isScreenSharing
+            shareBtnContainer?.background = createPillRippleDrawable(
+                if (state.isScreenSharing) Color.parseColor("#D8E4FA") else Color.parseColor("#F5FFFFFF"),
+                dpF(24f)
+            )
+            shareGlyph?.setGlyph(
+                GeminiOverlayGlyphView.GlyphType.SCREEN_SHARE,
+                if (state.isScreenSharing) Color.parseColor("#1A56DB") else Color.parseColor("#5A6577")
+            )
+        }
 
-        // Update Mic button
-        micBtnContainer?.background = createPillRippleDrawable(
-            if (state.isMicMuted) Color.parseColor("#FCE4E4") else Color.parseColor("#F5FFFFFF"),
-            dpF(24f)
-        )
-        micGlyph?.setGlyph(
-            if (state.isMicMuted) GeminiOverlayGlyphView.GlyphType.MIC_OFF else GeminiOverlayGlyphView.GlyphType.MIC_ON,
-            if (state.isMicMuted) Color.parseColor("#C62828") else Color.parseColor("#1D222B")
-        )
+        if (lastRenderedMicMuted != state.isMicMuted) {
+            lastRenderedMicMuted = state.isMicMuted
+            micBtnContainer?.background = createPillRippleDrawable(
+                if (state.isMicMuted) Color.parseColor("#FCE4E4") else Color.parseColor("#F5FFFFFF"),
+                dpF(24f)
+            )
+            micGlyph?.setGlyph(
+                if (state.isMicMuted) GeminiOverlayGlyphView.GlyphType.MIC_OFF else GeminiOverlayGlyphView.GlyphType.MIC_ON,
+                if (state.isMicMuted) Color.parseColor("#C62828") else Color.parseColor("#1D222B")
+            )
+        }
 
-        // Update Light Frosted Live Caption Card
+        // Update Light Frosted Live Caption Card only when text changes
         val captionText = when {
             !state.isCaptionsEnabled -> ""
             state.safetyShieldPaused -> "🛡️ সেফটি শিল্ড চালু: প্রাইভেট স্ক্রিন সুরক্ষিত আছে।"
@@ -735,16 +750,24 @@ class GeminiLiveFloatingOverlay(private val context: Context) {
             else -> ""
         }.trim()
 
-        if (captionText.isBlank()) {
-            lightCaptionCard?.visibility = View.GONE
-        } else {
-            lightCaptionTextView?.text = captionText
-            lightCaptionCard?.visibility = View.VISIBLE
+        if (captionText != lastRenderedCaptionText) {
+            lastRenderedCaptionText = captionText
+            if (captionText.isBlank()) {
+                lightCaptionCard?.visibility = View.GONE
+            } else {
+                lightCaptionTextView?.text = captionText
+                lightCaptionCard?.visibility = View.VISIBLE
+            }
         }
     }
 
     private fun removeExpandedWindows() {
         plusMenuVisible = false
+        lastRenderedCaptionsEnabled = null
+        lastRenderedSpeakerMuted = null
+        lastRenderedScreenSharing = null
+        lastRenderedMicMuted = null
+        lastRenderedCaptionText = null
         topQuickWindowView?.let { v -> runCatching { wm?.removeViewImmediate(v) } }
         topQuickWindowView = null
         captionsGlyph = null

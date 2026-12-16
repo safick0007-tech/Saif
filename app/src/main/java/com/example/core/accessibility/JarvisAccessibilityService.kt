@@ -871,10 +871,11 @@ class JarvisAccessibilityService : AccessibilityService() {
         }
         if (textActuallyApplied) return true
 
-        // Fallback: Clipboard + ACTION_PASTE (100% reliable on WhatsApp, Instagram, YouTube, Facebook, Chrome & WebViews!)
+        // Fallback: Clipboard + ACTION_PASTE (100% reliable for Bengali/English across ChatGPT, WhatsApp, Instagram, YouTube, Facebook, Chrome!)
         return runCatching {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return false
             cm.setPrimaryClip(ClipData.newPlainText("JARVIS Text", text))
+            runCatching { node.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
             node.refresh()
             val stillHint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 node.isShowingHintText
@@ -1631,17 +1632,24 @@ class JarvisAccessibilityService : AccessibilityService() {
             "com.facebook.orca:id/send_button",
             "com.facebook.orca:id/composer_send_button",
             "com.instagram.android:id/row_thread_composer_button_send",
-            "org.telegram.messenger:id/chat_send_button"
+            "org.telegram.messenger:id/chat_send_button",
+            "com.openai.chatgpt:id/send_button",
+            "com.google.android.apps.bard:id/send_button"
         )
         for (resId in knownSendIds) {
             val found = runCatching { root.findAccessibilityNodeInfosByViewId(resId) }.getOrNull()
             val ready = found?.firstOrNull { it.isVisibleToUser && it.isEnabled && !it.isPassword }
             if (ready != null) return ready
         }
-        val labelMatch = findMatchingNode(root, "Send")?.node
+        val labelMatch = findMatchingNode(root, "Send prompt")?.node
+            ?: findMatchingNode(root, "Send message")?.node
+            ?: findMatchingNode(root, "Send")?.node
             ?: findMatchingNode(root, "পাঠান")?.node
+            ?: findMatchingNode(root, "প্রম্পট পাঠান")?.node
+            ?: findMatchingNode(root, "মেসেজ পাঠান")?.node
             ?: findMatchingNode(root, "Post")?.node
             ?: findMatchingNode(root, "পোস্ট")?.node
+            ?: findMatchingNode(root, "Submit")?.node
         return labelMatch?.let { findClickableAncestor(it) }?.takeIf { it.isVisibleToUser && it.isEnabled && !it.isPassword }
     }
 

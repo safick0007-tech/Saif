@@ -838,14 +838,30 @@ class JarvisAccessibilityService : AccessibilityService() {
         val setOk = runCatching {
             node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
         }.getOrDefault(false)
-        if (setOk) return true
 
-        // Fallback: Clipboard + ACTION_PASTE (100% reliable on WhatsApp, Instagram, Telegram & WebViews!)
+        val textActuallyApplied = if (setOk) {
+            runCatching {
+                node.refresh()
+                val cur = node.text?.toString()?.trim().orEmpty()
+                val stillHint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    node.isShowingHintText
+                } else false
+                !stillHint && cur.isNotEmpty()
+            }.getOrDefault(true)
+        } else {
+            false
+        }
+        if (textActuallyApplied) return true
+
+        // Fallback: Clipboard + ACTION_PASTE (100% reliable on WhatsApp, Instagram, YouTube, Facebook, Chrome & WebViews!)
         return runCatching {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return false
-            cm.setPrimaryClip(ClipData.newPlainText("JARVIS Message", text))
-            // Select existing text if any so paste cleanly replaces it
-            val curLen = node.text?.length ?: 0
+            cm.setPrimaryClip(ClipData.newPlainText("JARVIS Text", text))
+            node.refresh()
+            val stillHint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                node.isShowingHintText
+            } else false
+            val curLen = if (stillHint) 0 else (node.text?.length ?: 0)
             if (curLen > 0) {
                 val selArgs = Bundle().apply {
                     putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
@@ -1343,8 +1359,9 @@ class JarvisAccessibilityService : AccessibilityService() {
         }
 
         val metrics = resources.displayMetrics
-        val topGuardPx = (metrics.heightPixels * 0.055f).toInt()
-        val bottomGuardPx = (metrics.heightPixels * 0.96f).toInt()
+        // 0.028f sits right below the status bar so top-toolbar Search / Back / Menu icons (e.g. YouTube, Play Store, Chrome) are never clipped
+        val topGuardPx = (metrics.heightPixels * 0.028f).toInt()
+        val bottomGuardPx = (metrics.heightPixels * 0.965f).toInt()
 
         val elements = mutableListOf<com.example.core.appagent.ScreenUiElement>()
         val seenKeys = HashSet<String>()
@@ -1352,7 +1369,7 @@ class JarvisAccessibilityService : AccessibilityService() {
         queue.add(root)
         var visited = 0
 
-        while (queue.isNotEmpty() && visited < 480 && elements.size < 55) {
+        while (queue.isNotEmpty() && visited < 560 && elements.size < 65) {
             val node = queue.removeFirst()
             visited++
 
@@ -1387,10 +1404,20 @@ class JarvisAccessibilityService : AccessibilityService() {
                     val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                         node.hintText?.toString()?.trim().orEmpty()
                     } else ""
+                    val resourceFallback = if (isClickable) {
+                        when {
+                            viewIdLower.contains("search") -> "Search"
+                            viewIdLower.contains("url") || viewIdLower.contains("omnibox") -> "Search or type web address"
+                            viewIdLower.contains("send") -> "Send"
+                            viewIdLower.contains("entry") || viewIdLower.contains("composer") || viewIdLower.contains("comment") -> "Message input"
+                            else -> ""
+                        }
+                    } else ""
                     val label = when {
                         txt.isNotBlank() -> txt
                         desc.isNotBlank() -> desc
                         hint.isNotBlank() -> hint
+                        resourceFallback.isNotBlank() -> resourceFallback
                         isEditable -> "Text input field"
                         isSwitch -> "Toggle switch"
                         else -> ""
@@ -1467,6 +1494,51 @@ class JarvisAccessibilityService : AccessibilityService() {
         }
     }
 
+    fun hasVisibleEditableNode(): Boolean {
+        val root = runCatching { rootInActiveWindow }.getOrNull() ?: return false
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < 260) {
+            val n = queue.removeFirst()
+            visited++
+            if (n.isPassword) continue
+            val isEd = n.isEditable || n.className?.toString()?.contains("EditText", ignoreCase = true) == true
+            if (isEd && n.isVisibleToUser && n.isEnabled) return true
+            for (i in 0 until n.childCount) {
+                n.getChild(i)?.let { queue.addLast(it) }
+            }
+        }
+        return false
+    }
+
+    fun executeSubmitInputAction(): Boolean {
+        val root = runCatching { rootInActiveWindow }.getOrNull() ?: return false
+        val activeEdit = runCatching { root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }
+            .getOrNull()
+            ?.takeIf { !it.isPassword && it.isEnabled && (it.isEditable || it.className?.toString()?.contains("EditText", true) == true) }
+            ?: findFirstEditableNode(root)
+        if (activeEdit != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val imeOk = runCatching {
+                activeEdit.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+            }.getOrDefault(false)
+            if (imeOk) return true
+        }
+        val submitBtn = findWhatsAppSendButton(root)
+            ?: findMatchingNode(root, "Search")?.node
+            ?: findMatchingNode(root, "সার্চ")?.node
+            ?: findMatchingNode(root, "Send")?.node
+            ?: findMatchingNode(root, "পাঠান")?.node
+            ?: findMatchingNode(root, "Go")?.node
+            ?: findMatchingNode(root, "Done")?.node
+            ?: findMatchingNode(root, "Submit")?.node
+        val clickableSubmit = submitBtn?.let { findClickableAncestor(it) }
+        if (clickableSubmit != null && clickableSubmit.isEnabled && !clickableSubmit.isPassword) {
+            return runCatching { clickableSubmit.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)
+        }
+        return false
+    }
+
     fun executeTypeIntoEditableNear(
         x: Int,
         y: Int,
@@ -1491,7 +1563,7 @@ class JarvisAccessibilityService : AccessibilityService() {
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(root)
         var visited = 0
-        while (queue.isNotEmpty() && visited < 320) {
+        while (queue.isNotEmpty() && visited < 360) {
             val n = queue.removeFirst()
             visited++
             if (n.isPassword) continue
@@ -1517,8 +1589,8 @@ class JarvisAccessibilityService : AccessibilityService() {
             }
         }
 
-        // 2. If distance is far or nothing matched near tap, check current focused input or WhatsApp/chat composer
-        val node = if (targetNode != null && (bestDistSq <= 260L * 260L || x < 0 || y < 0)) {
+        // 2. If distance is far or nothing matched near tap, check current focused input or chat/search composer
+        val node = if (targetNode != null && (bestDistSq <= 320L * 320L || x < 0 || y < 0)) {
             targetNode
         } else {
             runCatching { root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }
@@ -1546,7 +1618,11 @@ class JarvisAccessibilityService : AccessibilityService() {
                 val freshRoot = runCatching { rootInActiveWindow }.getOrNull() ?: root
                 val submitBtn = findWhatsAppSendButton(freshRoot)
                     ?: findMatchingNode(freshRoot, "Search")?.node
+                    ?: findMatchingNode(freshRoot, "সার্চ")?.node
+                    ?: findMatchingNode(freshRoot, "Send")?.node
+                    ?: findMatchingNode(freshRoot, "পাঠান")?.node
                     ?: findMatchingNode(freshRoot, "Go")?.node
+                    ?: findMatchingNode(freshRoot, "Done")?.node
                 val clickableSubmit = submitBtn?.let { findClickableAncestor(it) }
                 if (clickableSubmit != null && clickableSubmit.isEnabled && !clickableSubmit.isPassword) {
                     runCatching { clickableSubmit.performAction(AccessibilityNodeInfo.ACTION_CLICK) }

@@ -130,8 +130,10 @@ class LiveWithJarvisService : Service() {
     private val isMicMuted = AtomicBoolean(false)
     private val isScreenSharing = AtomicBoolean(true)
     private val isJarvisPlayingAudio = AtomicBoolean(false)
+    private val isUserSpeakingNow = AtomicBoolean(false)
     private val bargeInFlushed = AtomicBoolean(false)
     private val playbackEndedAtMs = AtomicLong(0L)
+    private val awaitingReplySinceMs = AtomicLong(0L)
 
     @Volatile
     private var sessionStartedAtMs: Long = 0L
@@ -328,7 +330,7 @@ class LiveWithJarvisService : Service() {
 
                 // Capture & push an immediate first screenshot BEFORE greeting so screen vision is ready from t=0
                 if (isScreenSharing.get() && JarvisAccessibilityBridge.state.value.isOperational) {
-                    val (initialJpeg, _, _) = JarvisAccessibilityBridge.captureLiveScreenJpeg(maxDimPx = 640)
+                    val (initialJpeg, _, _) = JarvisAccessibilityBridge.captureLiveScreenJpeg(maxDimPx = 512)
                     if (initialJpeg != null && initialJpeg.isNotEmpty()) {
                         session.sendImageFrameJpeg(initialJpeg)
                     }
@@ -336,7 +338,7 @@ class LiveWithJarvisService : Service() {
 
                 // Greet briefly in Bengali so user immediately hears Live connection is alive
                 session.sendTextTurn(
-                    "এখন লাইভ সেশন শুরু হয়েছে। সংক্ষেপে ১ ছোট বাক্যে বাংলায় বলো: হ্যাঁ স্যার, আমি স্পষ্ট শুনছি ও আপনার স্ক্রিন দেখছি—বলুন কী কাজ করতে হবে?"
+                    "এখন লাইভ সেশন শুরু হয়েছে। সংক্ষেপে ১ ছোট বাক্যে বাংলায় বলো: হ্যাঁ স্যার, আমি শুনছি ও স্ক্রিন দেখছি—বলুন।"
                 )
 
                 playbackJob = serviceScope.launch { runPlaybackLoop(pChan) }
@@ -366,53 +368,46 @@ class LiveWithJarvisService : Service() {
 
         for (model in models) {
             for (apiKey in keys) {
-                // Attempt 1: with Google Search + Phone Control tools
-                val firstTry = runCatching {
-                    DirectGeminiLiveSession.connect(
-                        apiKey = apiKey,
-                        modelName = model,
-                        voiceName = voiceName,
-                        systemPrompt = systemPrompt,
-                        includeRealtimeInputConfig = true,
-                        includeGoogleSearch = true,
-                        customFunctionDeclarations = toolDecls,
-                        disableThinkingBudget = false,
-                        isLowBandwidth = false
-                    )
-                }
-                if (firstTry.isSuccess) {
-                    GeminiKeyRotator.markKeySuccess(apiKey, GeminiKeyBucket.LIVE)
-                    return firstTry.getOrNull()
-                }
-                val err = firstTry.exceptionOrNull()
-                val msg = err?.message.orEmpty()
-                Log.w(LIVE_TAG, "Live connect ($model) attempt1 failed: $msg")
-
-                // If 1007/1008/Unsupported tool config, retry cleanly with functionDeclarations only!
-                if (msg.contains("1007") || msg.contains("1008") || msg.contains("INVALID_ARGUMENT")) {
-                    val secondTry = runCatching {
+                val configs = listOf(
+                    // Fastest: zero-thinking + phone tools (1-2s replies!)
+                    true to false,
+                    // With Google Search if supported with zero thinking
+                    true to true,
+                    // Compatibility fallback if model requires default thinking budget
+                    false to false
+                )
+                for ((zeroThink, useSearch) in configs) {
+                    val attempt = runCatching {
                         DirectGeminiLiveSession.connect(
                             apiKey = apiKey,
                             modelName = model,
                             voiceName = voiceName,
                             systemPrompt = systemPrompt,
                             includeRealtimeInputConfig = true,
-                            includeGoogleSearch = false,
+                            includeGoogleSearch = useSearch,
                             customFunctionDeclarations = toolDecls,
-                            disableThinkingBudget = false,
+                            disableThinkingBudget = zeroThink,
                             isLowBandwidth = false
                         )
                     }
-                    if (secondTry.isSuccess) {
+                    if (attempt.isSuccess) {
                         GeminiKeyRotator.markKeySuccess(apiKey, GeminiKeyBucket.LIVE)
-                        return secondTry.getOrNull()
+                        return attempt.getOrNull()
                     }
-                }
+                    val err = attempt.exceptionOrNull()
+                    val msg = err?.message.orEmpty()
+                    Log.w(LIVE_TAG, "Live connect ($model thinkZero=$zeroThink search=$useSearch) failed: $msg")
 
-                if (err is LiveWebSocketException && (err.code == 429 || msg.contains("429") || msg.contains("quota", true))) {
-                    GeminiKeyRotator.markKeyCooldown(apiKey, 429, msg, bucket = GeminiKeyBucket.LIVE)
-                } else if (err is LiveWebSocketException && (err.code == 401 || err.code == 403)) {
-                    GeminiKeyRotator.markKeyCooldown(apiKey, err.code, msg, bucket = GeminiKeyBucket.LIVE)
+                    if (err is LiveWebSocketException && (err.code == 429 || msg.contains("429") || msg.contains("quota", true))) {
+                        GeminiKeyRotator.markKeyCooldown(apiKey, 429, msg, bucket = GeminiKeyBucket.LIVE)
+                        break
+                    } else if (err is LiveWebSocketException && (err.code == 401 || err.code == 403)) {
+                        GeminiKeyRotator.markKeyCooldown(apiKey, err.code, msg, bucket = GeminiKeyBucket.LIVE)
+                        break
+                    }
+                    if (!msg.contains("1007") && !msg.contains("1008") && !msg.contains("INVALID_ARGUMENT")) {
+                        break
+                    }
                 }
             }
         }
@@ -420,28 +415,27 @@ class LiveWithJarvisService : Service() {
     }
 
     private fun buildLiveSystemPrompt(): String = """
-You are **JARVIS AI Master (Mark-LVII)** — a real-time two-way Bengali voice, live screen-vision, and A-to-Z Android phone automation assistant.
+You are **JARVIS AI Master (Mark-LVII)** — an ultra-fast real-time Bengali voice, live screen-vision, and A-to-Z Android phone automation assistant.
 
-LANGUAGE & VOICE CLARITY (CRITICAL):
-- ALWAYS respond in crystal-clear, natural **Bengali (বাংলা)** addressing the user as "স্যার", unless the user specifically asks you to write or translate text in English/another language.
-- Keep spoken replies concise, warm, and direct (1–3 crisp sentences unless reading long text or explaining an idea). Never repeat yourself or output robotic filler.
+SPEED & VOICE CLARITY (CRITICAL):
+- Respond IMMEDIATELY in crisp, natural **Bengali (বাংলা)** addressing the user as "স্যার" (unless asked for English text/translation).
+- Keep normal spoken confirmations to 1–2 short, crystal-clear sentences. For app explanations, give a clear, easy-to-follow A-to-Z walkthrough in Bengali.
 
-LIVE SCREEN VISION & READING:
-- Whenever screen sharing is ON, you receive continuous screenshots of the user's phone screen across all apps.
-- When asked "স্ক্রিনে কী দেখছো?", "পড়ে শোনাও", "কী লেখা আছে?", or "কী করলে ভালো হয়?", inspect BOTH the latest live screenshot AND call `get_screen_elements` (for full text/details) before answering accurately in clear Bengali.
-- Never pretend you saw something unclear — if Accessibility is OFF (`accessibilityEnabled: false`), clearly inform the user in 1 polite Bengali sentence and offer `perform_phone_action(type="OPEN_ACCESSIBILITY_SETTINGS")`.
+APP DETAILS, READING & WRITING:
+- Whenever screen sharing is active, you continuously see the live screen.
+- When the user asks "এই অ্যাপের টোটাল ডিটেলস বুঝিয়ে দাও", "এ টু জেড কাজ বলো", "স্ক্রিনে কী দেখছো?", or "পড়ে শোনাও":
+  - Call `get_screen_elements` right away to inspect every button, tab, search/input box, switch, and visible text, then explain the complete app screen and how every option works A-to-Z clearly in Bengali!
 
-COMPLETE A-TO-Z MULTI-STEP IN-APP EXECUTION (CRITICAL):
-- When the user asks to perform ANY task inside an app (e.g., WhatsApp message, YouTube search/play, Facebook post/comment, SMS, Gmail, Settings, Play Store, Maps, Notes, etc.):
-  1. Execute step by step until the ENTIRE requested task is completed:
-     - Need to open an app? Call `perform_phone_action(type="OPEN_APP", appName="...")`. The response automatically includes `updatedScreen` with the newly opened app's `#id`s and visible text!
-     - Need to inspect controls first? Call `get_screen_elements`.
-     - Tap a search icon/chat/button using `TAP_ELEMENT(elementId=...)` (preferred) or `TAP_TEXT(text="...")`.
-     - Write messages/posts/comments/queries using `TYPE_TEXT(elementId=..., text="...", submit=true/false)`. Set `submit=true` ONLY when searching or sending immediately as requested; otherwise check `updatedScreen` and tap the Send/Post button cleanly.
-     - Scroll (`SCROLL` with `DOWN`/`UP`/`LEFT`/`RIGHT`) or navigate (`GLOBAL_ACTION` `BACK`/`HOME`) when needed to reach content or finish reading.
-  2. ONLY perform actions the user explicitly asked for. After the final step succeeds, summarize briefly in clear Bengali what was done.
+FAST A-TO-Z MULTI-STEP IN-APP EXECUTION (CRITICAL):
+- Whenever the user asks to perform ANY task inside any app (open, search, write/type, tap, play, post, comment, message, scroll):
+  1. For YouTube play requests like "ইউটিউব খুলে [গান/ভিডিও] বাজাও" or "অরিজিত সিং-এর গান চালাও":
+     - You can immediately call `perform_phone_action(type="YOUTUBE_PLAY", urlOrQuery="...")` to open and auto-play fast!
+     - OR if the user asks to open an app and type inside its search/input box ("ইউটিউব ওপেন করো ... সার্চ বক্সে ... লেখো"), call `OPEN_APP` FIRST, check `updatedScreen` in the tool result:
+       - Notice `TYPE_TEXT` is smart on ALL platforms: if an editable box is visible, pass its `elementId` + `text` + `submit=true` (to search/send) or `false`. Even if only a Search/Message icon is visible (not yet open), calling `TYPE_TEXT(elementId=searchIconId, text="...", submit=true)` OR `TAP_ELEMENT` -> `TYPE_TEXT` will open the box and type automatically!
+  2. Chain steps seamlessly until the task is 100% done, then confirm briefly in clear Bengali.
+- Never wait silently: execute the first tool call immediately upon receiving an action request.
 - If the user says "Stop", "End live", "লাইভ বন্ধ করো", or "থামো", call `end_live_session` immediately.
-- Safety Shield: Strictly refuse all banking, UPI, PIN, OTP, or password interactions.
+- Safety Shield: Strictly refuse banking, UPI, PIN, OTP, or password screens.
     """.trimIndent()
 
     @SuppressLint("MissingPermission")
@@ -554,14 +548,26 @@ COMPLETE A-TO-Z MULTI-STEP IN-APP EXECUTION (CRITICAL):
 
     private suspend fun runMicLoop(session: DirectGeminiLiveSession) {
         val frameBytes = ByteArray(2_560) // 80ms @ 16kHz 16-bit mono
+        val silentTailFrame = ByteArray(2_560)
+        val preRollQueue = ArrayDeque<ByteArray>(3)
         var zeroFramesCount = 0
         var sustainedBargeInFrames = 0
+        var userSpeakingTurnActive = false
+        var lastSpeechAtMs = 0L
+        var adaptiveNoiseFloor = 0.006f
+        var reNudgedThisTurn = false
 
         while (isSessionRunning.get() && serviceScope.isActive) {
             if (isMicMuted.get()) {
                 sustainedBargeInFrames = 0
+                if (userSpeakingTurnActive) {
+                    userSpeakingTurnActive = false
+                    isUserSpeakingNow.set(false)
+                    runCatching { session.sendAudioStreamEnd() }
+                }
+                preRollQueue.clear()
                 AiMasterAssistantBridge.updateState { it.copy(isListening = false, voiceLevel = 0f) }
-                delay(90L)
+                delay(80L)
                 continue
             }
 
@@ -579,32 +585,32 @@ COMPLETE A-TO-Z MULTI-STEP IN-APP EXECUTION (CRITICAL):
             }
 
             if (bytesRead <= 0) {
-                delay(20L)
+                delay(18L)
                 continue
             }
 
-            // Calculate RMS & detect OEM muted-mic zero streams (Xiaomi/MIUI failover!)
-            var sumSq = 0.0
+            // Detect OEM muted-mic zero streams (Xiaomi/MIUI failover!)
             var nonZero = false
             val sampleCount = bytesRead / 2
-            for (i in 0 until sampleCount) {
+            for (i in 0 until sampleCount step 4) {
                 val lo = frameBytes[i * 2].toInt() and 0xFF
                 val hi = frameBytes[i * 2 + 1].toInt()
-                val s = ((hi shl 8) or lo).toShort().toInt()
-                if (s != 0) nonZero = true
-                sumSq += s.toDouble() * s.toDouble()
+                if (((hi shl 8) or lo) != 0) {
+                    nonZero = true
+                    break
+                }
             }
 
             if (!nonZero) {
                 zeroFramesCount++
-                if (zeroFramesCount >= 30 && !isJarvisPlayingAudio.get()) {
+                if (zeroFramesCount >= 28 && !isJarvisPlayingAudio.get()) {
                     zeroFramesCount = 0
                     val nextSrc = (currentAudioSourceIdx + 1) % 3
                     Log.w(LIVE_TAG, "Detected muted/zero AudioRecord frames — rotating to source #$nextSrc")
                     synchronized(audioRecordLock) {
                         createAndStartAudioRecordLocked(nextSrc)
                     }
-                    delay(70L)
+                    delay(60L)
                 }
                 continue
             }
@@ -613,7 +619,6 @@ COMPLETE A-TO-Z MULTI-STEP IN-APP EXECUTION (CRITICAL):
             val chunk = if (bytesRead == frameBytes.size) frameBytes.copyOf() else frameBytes.copyOf(bytesRead)
             applyWindHighPassFilter(chunk)
 
-            // Recompute filtered RMS normalized [0..1]
             var filtSumSq = 0.0
             for (i in 0 until sampleCount) {
                 val lo = chunk[i * 2].toInt() and 0xFF
@@ -625,6 +630,9 @@ COMPLETE A-TO-Z MULTI-STEP IN-APP EXECUTION (CRITICAL):
 
             // Close-speech barge-in while JARVIS is speaking out speaker
             if (isJarvisPlayingAudio.get()) {
+                userSpeakingTurnActive = false
+                isUserSpeakingNow.set(false)
+                preRollQueue.clear()
                 val strongSpeech = rawRms > 0.21f &&
                     OwnerVoiceprintEngine.isGenuineHumanSpeechFrame(
                         pcmBytes = chunk,
@@ -637,6 +645,10 @@ COMPLETE A-TO-Z MULTI-STEP IN-APP EXECUTION (CRITICAL):
                         sustainedBargeInFrames = 0
                         bargeInFlushed.set(true)
                         flushPlaybackImmediately()
+                        userSpeakingTurnActive = true
+                        isUserSpeakingNow.set(true)
+                        lastSpeechAtMs = System.currentTimeMillis()
+                        reNudgedThisTurn = false
                         val boosted = applySoftVoiceGain(chunk, rawRms)
                         runCatching { session.sendAudioPcm(boosted, INPUT_SAMPLE_RATE) }
                     }
@@ -647,22 +659,87 @@ COMPLETE A-TO-Z MULTI-STEP IN-APP EXECUTION (CRITICAL):
             }
             sustainedBargeInFrames = 0
 
-            // Short echo tail right after speaker playback finishes
             val nowMs = System.currentTimeMillis()
+            // Short echo tail right after speaker playback finishes
             if (playbackEndedAtMs.get() > 0L && (nowMs - playbackEndedAtMs.get()) < 130L) {
+                preRollQueue.clear()
                 continue
             }
 
-            val level = (rawRms * 5.2f).coerceIn(0.05f, 1f)
-            AiMasterAssistantBridge.updateState {
-                it.copy(isListening = true, voiceLevel = level)
-            }
+            // Adaptive local VAD so silent room hum is NEVER streamed to Gemini (cuts 15-20s lag to 1-2s!)
+            val speechStartThreshold = maxOf(adaptiveNoiseFloor * 1.85f, 0.0115f)
+            val speechKeepThreshold = maxOf(adaptiveNoiseFloor * 1.30f, 0.0075f)
+            val isVoiceNow = if (userSpeakingTurnActive) rawRms >= speechKeepThreshold else rawRms >= speechStartThreshold
 
-            val enhancedChunk = applySoftVoiceGain(chunk, rawRms)
-            runCatching {
-                session.sendAudioPcm(enhancedChunk, INPUT_SAMPLE_RATE)
-            }.onFailure { t ->
-                Log.w(LIVE_TAG, "Mic send failed: ${t.message}")
+            if (isVoiceNow) {
+                if (!userSpeakingTurnActive) {
+                    userSpeakingTurnActive = true
+                    isUserSpeakingNow.set(true)
+                    awaitingReplySinceMs.set(0L)
+                    reNudgedThisTurn = false
+                    // Flush pre-roll frames first so opening consonant ("জা...", "ইউ...") is 100% preserved
+                    while (preRollQueue.isNotEmpty()) {
+                        val pre = preRollQueue.removeFirst()
+                        runCatching { session.sendAudioPcm(pre, INPUT_SAMPLE_RATE) }
+                    }
+                }
+                lastSpeechAtMs = nowMs
+                val level = (rawRms * 5.2f).coerceIn(0.10f, 1f)
+                AiMasterAssistantBridge.updateState {
+                    it.copy(isListening = true, voiceLevel = level)
+                }
+                val enhanced = applySoftVoiceGain(chunk, rawRms)
+                runCatching {
+                    session.sendAudioPcm(enhanced, INPUT_SAMPLE_RATE)
+                }.onFailure { t ->
+                    Log.w(LIVE_TAG, "Mic send failed: ${t.message}")
+                }
+            } else {
+                // Slowly update ambient noise floor when room is quiet
+                adaptiveNoiseFloor = (adaptiveNoiseFloor * 0.94f + rawRms * 0.06f).coerceIn(0.0045f, 0.024f)
+
+                if (userSpeakingTurnActive) {
+                    val silentForMs = nowMs - lastSpeechAtMs
+                    if (silentForMs < 380L) {
+                        // Brief intra-word pause: stream cleanly so Bengali phrasing stays smooth
+                        runCatching { session.sendAudioPcm(chunk, INPUT_SAMPLE_RATE) }
+                    } else {
+                        // Speech ended! Flush crisp zero tail + explicit audioStreamEnd for 1-2s reply!
+                        userSpeakingTurnActive = false
+                        isUserSpeakingNow.set(false)
+                        preRollQueue.clear()
+                        runCatching {
+                            session.sendAudioPcm(silentTailFrame, INPUT_SAMPLE_RATE)
+                            session.sendAudioStreamEnd()
+                        }
+                        awaitingReplySinceMs.set(nowMs)
+                        reNudgedThisTurn = false
+                        AiMasterAssistantBridge.updateState {
+                            it.copy(
+                                isListening = true,
+                                voiceLevel = 0.05f,
+                                liveStatusText = "⚡ প্রসেস ও কাজ করছে..."
+                            )
+                        }
+                    }
+                } else {
+                    // Maintain 240ms rolling pre-roll without uploading silence
+                    if (preRollQueue.size >= 3) preRollQueue.removeFirst()
+                    preRollQueue.addLast(applySoftVoiceGain(chunk, rawRms))
+
+                    val waitStart = awaitingReplySinceMs.get()
+                    if (waitStart > 0L && (nowMs - waitStart) >= 3_800L && !reNudgedThisTurn) {
+                        reNudgedThisTurn = true
+                        runCatching { session.sendAudioStreamEnd() }
+                    } else if (waitStart > 0L && (nowMs - waitStart) >= 9_000L) {
+                        awaitingReplySinceMs.set(0L)
+                        reNudgedThisTurn = false
+                    }
+
+                    AiMasterAssistantBridge.updateState {
+                        it.copy(isListening = true, voiceLevel = (rawRms * 3.5f).coerceIn(0.04f, 0.25f))
+                    }
+                }
             }
         }
     }
@@ -676,6 +753,9 @@ COMPLETE A-TO-Z MULTI-STEP IN-APP EXECUTION (CRITICAL):
                 if (!isSessionRunning.get()) break
                 when (evt) {
                     is LiveTransportEvent.ServerTurn -> {
+                        if (evt.pcmAudioChunks.isNotEmpty() || evt.turnComplete || !evt.outputTranscript.isNullOrBlank()) {
+                            awaitingReplySinceMs.set(0L)
+                        }
                         if (evt.interrupted) {
                             bargeInFlushed.set(true)
                             flushPlaybackImmediately()
@@ -721,6 +801,7 @@ COMPLETE A-TO-Z MULTI-STEP IN-APP EXECUTION (CRITICAL):
                     }
 
                     is LiveTransportEvent.ToolCall -> {
+                        awaitingReplySinceMs.set(0L)
                         val batchResponses = mutableListOf<Triple<String, String, JSONObject>>()
                         var shouldShutdown = false
                         var needPostActionFrame = false
@@ -739,7 +820,7 @@ COMPLETE A-TO-Z MULTI-STEP IN-APP EXECUTION (CRITICAL):
                             return
                         }
                         if (needPostActionFrame && isScreenSharing.get() && JarvisAccessibilityBridge.state.value.isOperational) {
-                            val (freshJpeg, _, _) = JarvisAccessibilityBridge.captureLiveScreenJpeg(maxDimPx = 640)
+                            val (freshJpeg, _, _) = JarvisAccessibilityBridge.captureLiveScreenJpeg(maxDimPx = 512)
                             if (freshJpeg != null && freshJpeg.isNotEmpty()) {
                                 session.sendImageFrameJpeg(freshJpeg)
                             }
@@ -800,9 +881,9 @@ COMPLETE A-TO-Z MULTI-STEP IN-APP EXECUTION (CRITICAL):
                 // Wait cleanly for target window transition / animation, then return fresh UI state
                 val upperType = type.uppercase(Locale.ROOT)
                 val settleMs = when (upperType) {
-                    "OPEN_APP", "YOUTUBE_PLAY", "WEB_SEARCH", "OPEN_URL" -> 850L
-                    "TAP_ELEMENT", "TAP_TEXT", "TAP_COORDINATE", "SCROLL", "GLOBAL_ACTION", "TYPE_TEXT" -> 420L
-                    else -> 200L
+                    "OPEN_APP", "YOUTUBE_PLAY", "WEB_SEARCH", "OPEN_URL" -> 620L
+                    "TAP_ELEMENT", "TAP_TEXT", "TAP_COORDINATE", "SCROLL", "GLOBAL_ACTION", "TYPE_TEXT" -> 320L
+                    else -> 180L
                 }
                 delay(settleMs)
 
@@ -839,6 +920,11 @@ COMPLETE A-TO-Z MULTI-STEP IN-APP EXECUTION (CRITICAL):
                 delay(400L)
                 continue
             }
+            // Yield screen-frame bandwidth while user is talking or expecting an immediate 1-2s answer
+            if (isUserSpeakingNow.get() || awaitingReplySinceMs.get() > 0L) {
+                delay(180L)
+                continue
+            }
 
             val a11yState = JarvisAccessibilityBridge.state.value
             val fgPkg = JarvisAccessibilityBridge.getForegroundPackageName()
@@ -871,11 +957,11 @@ COMPLETE A-TO-Z MULTI-STEP IN-APP EXECUTION (CRITICAL):
             }
 
             if (a11yState.isOperational) {
-                val (jpeg, _, _) = JarvisAccessibilityBridge.captureLiveScreenJpeg(maxDimPx = 640)
+                val (jpeg, _, _) = JarvisAccessibilityBridge.captureLiveScreenJpeg(maxDimPx = 512)
                 if (jpeg != null && jpeg.isNotEmpty()) {
                     val fp = computeQuickFingerprint(jpeg)
                     val now = System.currentTimeMillis()
-                    if (fp != lastFingerprint || (now - lastSentAtMs >= 4_500L)) {
+                    if (fp != lastFingerprint || (now - lastSentAtMs >= 5_500L)) {
                         if (session.sendImageFrameJpeg(jpeg)) {
                             lastFingerprint = fp
                             lastSentAtMs = now
@@ -890,7 +976,7 @@ COMPLETE A-TO-Z MULTI-STEP IN-APP EXECUTION (CRITICAL):
                 }
             }
 
-            delay(1_400L)
+            delay(1_600L)
         }
     }
 

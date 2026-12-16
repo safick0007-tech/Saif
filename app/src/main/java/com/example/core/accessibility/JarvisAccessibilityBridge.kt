@@ -730,12 +730,26 @@ object JarvisAccessibilityBridge {
             withContext(Dispatchers.Main) {
                 runCatching { service.executeTapAtCoordinate(x, y) }
             }
-            // Allow expandable search bars / chat composers to open and acquire window focus
-            delay(340L)
+            // Poll up to ~1.1s so expandable search bars & new SearchActivity transitions (YouTube, Play Store, Chrome) acquire focus
+            for (attempt in 0 until 8) {
+                delay(140L)
+                val ready = withContext(Dispatchers.Main) {
+                    runCatching { service.hasVisibleEditableNode() }.getOrDefault(false)
+                }
+                if (ready && attempt >= 1) break
+            }
         }
         return withContext(Dispatchers.Main) {
             runCatching { service.executeTypeIntoEditableNear(x, y, text, submitSearch) }
                 .getOrElse { AccessibilityActionResult(false, it.localizedMessage ?: "Typing failed") }
+        }
+    }
+
+    suspend fun submitActiveInputFallback(): Boolean {
+        val service = serviceRef?.get() ?: return false
+        delay(120L)
+        return withContext(Dispatchers.Main) {
+            runCatching { service.executeSubmitInputAction() }.getOrDefault(false)
         }
     }
 

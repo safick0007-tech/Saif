@@ -102,18 +102,18 @@ class AiMasterScreenController(
 
         val performActionDecl = JSONObject().apply {
             put("name", "perform_phone_action")
-            put(
-                "description",
-                "Executes a real Android phone action (open an app, tap a button, type text, scroll, go back/home, play YouTube, web search, flashlight) ONLY when the user explicitly requests that action."
-            )
-            put(
-                "parameters",
-                JSONObject()
-                    .put("type", "OBJECT")
-                    .put("properties", actionProps)
-                    .put("required", JSONArray().put("type"))
-            )
-        }
+                    .put(
+                        "description",
+                        "Executes a real Android phone action (open an app, tap a button, type/search text inside ANY app, scroll, go back/home, play YouTube, web search, flashlight) ONLY when the user explicitly requests that action."
+                    )
+                    .put(
+                        "parameters",
+                        JSONObject()
+                            .put("type", "OBJECT")
+                            .put("properties", actionProps)
+                            .put("required", JSONArray().put("type"))
+                    )
+            }
 
         val endLiveDecl = JSONObject().apply {
             put("name", "end_live_session")
@@ -162,12 +162,12 @@ class AiMasterScreenController(
             .getOrDefault("")
 
         val elementsArr = JSONArray()
-        snapshot.elements.take(45).forEach { el ->
+        snapshot.elements.take(60).forEach { el ->
             elementsArr.put(
                 JSONObject()
                     .put("id", el.id)
                     .put("role", el.role)
-                    .put("label", el.label.take(65))
+                    .put("label", el.label.take(75))
                     .put("x", el.centerX)
                     .put("y", el.centerY)
                     .put("clickable", el.clickable)
@@ -179,7 +179,7 @@ class AiMasterScreenController(
         JSONObject()
             .put("accessibilityEnabled", true)
             .put("foregroundPackage", fgPkg.ifBlank { snapshot.packageName })
-            .put("visibleText", visibleText.take(2_200))
+            .put("visibleText", visibleText.take(2_600))
             .put("elements", elementsArr)
     }
 
@@ -208,8 +208,8 @@ class AiMasterScreenController(
         }
 
         val outcome = executeSingleMasterAction(step, latestSnapshot)
-        // Clear snapshot after tap/scroll/navigation so next step refreshes cleanly
-        if (step.type.uppercase(Locale.ROOT) in setOf("OPEN_APP", "TAP_ELEMENT", "TAP_TEXT", "TAP_COORDINATE", "SCROLL", "GLOBAL_ACTION")) {
+        // Clear snapshot after navigation/input-submit so next step refreshes cleanly
+        if (step.type.uppercase(Locale.ROOT) in setOf("OPEN_APP", "TAP_ELEMENT", "TAP_TEXT", "TAP_COORDINATE", "SCROLL", "GLOBAL_ACTION", "TYPE_TEXT")) {
             latestSnapshot = InteractiveScreenSnapshot(success = false)
         }
         Log.d(MASTER_TAG, "Tool action ${step.type} -> $outcome")
@@ -278,15 +278,30 @@ class AiMasterScreenController(
             "TYPE_TEXT" -> {
                 val textToWrite = act.text.trim()
                 if (textToWrite.isBlank()) return ""
-                val elem = if (act.elementId >= 0) {
-                    snapshot.elements.firstOrNull { it.id == act.elementId }
+                // Refresh live screen elements if cache has no editable field yet
+                val activeSnapshot = if (snapshot.elements.none { it.editable } && JarvisAccessibilityBridge.state.value.isOperational) {
+                    runCatching { JarvisAccessibilityBridge.captureInteractiveScreenElements() }
+                        .getOrElse { snapshot }
                 } else {
-                    snapshot.elements.firstOrNull { it.editable }
+                    snapshot
                 }
-                val res = if (elem != null) {
+                val explicitElem = if (act.elementId >= 0) {
+                    activeSnapshot.elements.firstOrNull { it.id == act.elementId }
+                } else {
+                    null
+                }
+                val editableElem = activeSnapshot.elements.firstOrNull { it.editable }
+                val searchOrInputTrigger = if (explicitElem == null && editableElem == null && (act.x < 0 || act.y < 0)) {
+                    findSearchOrInputTrigger(activeSnapshot)
+                } else {
+                    null
+                }
+                val targetElem = explicitElem ?: editableElem ?: searchOrInputTrigger
+
+                val res = if (targetElem != null) {
                     JarvisAccessibilityBridge.focusAndTypeAtElement(
-                        x = elem.centerX,
-                        y = elem.centerY,
+                        x = targetElem.centerX,
+                        y = targetElem.centerY,
                         text = textToWrite,
                         submitSearch = act.submit
                     )
@@ -298,7 +313,11 @@ class AiMasterScreenController(
                         submitSearch = act.submit
                     )
                 } else {
-                    JarvisAccessibilityBridge.typeText(textToWrite)
+                    val direct = JarvisAccessibilityBridge.typeText(textToWrite)
+                    if (direct.success && act.submit) {
+                        JarvisAccessibilityBridge.submitActiveInputFallback()
+                    }
+                    direct
                 }
                 if (res.success) "টাইপ: ${textToWrite.take(24)}" else "টেক্সট বক্স পাওয়া যায়নি"
             }
@@ -331,6 +350,22 @@ class AiMasterScreenController(
                 "ফ্ল্যাশলাইট বন্ধ"
             }
             else -> ""
+        }
+    }
+
+    private fun findSearchOrInputTrigger(snapshot: InteractiveScreenSnapshot): com.example.core.appagent.ScreenUiElement? {
+        val keywords = listOf(
+            "search", "সার্চ", "অনুসন্ধান", "খুঁজুন",
+            "type a message", "message", "write a comment", "comment",
+            "what's on your mind", "ask", "url", "address", "compose",
+            "search or type", "search youtube", "search google"
+        )
+        return snapshot.elements.firstOrNull { el ->
+            val lower = el.label.lowercase(Locale.ROOT)
+            el.clickable && keywords.any { kw -> lower.contains(kw) }
+        } ?: snapshot.elements.firstOrNull { el ->
+            val lower = el.label.lowercase(Locale.ROOT)
+            keywords.any { kw -> lower.contains(kw) }
         }
     }
 }

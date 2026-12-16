@@ -615,8 +615,8 @@ class LiveWithJarvisService : Service() {
     private fun buildLiveSystemPrompt(): String = """
 You are **JARVIS 2.0 AI Master (Mark-LVII)** — Google Gemini Live-grade ultra-fast **Pure Bengali (শুদ্ধ বাংলা) & English** Mind-Intent (মনের ভাষা) voice engine, live screen-vision, and complete A-to-Z Android phone controller.
 
-MIND-INTENT ENGINE (মনের ভাষা বোঝার প্রযুক্তি — CRITICAL):
-- First understand **what the user actually means in their mind (মনের ভাব)** behind broken/fast/Bengali-phonetic speech and the live shared screen (`updatedScreen`), then execute the exact matching action without excuses.
+MIND-INTENT ENGINE & SELF-CORRECTION (মনের ভাষা ও অসম্পূর্ণ কথা বোঝার প্রযুক্তি — CRITICAL):
+- Even if the user whispers very softly, speaks incomplete/broken words, or corrects themselves mid-sentence (e.g., "শ্বাস বক্সে" -> Search box, "ইউটিউব না না ফেসবুক খোলো" -> cancel YouTube and open ONLY Facebook, "রাম ক্লিয়ার" -> RAM Clear), reconstruct their true final intent seamlessly using phonetics + live shared screen (`updatedScreen`) and execute immediately.
 - Respectfully address the user as "স্যার". **ALWAYS speak FULL, COMPLETE, grammatically finished sentences in Pure Bengali (শুদ্ধ বাংলা)** — NEVER stop halfway or leave a sentence incomplete! Keep answers crisp (1–3 complete sentences unless full details are requested).
 - **Bengali Phonetic & Intent Dictionary (NEVER MISHEAR THESE)**:
   1. **RAM / Memory Clear** ("রাম ক্লিয়ার", "র‍্যাম ক্লিয়ার বল", "র‍্যাম পরিষ্কার করো", "রিসেন্ট অ্যাপ কাটো", "ফোন ফাস্ট করো", "ব্যাকগ্রাউন্ড অ্যাপ বন্ধ করো") -> immediately call `perform_phone_action(type="CLEAR_RAM")`.
@@ -759,9 +759,9 @@ MIND-INTENT ENGINE (মনের ভাষা বোঝার প্রযুক
     }
 
     /**
-     * Clean Adaptive Voice Compressor:
-     * Boosts quiet/soft-spoken voice frames ONLY when SNR clears the room noise floor cleanly (max 5.2x),
-     * while leaving pre-speech/non-speech frames un-amplified so ZERO hiss bursts enter Gemini!
+     * Whisper-Boost Adaptive Voice Compressor (8.5x Adaptive Gain):
+     * Lifts quiet/whispered voices cleanly up to crisp 0.22 RMS with up to 8.5x gain
+     * and soft-knee peak limiting above 22,000 so soft Bengali whispers sound crystal clear without distortion.
      */
     private fun applySoftVoiceGain(
         pcmBytes: ByteArray,
@@ -769,10 +769,16 @@ MIND-INTENT ENGINE (মনের ভাষা বোঝার প্রযুক
         noiseFloor: Float = 0.003f,
         isSpeechFrame: Boolean = true
     ): ByteArray {
-        if (!isSpeechFrame || rawRms < noiseFloor * 1.22f || rawRms < 0.0014f || rawRms >= 0.22f) {
+        if (rawRms < 0.0008f || rawRms >= 0.23f) {
             return pcmBytes
         }
-        val targetGain = (0.19f / rawRms.coerceAtLeast(0.0040f)).coerceIn(1.15f, 5.2f)
+        val targetGain = if (isSpeechFrame && rawRms > noiseFloor * 0.95f) {
+            (0.22f / rawRms.coerceAtLeast(0.0026f)).coerceIn(1.25f, 8.5f)
+        } else if (!isSpeechFrame) {
+            1.25f
+        } else {
+            return pcmBytes
+        }
         val out = pcmBytes.copyOf()
         var i = 0
         while (i + 1 < out.size) {
@@ -955,13 +961,13 @@ MIND-INTENT ENGINE (মনের ভাষা বোঝার প্রযুক
             val modelBusyMidReply = isModelTurnActive.get() && !userSpeakingTurnActive
             val speechStartThreshold = when {
                 modelBusyMidReply -> maxOf(adaptiveNoiseFloor * 2.4f, 0.028f)
-                externalMediaPlaying -> maxOf(adaptiveNoiseFloor * 1.65f, 0.0110f)
-                else -> maxOf(adaptiveNoiseFloor * 1.60f, 0.0048f)
+                externalMediaPlaying -> maxOf(adaptiveNoiseFloor * 1.42f, 0.0085f)
+                else -> maxOf(adaptiveNoiseFloor * 1.26f, 0.0018f)
             }
             val speechKeepThreshold = if (externalMediaPlaying) {
-                maxOf(adaptiveNoiseFloor * 1.25f, 0.0060f)
+                maxOf(adaptiveNoiseFloor * 1.12f, 0.0052f)
             } else {
-                maxOf(adaptiveNoiseFloor * 1.15f, 0.0022f)
+                maxOf(adaptiveNoiseFloor * 1.05f, 0.0011f)
             }
 
             val rawExceedsThreshold = if (userSpeakingTurnActive) {
@@ -975,41 +981,43 @@ MIND-INTENT ENGINE (মনের ভাষা বোঝার প্রযুক
                 isVoiceNow = rawExceedsThreshold
             } else if (rawExceedsThreshold) {
                 consecutiveSpeechOnsetFrames++
-                val requiredOnsetFrames = if (modelBusyMidReply || externalMediaPlaying) 3 else 2
-                if (consecutiveSpeechOnsetFrames >= requiredOnsetFrames && voiceCheckChunks.size >= 2) {
-                    val probePcm = concatChunks(voiceCheckChunks, maxChunks = 3)
-                    val isHuman = OwnerVoiceprintEngine.isGenuineHumanSpeechFrame(
-                        pcmBytes = probePcm,
-                        isExternalMediaPlaying = externalMediaPlaying,
-                        alreadyHighPassFiltered = true
-                    )
-                    if (isHuman || rawRms >= speechStartThreshold * 2.6f) {
-                        var ownerAllowed = true
-                        if (externalMediaPlaying && OwnerVoiceprintEngine.hasEnrolledProfile(applicationContext) && probePcm.size >= 1_024) {
-                            val verify = OwnerVoiceprintEngine.verifyPcm16Bytes(
-                                pcmBytes = probePcm,
-                                context = applicationContext,
-                                strictness = 0.42f,
-                                isExternalMediaPlaying = true,
-                                alreadyHighPassFiltered = true
-                            )
-                            if (!verify.isOwner && verify.similarity < 0.32f) {
-                                ownerAllowed = false
+                if (!modelBusyMidReply && !externalMediaPlaying) {
+                    // Pure Whisper-Boost onset: NEVER reject unvoiced/soft whispers via pitch check!
+                    isVoiceNow = consecutiveSpeechOnsetFrames >= 2 || rawRms >= speechStartThreshold * 1.55f
+                } else {
+                    val requiredOnsetFrames = 3
+                    if (consecutiveSpeechOnsetFrames >= requiredOnsetFrames && voiceCheckChunks.size >= 2) {
+                        val probePcm = concatChunks(voiceCheckChunks, maxChunks = 3)
+                        val isHuman = OwnerVoiceprintEngine.isGenuineHumanSpeechFrame(
+                            pcmBytes = probePcm,
+                            isExternalMediaPlaying = externalMediaPlaying,
+                            alreadyHighPassFiltered = true
+                        )
+                        if (isHuman || rawRms >= speechStartThreshold * 2.4f) {
+                            var ownerAllowed = true
+                            if (externalMediaPlaying && OwnerVoiceprintEngine.hasEnrolledProfile(applicationContext) && probePcm.size >= 1_024) {
+                                val verify = OwnerVoiceprintEngine.verifyPcm16Bytes(
+                                    pcmBytes = probePcm,
+                                    context = applicationContext,
+                                    strictness = 0.42f,
+                                    isExternalMediaPlaying = true,
+                                    alreadyHighPassFiltered = true
+                                )
+                                if (!verify.isOwner && verify.similarity < 0.32f) {
+                                    ownerAllowed = false
+                                }
                             }
+                            isVoiceNow = ownerAllowed
                         }
-                        isVoiceNow = ownerAllowed
                     }
                 }
             } else {
                 consecutiveSpeechOnsetFrames = (consecutiveSpeechOnsetFrames - 1).coerceAtLeast(0)
             }
 
-            // Perceptual visual level so only clean voice animates the Gemini rainbow Orb smoothly
-            val visualSpeechLevel = if (userSpeakingTurnActive || consecutiveSpeechOnsetFrames >= 1) {
-                sqrt(((rawRms - adaptiveNoiseFloor * 0.75f).coerceAtLeast(0f) / 0.065f)).coerceIn(0f, 1f)
-            } else {
-                0.03f
-            }
+            // Responsive perceptual visual level so whispers & soft voice immediately glow on the rainbow Orb
+            val visualSpeechLevel = sqrt(((rawRms - adaptiveNoiseFloor * 0.55f).coerceAtLeast(0f) / 0.042f))
+                .coerceIn(0f, 1f)
 
             if (isVoiceNow) {
                 if (!userSpeakingTurnActive) {
@@ -1089,14 +1097,16 @@ MIND-INTENT ENGINE (মনের ভাষা বোঝার প্রযুক
                         }
                     }
                 } else {
-                    // Keep clean 400ms un-boosted pre-roll locally in RAM (zero idle noise amplification!)
+                    // Keep 400ms Whisper-Boost pre-roll locally in RAM so whispered opening words start at 8.5x clarity
                     if (preRollQueue.size >= 8) preRollQueue.removeFirst()
-                    val cleanPreRoll = if (rawRms > adaptiveNoiseFloor * 1.45f) {
-                        applySoftVoiceGain(chunk, rawRms, adaptiveNoiseFloor, isSpeechFrame = true)
-                    } else {
-                        chunk
-                    }
-                    preRollQueue.addLast(cleanPreRoll)
+                    preRollQueue.addLast(
+                        applySoftVoiceGain(
+                            chunk,
+                            rawRms,
+                            adaptiveNoiseFloor,
+                            isSpeechFrame = rawRms >= adaptiveNoiseFloor * 1.12f
+                        )
+                    )
 
                     val waitStart = awaitingReplySinceMs.get()
                     if (waitStart > 0L && !isModelTurnActive.get() && (nowMs - waitStart) >= 2_200L && !reNudgedThisTurn) {
@@ -1110,7 +1120,7 @@ MIND-INTENT ENGINE (মনের ভাষা বোঝার প্রযুক
                     AiMasterAssistantBridge.updateState {
                         it.copy(
                             isListening = true,
-                            voiceLevel = visualSpeechLevel.coerceIn(0.03f, 0.25f)
+                            voiceLevel = visualSpeechLevel.coerceIn(0.03f, 0.45f)
                         )
                     }
                 }

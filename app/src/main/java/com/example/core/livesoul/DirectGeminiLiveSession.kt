@@ -269,10 +269,10 @@ internal class DirectGeminiLiveSession private constructor(
                                     "automaticActivityDetection",
                                     JSONObject().apply {
                                         put("disabled", false)
-                                        put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
-                                        put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
-                                        put("prefixPaddingMs", if (isLowBandwidth) 200 else 180)
-                                        put("silenceDurationMs", if (isLowBandwidth) 480 else 420)
+                                        put("startOfSpeechSensitivity", "START_SENSITIVITY_LOW")
+                                        put("endOfSpeechSensitivity", "END_SENSITIVITY_LOW")
+                                        put("prefixPaddingMs", if (isLowBandwidth) 220 else 200)
+                                        put("silenceDurationMs", if (isLowBandwidth) 620 else 540)
                                     }
                                 )
                             )

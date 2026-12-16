@@ -274,7 +274,7 @@ object LiveNewsAndSportsRepository {
         return runCatching {
             val req = Request.Builder()
                 .url(url)
-                .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) MarkLVII/1.0")
+                .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) MarkLVII/2.0")
                 .build()
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null

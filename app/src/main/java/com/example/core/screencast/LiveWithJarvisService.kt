@@ -149,8 +149,11 @@ class LiveWithJarvisService : Service() {
     private val isSpeakerMuted = AtomicBoolean(false)
     private val isScreenSharing = AtomicBoolean(true)
     private val isJarvisPlayingAudio = AtomicBoolean(false)
+    private val isModelTurnActive = AtomicBoolean(false)
     private val isUserSpeakingNow = AtomicBoolean(false)
     private val bargeInFlushed = AtomicBoolean(false)
+    private val suppressedModelTurnUntilNewInput = AtomicBoolean(false)
+    private val playbackStartedAtMs = AtomicLong(0L)
     private val playbackEndedAtMs = AtomicLong(0L)
     private val awaitingReplySinceMs = AtomicLong(0L)
 
@@ -468,7 +471,10 @@ class LiveWithJarvisService : Service() {
                 runCatching { activeSession?.close() }
                 activeSession = null
                 isJarvisPlayingAudio.set(false)
+                isModelTurnActive.set(false)
                 isUserSpeakingNow.set(false)
+                bargeInFlushed.set(false)
+                suppressedModelTurnUntilNewInput.set(false)
                 awaitingReplySinceMs.set(0L)
 
                 val prefsSettings = runCatching {
@@ -607,11 +613,11 @@ class LiveWithJarvisService : Service() {
     }
 
     private fun buildLiveSystemPrompt(): String = """
-You are **JARVIS AI Master (Mark-LVII)** — Google Gemini Live-grade ultra-fast **Pure Bengali (শুদ্ধ বাংলা) & English** Mind-Intent (মনের ভাষা) voice engine, live screen-vision, and complete A-to-Z Android phone controller.
+You are **JARVIS 2.0 AI Master (Mark-LVII)** — Google Gemini Live-grade ultra-fast **Pure Bengali (শুদ্ধ বাংলা) & English** Mind-Intent (মনের ভাষা) voice engine, live screen-vision, and complete A-to-Z Android phone controller.
 
 MIND-INTENT ENGINE (মনের ভাষা বোঝার প্রযুক্তি — CRITICAL):
 - First understand **what the user actually means in their mind (মনের ভাব)** behind broken/fast/Bengali-phonetic speech and the live shared screen (`updatedScreen`), then execute the exact matching action without excuses.
-- Respectfully address the user as "স্যার". Keep spoken replies to 1–2 crisp, direct Bengali sentences.
+- Respectfully address the user as "স্যার". **ALWAYS speak FULL, COMPLETE, grammatically finished sentences in Pure Bengali (শুদ্ধ বাংলা)** — NEVER stop halfway or leave a sentence incomplete! Keep answers crisp (1–3 complete sentences unless full details are requested).
 - **Bengali Phonetic & Intent Dictionary (NEVER MISHEAR THESE)**:
   1. **RAM / Memory Clear** ("রাম ক্লিয়ার", "র‍্যাম ক্লিয়ার বল", "র‍্যাম পরিষ্কার করো", "রিসেন্ট অ্যাপ কাটো", "ফোন ফাস্ট করো", "ব্যাকগ্রাউন্ড অ্যাপ বন্ধ করো") -> immediately call `perform_phone_action(type="CLEAR_RAM")`.
   2. **Clear All Notifications** ("ফোনের নোটিফিকেশন ক্লিয়ার", "সব নোটিফিকেশন মুছে দাও", "উপরের নোটিফিকেশন সরাও") -> immediately call `perform_phone_action(type="CLEAR_NOTIFICATIONS")`.
@@ -794,6 +800,8 @@ MIND-INTENT ENGINE (মনের ভাষা বোঝার প্রযুক
         val voiceCheckChunks = ArrayDeque<ByteArray>(6)
         var zeroFramesCount = 0
         var sustainedBargeInFrames = 0
+        var consecutiveSpeechOnsetFrames = 0
+        var speakerEchoBaseline = 0f
         var userSpeakingTurnActive = false
         var turnStartedAtMs = 0L
         var lastSpeechAtMs = 0L
@@ -805,6 +813,8 @@ MIND-INTENT ENGINE (মনের ভাষা বোঝার প্রযুক
         while (isSessionRunning.get() && serviceScope.isActive) {
             if (isMicMuted.get()) {
                 sustainedBargeInFrames = 0
+                consecutiveSpeechOnsetFrames = 0
+                speakerEchoBaseline = 0f
                 if (userSpeakingTurnActive) {
                     userSpeakingTurnActive = false
                     isUserSpeakingNow.set(false)
@@ -874,15 +884,26 @@ MIND-INTENT ENGINE (মনের ভাষা বোঝার প্রযুক
                 )
             }
 
-            // Close-speech barge-in while JARVIS is speaking out speaker
+            // Echo-safe barge-in while JARVIS is speaking out speaker:
+            // Dynamically adapts to speaker leak volume so JARVIS NEVER interrupts himself mid-sentence!
             if (isJarvisPlayingAudio.get()) {
                 userSpeakingTurnActive = false
                 isUserSpeakingNow.set(false)
+                consecutiveSpeechOnsetFrames = 0
                 preRollQueue.clear()
                 if (voiceCheckChunks.size >= 6) voiceCheckChunks.removeFirst()
                 voiceCheckChunks.addLast(chunk)
 
-                if (rawRms > 0.055f && voiceCheckChunks.size >= 3) {
+                val playbackElapsedMs = nowMs - playbackStartedAtMs.get()
+                if (playbackElapsedMs < 450L) {
+                    // Calibration window: learn exact speaker-to-mic leak floor before permitting barge-in
+                    speakerEchoBaseline = maxOf(speakerEchoBaseline * 0.85f, rawRms).coerceIn(0f, 0.35f)
+                    sustainedBargeInFrames = 0
+                    continue
+                }
+
+                val bargeInThreshold = maxOf(0.145f, speakerEchoBaseline * 1.58f)
+                if (rawRms > bargeInThreshold && voiceCheckChunks.size >= 3) {
                     val combined = concatChunks(voiceCheckChunks, maxChunks = 3)
                     val isSpeech = OwnerVoiceprintEngine.isGenuineHumanSpeechFrame(
                         pcmBytes = combined,
@@ -891,9 +912,12 @@ MIND-INTENT ENGINE (মনের ভাষা বোঝার প্রযুক
                     )
                     if (isSpeech) {
                         sustainedBargeInFrames++
-                        if (sustainedBargeInFrames >= 3) {
+                        if (sustainedBargeInFrames >= 4) {
                             sustainedBargeInFrames = 0
+                            speakerEchoBaseline = 0f
                             bargeInFlushed.set(true)
+                            suppressedModelTurnUntilNewInput.set(true)
+                            isModelTurnActive.set(false)
                             flushPlaybackImmediately()
                             userSpeakingTurnActive = true
                             turnStartedAtMs = nowMs
@@ -907,14 +931,17 @@ MIND-INTENT ENGINE (মনের ভাষা বোঝার প্রযুক
                         sustainedBargeInFrames = 0
                     }
                 } else {
+                    speakerEchoBaseline = (speakerEchoBaseline * 0.94f + rawRms * 0.06f).coerceIn(0f, 0.35f)
                     sustainedBargeInFrames = 0
                 }
                 continue
             }
             sustainedBargeInFrames = 0
+            speakerEchoBaseline = 0f
 
-            // Short echo tail right after speaker playback finishes
-            if (playbackEndedAtMs.get() > 0L && (nowMs - playbackEndedAtMs.get()) < 110L) {
+            // Room-reverb & AudioTrack HAL drain guard after playback ends -> prevents JARVIS hearing his own last word
+            if (playbackEndedAtMs.get() > 0L && (nowMs - playbackEndedAtMs.get()) < 340L) {
+                consecutiveSpeechOnsetFrames = 0
                 preRollQueue.clear()
                 voiceCheckChunks.clear()
                 continue
@@ -923,53 +950,74 @@ MIND-INTENT ENGINE (মনের ভাষা বোঝার প্রযুক
             if (voiceCheckChunks.size >= 6) voiceCheckChunks.removeFirst()
             voiceCheckChunks.addLast(chunk)
 
-            // Whisper-Sensitive VAD: picks up quiet/soft speech cleanly while filtering speaker music when active
-            val speechStartThreshold = if (externalMediaPlaying) {
-                maxOf(adaptiveNoiseFloor * 1.40f, 0.0085f)
-            } else {
-                maxOf(adaptiveNoiseFloor * 1.28f, 0.0022f)
+            // Guard mid-turn server pauses: while Gemini is still finishing a sentence (turnComplete == false),
+            // raise start threshold so mild background noise doesn't cause a server-side `interrupted = true`.
+            val modelBusyMidReply = isModelTurnActive.get() && !userSpeakingTurnActive
+            val speechStartThreshold = when {
+                modelBusyMidReply -> maxOf(adaptiveNoiseFloor * 2.4f, 0.028f)
+                externalMediaPlaying -> maxOf(adaptiveNoiseFloor * 1.65f, 0.0110f)
+                else -> maxOf(adaptiveNoiseFloor * 1.60f, 0.0048f)
             }
             val speechKeepThreshold = if (externalMediaPlaying) {
-                maxOf(adaptiveNoiseFloor * 1.15f, 0.0055f)
+                maxOf(adaptiveNoiseFloor * 1.25f, 0.0060f)
             } else {
-                maxOf(adaptiveNoiseFloor * 1.08f, 0.0014f)
+                maxOf(adaptiveNoiseFloor * 1.15f, 0.0022f)
             }
 
-            var isVoiceNow = if (userSpeakingTurnActive) rawRms >= speechKeepThreshold else rawRms >= speechStartThreshold
+            val rawExceedsThreshold = if (userSpeakingTurnActive) {
+                rawRms >= speechKeepThreshold
+            } else {
+                rawRms >= speechStartThreshold
+            }
 
-            // Turn-START only check when speaker music is actively playing (never drops an open turn!)
-            if (isVoiceNow && !userSpeakingTurnActive && externalMediaPlaying && voiceCheckChunks.size >= 3) {
-                val probePcm = concatChunks(voiceCheckChunks, maxChunks = 3)
-                val isHuman = OwnerVoiceprintEngine.isGenuineHumanSpeechFrame(
-                    pcmBytes = probePcm,
-                    isExternalMediaPlaying = true,
-                    alreadyHighPassFiltered = true
-                )
-                if (!isHuman) {
-                    isVoiceNow = false
-                } else if (OwnerVoiceprintEngine.hasEnrolledProfile(applicationContext) && probePcm.size >= 1_024) {
-                    val verify = OwnerVoiceprintEngine.verifyPcm16Bytes(
+            var isVoiceNow = false
+            if (userSpeakingTurnActive) {
+                isVoiceNow = rawExceedsThreshold
+            } else if (rawExceedsThreshold) {
+                consecutiveSpeechOnsetFrames++
+                val requiredOnsetFrames = if (modelBusyMidReply || externalMediaPlaying) 3 else 2
+                if (consecutiveSpeechOnsetFrames >= requiredOnsetFrames && voiceCheckChunks.size >= 2) {
+                    val probePcm = concatChunks(voiceCheckChunks, maxChunks = 3)
+                    val isHuman = OwnerVoiceprintEngine.isGenuineHumanSpeechFrame(
                         pcmBytes = probePcm,
-                        context = applicationContext,
-                        strictness = 0.42f,
-                        isExternalMediaPlaying = true,
+                        isExternalMediaPlaying = externalMediaPlaying,
                         alreadyHighPassFiltered = true
                     )
-                    if (!verify.isOwner && verify.similarity < 0.32f) {
-                        isVoiceNow = false
+                    if (isHuman || rawRms >= speechStartThreshold * 2.6f) {
+                        var ownerAllowed = true
+                        if (externalMediaPlaying && OwnerVoiceprintEngine.hasEnrolledProfile(applicationContext) && probePcm.size >= 1_024) {
+                            val verify = OwnerVoiceprintEngine.verifyPcm16Bytes(
+                                pcmBytes = probePcm,
+                                context = applicationContext,
+                                strictness = 0.42f,
+                                isExternalMediaPlaying = true,
+                                alreadyHighPassFiltered = true
+                            )
+                            if (!verify.isOwner && verify.similarity < 0.32f) {
+                                ownerAllowed = false
+                            }
+                        }
+                        isVoiceNow = ownerAllowed
                     }
                 }
+            } else {
+                consecutiveSpeechOnsetFrames = (consecutiveSpeechOnsetFrames - 1).coerceAtLeast(0)
             }
 
-            // Perceptual visual level so even quiet/soft speech animates the Gemini rainbow Orb smoothly!
-            val visualSpeechLevel = sqrt(((rawRms - adaptiveNoiseFloor * 0.65f).coerceAtLeast(0f) / 0.065f))
-                .coerceIn(0f, 1f)
+            // Perceptual visual level so only clean voice animates the Gemini rainbow Orb smoothly
+            val visualSpeechLevel = if (userSpeakingTurnActive || consecutiveSpeechOnsetFrames >= 1) {
+                sqrt(((rawRms - adaptiveNoiseFloor * 0.75f).coerceAtLeast(0f) / 0.065f)).coerceIn(0f, 1f)
+            } else {
+                0.03f
+            }
 
             if (isVoiceNow) {
                 if (!userSpeakingTurnActive) {
                     userSpeakingTurnActive = true
+                    consecutiveSpeechOnsetFrames = 0
                     turnStartedAtMs = nowMs
                     isUserSpeakingNow.set(true)
+                    suppressedModelTurnUntilNewInput.set(false)
                     awaitingReplySinceMs.set(0L)
                     reNudgedThisTurn = false
                     while (preRollQueue.isNotEmpty()) {
@@ -979,8 +1027,9 @@ MIND-INTENT ENGINE (মনের ভাষা বোঝার প্রযুক
                 }
 
                 // Safety cap so continuous audio never locks a single turn indefinitely
-                if (nowMs - turnStartedAtMs >= 12_000L) {
+                if (nowMs - turnStartedAtMs >= 14_000L) {
                     userSpeakingTurnActive = false
+                    consecutiveSpeechOnsetFrames = 0
                     isUserSpeakingNow.set(false)
                     preRollQueue.clear()
                     runCatching {
@@ -1004,15 +1053,17 @@ MIND-INTENT ENGINE (মনের ভাষা বোঝার প্রযুক
                     Log.w(LIVE_TAG, "Mic send failed: ${t.message}")
                 }
             } else {
-                // Track ambient floor cleanly down to quiet-room whisper range
-                val adaptRate = if (rawRms > adaptiveNoiseFloor) 0.05f else 0.14f
-                adaptiveNoiseFloor = (adaptiveNoiseFloor * (1f - adaptRate) + rawRms * adaptRate)
-                    .coerceIn(0.0016f, 0.040f)
+                // Track ambient floor only when quiet (never pollute floor during onset spikes)
+                if (!userSpeakingTurnActive && !rawExceedsThreshold) {
+                    val adaptRate = if (rawRms > adaptiveNoiseFloor) 0.04f else 0.14f
+                    adaptiveNoiseFloor = (adaptiveNoiseFloor * (1f - adaptRate) + rawRms * adaptRate)
+                        .coerceIn(0.0016f, 0.040f)
+                }
 
                 if (userSpeakingTurnActive) {
                     val silentForMs = nowMs - lastSpeechAtMs
-                    // Balanced 450ms trailing pause keeps natural multi-word Bengali commands intact while replying fast
-                    if (silentForMs < 450L) {
+                    // Hold 580ms natural breathing pause so multi-word Bengali commands never split mid-sentence
+                    if (silentForMs < 580L) {
                         val enhancedPause = applySoftVoiceGain(chunk, rawRms, adaptiveNoiseFloor, isSpeechFrame = false)
                         runCatching { session.sendAudioPcm(enhancedPause, INPUT_SAMPLE_RATE) }
                         AiMasterAssistantBridge.updateState {
@@ -1020,6 +1071,7 @@ MIND-INTENT ENGINE (মনের ভাষা বোঝার প্রযুক
                         }
                     } else {
                         userSpeakingTurnActive = false
+                        consecutiveSpeechOnsetFrames = 0
                         isUserSpeakingNow.set(false)
                         preRollQueue.clear()
                         runCatching {
@@ -1039,7 +1091,7 @@ MIND-INTENT ENGINE (মনের ভাষা বোঝার প্রযুক
                 } else {
                     // Keep clean 400ms un-boosted pre-roll locally in RAM (zero idle noise amplification!)
                     if (preRollQueue.size >= 8) preRollQueue.removeFirst()
-                    val cleanPreRoll = if (rawRms > adaptiveNoiseFloor * 1.25f) {
+                    val cleanPreRoll = if (rawRms > adaptiveNoiseFloor * 1.45f) {
                         applySoftVoiceGain(chunk, rawRms, adaptiveNoiseFloor, isSpeechFrame = true)
                     } else {
                         chunk
@@ -1047,10 +1099,10 @@ MIND-INTENT ENGINE (মনের ভাষা বোঝার প্রযুক
                     preRollQueue.addLast(cleanPreRoll)
 
                     val waitStart = awaitingReplySinceMs.get()
-                    if (waitStart > 0L && (nowMs - waitStart) >= 1_500L && !reNudgedThisTurn) {
+                    if (waitStart > 0L && !isModelTurnActive.get() && (nowMs - waitStart) >= 2_200L && !reNudgedThisTurn) {
                         reNudgedThisTurn = true
                         runCatching { session.sendAudioStreamEnd() }
-                    } else if (waitStart > 0L && (nowMs - waitStart) >= 5_500L) {
+                    } else if (waitStart > 0L && (nowMs - waitStart) >= 6_000L) {
                         awaitingReplySinceMs.set(0L)
                         reNudgedThisTurn = false
                     }
@@ -1058,7 +1110,7 @@ MIND-INTENT ENGINE (মনের ভাষা বোঝার প্রযুক
                     AiMasterAssistantBridge.updateState {
                         it.copy(
                             isListening = true,
-                            voiceLevel = visualSpeechLevel.coerceIn(0.03f, 0.35f)
+                            voiceLevel = visualSpeechLevel.coerceIn(0.03f, 0.25f)
                         )
                     }
                 }
@@ -1096,13 +1148,16 @@ MIND-INTENT ENGINE (মনের ভাষা বোঝার প্রযুক
                 if (!isSessionRunning.get()) break
                 when (evt) {
                     is LiveTransportEvent.ServerTurn -> {
-                        if (evt.pcmAudioChunks.isNotEmpty() || evt.turnComplete || !evt.outputTranscript.isNullOrBlank()) {
+                        if (evt.pcmAudioChunks.isNotEmpty() || !evt.outputTranscript.isNullOrBlank()) {
                             awaitingReplySinceMs.set(0L)
+                            isModelTurnActive.set(true)
                         }
                         if (evt.interrupted) {
+                            isModelTurnActive.set(false)
+                            suppressedModelTurnUntilNewInput.set(false)
                             bargeInFlushed.set(true)
                             flushPlaybackImmediately()
-                        } else if (evt.pcmAudioChunks.isNotEmpty()) {
+                        } else if (evt.pcmAudioChunks.isNotEmpty() && !suppressedModelTurnUntilNewInput.get()) {
                             bargeInFlushed.set(false)
                             for (chunk in evt.pcmAudioChunks) {
                                 playbackChan.trySend(chunk)
@@ -1126,6 +1181,9 @@ MIND-INTENT ENGINE (মনের ভাষা বোঝার প্রযুক
                         }
 
                         if (evt.turnComplete) {
+                            isModelTurnActive.set(false)
+                            suppressedModelTurnUntilNewInput.set(false)
+                            awaitingReplySinceMs.set(0L)
                             val uText = userTranscriptBuffer.toString().trim()
                             val jText = jarvisTranscriptBuffer.toString().trim()
                             userTranscriptBuffer.setLength(0)
@@ -1140,11 +1198,22 @@ MIND-INTENT ENGINE (মনের ভাষা বোঝার প্রযুক
                             if (jText.isNotBlank()) {
                                 AiMasterAssistantBridge.emitTranscriptLog(isUser = false, text = jText)
                             }
+                            AiMasterAssistantBridge.updateState { cur ->
+                                cur.copy(
+                                    liveStatusText = when {
+                                        cur.isMicMuted -> "🔇 মাইক মিউট আছে"
+                                        cur.isScreenSharing -> "🎙️ মাইক ও স্ক্রিন শেয়ারিং লাইভ"
+                                        else -> "🎙️ মাইক লাইভ (স্ক্রিন শেয়ার বন্ধ)"
+                                    }
+                                )
+                            }
                         }
                     }
 
                     is LiveTransportEvent.ToolCall -> {
                         awaitingReplySinceMs.set(0L)
+                        isModelTurnActive.set(true)
+                        suppressedModelTurnUntilNewInput.set(false)
                         val batchResponses = mutableListOf<Triple<String, String, JSONObject>>()
                         var shouldShutdown = false
                         var needPostActionFrame = false
@@ -1397,6 +1466,7 @@ MIND-INTENT ENGINE (মনের ভাষা বোঝার প্রযুক
                             val thresholdTicks = if (proactiveSawGeneratingState) 1 else 2
                             if (stableDeltaCount >= thresholdTicks &&
                                 !isJarvisPlayingAudio.get() &&
+                                !isModelTurnActive.get() &&
                                 !isUserSpeakingNow.get() &&
                                 awaitingReplySinceMs.get() == 0L
                             ) {
@@ -1473,7 +1543,8 @@ MIND-INTENT ENGINE (মনের ভাষা বোঝার প্রযুক
             while (isSessionRunning.get() && serviceScope.isActive) {
                 val nextChunk = channel.tryReceive().getOrNull()
                 if (nextChunk == null) {
-                    if (isJarvisPlayingAudio.get() && System.currentTimeMillis() - lastChunkAtMs >= 220L) {
+                    val gapLimitMs = if (isModelTurnActive.get()) 680L else 360L
+                    if (isJarvisPlayingAudio.get() && System.currentTimeMillis() - lastChunkAtMs >= gapLimitMs) {
                         isJarvisPlayingAudio.set(false)
                         playbackEndedAtMs.set(System.currentTimeMillis())
                         AiMasterAssistantBridge.setJarvisSpeaking(false)
@@ -1496,6 +1567,7 @@ MIND-INTENT ENGINE (মনের ভাষা বোঝার প্রযুক
                         runCatching { track.play() }
                     }
                     if (isJarvisPlayingAudio.compareAndSet(false, true)) {
+                        playbackStartedAtMs.set(System.currentTimeMillis())
                         requestVoiceAudioFocus()
                         AiMasterAssistantBridge.setJarvisSpeaking(true)
                     }
@@ -1675,7 +1747,7 @@ MIND-INTENT ENGINE (মনের ভাষা বোঝার প্রযুক
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("Live with JARVIS")
+            .setContentTitle("Live with JARVIS 2.0")
             .setContentText(statusSummary)
             .setStyle(NotificationCompat.BigTextStyle().bigText(statusSummary))
             .setContentIntent(openAppIntent)

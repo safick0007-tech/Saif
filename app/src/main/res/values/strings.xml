@@ -1,7 +1,7 @@
 <resources>
     <string name="app_name">Mark-LVII</string>
-    <string name="hud_title">MARK-LVII</string>
-    <string name="hud_status_active">JARVIS ACTIVE</string>
+    <string name="hud_title">MARK-LVII v2.0</string>
+    <string name="hud_status_active">JARVIS 2.0 ACTIVE</string>
     <string name="hud_status_listening">LISTENING</string>
     <string name="hud_status_thinking">ANALYZING</string>
     <string name="hud_status_speaking">TRANSMITTING</string>
@@ -34,7 +34,7 @@
     <string name="accessibility_service_summary">Privacy-first hands-free scrolling, navigation, and UI tap assistance with automatic Financial Safety Shield.</string>
     <string name="accessibility_service_description">Allows Mark-LVII (JARVIS) to perform hands-free navigation (Back, Home, Recents, Notifications, Screenshot), scrolling, text input assistance, and voice-confirmed taps on allowed apps. Strictly pauses on all banking, UPI, wallet, payment, and password apps.</string>
     <string name="safety_shield_financial_active">Safety Shield Active (Financial App Excluded)</string>
-    <string name="intro_title_jarvis">J.A.R.V.I.S</string>
+    <string name="intro_title_jarvis">J.A.R.V.I.S  2.0</string>
     <string name="intro_subtitle_mark_lvii">MARK LVII  •  IRON PROTOCOL</string>
     <string name="intro_dolby_3d_badge">DOLBY 3D SURROUND</string>
     <string name="intro_skip_button">SKIP</string>

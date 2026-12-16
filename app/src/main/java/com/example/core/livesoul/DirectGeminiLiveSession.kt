@@ -271,8 +271,8 @@ internal class DirectGeminiLiveSession private constructor(
                                         put("disabled", false)
                                         put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
                                         put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
-                                        put("prefixPaddingMs", if (isLowBandwidth) 140 else 80)
-                                        put("silenceDurationMs", if (isLowBandwidth) 260 else 200)
+                                        put("prefixPaddingMs", if (isLowBandwidth) 200 else 180)
+                                        put("silenceDurationMs", if (isLowBandwidth) 480 else 420)
                                     }
                                 )
                             )

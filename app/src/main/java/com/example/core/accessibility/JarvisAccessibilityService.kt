@@ -5,6 +5,7 @@ import android.accessibilityservice.GestureDescription
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Path
@@ -23,6 +24,7 @@ import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -61,6 +63,7 @@ class JarvisAccessibilityService : AccessibilityService() {
     private var activeShieldReason: String = ""
 
     private var activeOverlayView: View? = null
+    private var geminiLiveFloatingOverlay: com.example.core.screencast.GeminiLiveFloatingOverlay? = null
 
     @Volatile
     private var lastExternalSnapshotAtMs: Long = 0L
@@ -69,6 +72,13 @@ class JarvisAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         Log.d(TAG, "JarvisAccessibilityService connected with Safety Shield & Direct Screenshot armed.")
         JarvisAccessibilityBridge.attachService(this)
+        mainHandler.post {
+            if (geminiLiveFloatingOverlay == null) {
+                geminiLiveFloatingOverlay = com.example.core.screencast.GeminiLiveFloatingOverlay(this).apply {
+                    startObserving()
+                }
+            }
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -152,11 +162,15 @@ class JarvisAccessibilityService : AccessibilityService() {
 
     override fun onInterrupt() {
         dismissOverlaySafely()
+        geminiLiveFloatingOverlay?.destroy()
+        geminiLiveFloatingOverlay = null
         Log.w(TAG, "JarvisAccessibilityService interrupted.")
     }
 
     override fun onDestroy() {
         dismissOverlaySafely()
+        geminiLiveFloatingOverlay?.destroy()
+        geminiLiveFloatingOverlay = null
         JarvisAccessibilityBridge.clearPendingWhatsAppAutoSend()
         JarvisAccessibilityBridge.clearPendingYouTubeAutoPlay()
         JarvisAccessibilityBridge.clearPendingScheduledAutoSend()
@@ -785,7 +799,10 @@ class JarvisAccessibilityService : AccessibilityService() {
             "com.whatsapp:id/entry",
             "com.whatsapp.w4b:id/entry",
             "com.facebook.orca:id/composer_edit_text",
-            "com.instagram.android:id/row_thread_composer_edittext"
+            "com.instagram.android:id/row_thread_composer_edittext",
+            "com.google.android.youtube:id/search_edit_text",
+            "com.android.chrome:id/url_bar",
+            "com.android.vending:id/search_box_text_input"
         )
         for (resId in knownComposerIds) {
             val found = runCatching { root.findAccessibilityNodeInfosByViewId(resId) }.getOrNull()
@@ -824,9 +841,9 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Injects text reliably into ANY Android chat/text box:
-     * 1) Focus + Click + ACTION_SET_TEXT
-     * 2) Automatic Clipboard + ACTION_PASTE fallback if custom editors (WhatsApp/WebView/Instagram) reject ACTION_SET_TEXT.
+     * Injects text reliably into ANY Android chat/text/search box:
+     * 1) Focus + Click + ACTION_SET_TEXT (verifies snippet actually replaced old text)
+     * 2) Automatic Clipboard + SelectAll + ACTION_PASTE fallback for Chrome/YouTube/WhatsApp/Facebook/WebViews.
      */
     private fun injectTextIntoEditableNode(node: AccessibilityNodeInfo, text: String): Boolean {
         runCatching { node.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
@@ -839,6 +856,7 @@ class JarvisAccessibilityService : AccessibilityService() {
             node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
         }.getOrDefault(false)
 
+        val sampleSnippet = text.trim().take(minOf(4, text.trim().length))
         val textActuallyApplied = if (setOk) {
             runCatching {
                 node.refresh()
@@ -846,7 +864,7 @@ class JarvisAccessibilityService : AccessibilityService() {
                 val stillHint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     node.isShowingHintText
                 } else false
-                !stillHint && cur.isNotEmpty()
+                !stillHint && (sampleSnippet.isEmpty() || cur.contains(sampleSnippet, ignoreCase = true))
             }.getOrDefault(true)
         } else {
             false
@@ -1213,6 +1231,7 @@ class JarvisAccessibilityService : AccessibilityService() {
         onConfirmed: () -> Unit
     ) {
         mainHandler.post {
+            geminiLiveFloatingOverlay?.setPausedForConfirmationGate(true)
             dismissOverlaySafely()
             try {
                 val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return@post
@@ -1297,7 +1316,10 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     private fun dismissOverlaySafely() {
-        val view = activeOverlayView ?: return
+        val view = activeOverlayView ?: run {
+            geminiLiveFloatingOverlay?.setPausedForConfirmationGate(false)
+            return
+        }
         activeOverlayView = null
         mainHandler.post {
             try {
@@ -1306,6 +1328,7 @@ class JarvisAccessibilityService : AccessibilityService() {
             } catch (_: Exception) {
                 // Already detached
             }
+            geminiLiveFloatingOverlay?.setPausedForConfirmationGate(false)
         }
     }
 
@@ -1366,10 +1389,10 @@ class JarvisAccessibilityService : AccessibilityService() {
         val elements = mutableListOf<com.example.core.appagent.ScreenUiElement>()
         val seenKeys = HashSet<String>()
         val queue = ArrayDeque<AccessibilityNodeInfo>()
-        queue.add(root)
+        getSafeApplicationRoots(root).forEach { queue.addLast(it) }
         var visited = 0
 
-        while (queue.isNotEmpty() && visited < 560 && elements.size < 65) {
+        while (queue.isNotEmpty() && visited < 580 && elements.size < 65) {
             val node = queue.removeFirst()
             visited++
 
@@ -1398,7 +1421,8 @@ class JarvisAccessibilityService : AccessibilityService() {
                         clsSimple.contains("Switch", ignoreCase = true) ||
                         clsSimple.contains("CheckBox", ignoreCase = true) ||
                         clsSimple.contains("Toggle", ignoreCase = true)
-                    val isClickable = node.isClickable || isEditable || isSwitch
+                    val hasClickableParent = !node.isClickable && findClickableAncestor(node) != null
+                    val isClickable = node.isClickable || isEditable || isSwitch || hasClickableParent
                     val txt = node.text?.toString()?.trim().orEmpty()
                     val desc = node.contentDescription?.toString()?.trim().orEmpty()
                     val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -1432,12 +1456,25 @@ class JarvisAccessibilityService : AccessibilityService() {
                     if (label.isNotBlank() && (isClickable || isEditable || isSwitch || label.length >= 3)) {
                         val dedupKey = "${label.lowercase(Locale.ROOT)}@${cx / 24}_${cy / 24}"
                         if (seenKeys.add(dedupKey)) {
+                            val lowerLbl = label.lowercase(Locale.ROOT)
+                            val looksLikeInputTrigger = !isEditable && isClickable && (
+                                lowerLbl.contains("search") ||
+                                    lowerLbl.contains("what's on your mind") ||
+                                    lowerLbl.contains("type a message") ||
+                                    lowerLbl.contains("comment") ||
+                                    lowerLbl.contains("write") ||
+                                    lowerLbl.contains("address") ||
+                                    lowerLbl.contains("সার্চ") ||
+                                    lowerLbl.contains("খুঁজুন") ||
+                                    lowerLbl.contains("লিখুন")
+                                )
                             elements.add(
                                 com.example.core.appagent.ScreenUiElement(
                                     id = elements.size,
                                     label = label,
                                     role = when {
                                         isEditable -> "Input"
+                                        looksLikeInputTrigger -> "InputTrigger"
                                         isSwitch -> "Switch"
                                         clsSimple.contains("Button", ignoreCase = true) -> "Button"
                                         clsSimple.contains("Tab", ignoreCase = true) -> "Tab"
@@ -1469,6 +1506,23 @@ class JarvisAccessibilityService : AccessibilityService() {
         )
     }
 
+    private fun getSafeApplicationRoots(primaryRoot: AccessibilityNodeInfo? = runCatching { rootInActiveWindow }.getOrNull()): List<AccessibilityNodeInfo> {
+        val roots = mutableListOf<AccessibilityNodeInfo>()
+        if (primaryRoot != null) roots.add(primaryRoot)
+        runCatching {
+            windows.forEach { win ->
+                if (win.type == AccessibilityWindowInfo.TYPE_APPLICATION || win.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) {
+                    val r = win.root ?: return@forEach
+                    val pkg = r.packageName?.toString().orEmpty()
+                    if (pkg.isNotBlank() && pkg != "com.android.systemui" && pkg != packageName && r != primaryRoot) {
+                        roots.add(r)
+                    }
+                }
+            }
+        }
+        return roots
+    }
+
     fun getActiveForegroundPackageName(): String {
         val rootPkg = runCatching { rootInActiveWindow?.packageName?.toString()?.trim().orEmpty() }.getOrDefault("")
         return rootPkg.ifBlank { currentForegroundPkg }
@@ -1494,12 +1548,46 @@ class JarvisAccessibilityService : AccessibilityService() {
         }
     }
 
-    fun hasVisibleEditableNode(): Boolean {
-        val root = runCatching { rootInActiveWindow }.getOrNull() ?: return false
+    fun performClickAtNodeNear(x: Int, y: Int): Boolean {
+        val safety = reverifyForegroundSafety()
+        if (safety.isBlocked) return false
+        val roots = getSafeApplicationRoots()
+        if (roots.isEmpty()) return false
+
+        var bestNode: AccessibilityNodeInfo? = null
+        var bestArea = Int.MAX_VALUE
         val queue = ArrayDeque<AccessibilityNodeInfo>()
-        queue.add(root)
+        roots.forEach { queue.addLast(it) }
         var visited = 0
-        while (queue.isNotEmpty() && visited < 260) {
+        while (queue.isNotEmpty() && visited < 420) {
+            val n = queue.removeFirst()
+            visited++
+            if (n.isPassword || !n.isVisibleToUser || !n.isEnabled) continue
+            if (n.isClickable) {
+                val rect = android.graphics.Rect()
+                n.getBoundsInScreen(rect)
+                if (rect.contains(x, y)) {
+                    val area = rect.width() * rect.height()
+                    if (area in 1 until bestArea) {
+                        bestArea = area
+                        bestNode = n
+                    }
+                }
+            }
+            for (i in 0 until n.childCount) {
+                n.getChild(i)?.let { queue.addLast(it) }
+            }
+        }
+        return bestNode?.let { runCatching { it.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false) } ?: false
+    }
+
+    fun hasVisibleEditableNode(): Boolean {
+        val roots = getSafeApplicationRoots()
+        if (roots.isEmpty()) return false
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        roots.forEach { queue.addLast(it) }
+        var visited = 0
+        while (queue.isNotEmpty() && visited < 320) {
             val n = queue.removeFirst()
             visited++
             if (n.isPassword) continue
@@ -1512,8 +1600,62 @@ class JarvisAccessibilityService : AccessibilityService() {
         return false
     }
 
-    fun executeSubmitInputAction(): Boolean {
-        val root = runCatching { rootInActiveWindow }.getOrNull() ?: return false
+    fun hasVisibleEditableNear(x: Int, y: Int): Boolean {
+        if (x < 0 || y < 0) return false
+        val roots = getSafeApplicationRoots()
+        if (roots.isEmpty()) return false
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        roots.forEach { queue.addLast(it) }
+        var visited = 0
+        while (queue.isNotEmpty() && visited < 320) {
+            val n = queue.removeFirst()
+            visited++
+            if (n.isPassword) continue
+            val isEd = n.isEditable || n.className?.toString()?.contains("EditText", ignoreCase = true) == true
+            if (isEd && n.isVisibleToUser && n.isEnabled) {
+                val rect = android.graphics.Rect()
+                n.getBoundsInScreen(rect)
+                if (rect.contains(x, y)) return true
+            }
+            for (i in 0 until n.childCount) {
+                n.getChild(i)?.let { queue.addLast(it) }
+            }
+        }
+        return false
+    }
+
+    private fun findKnownSendOrPostButton(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val knownSendIds = listOf(
+            "com.whatsapp:id/send",
+            "com.whatsapp.w4b:id/send",
+            "com.facebook.orca:id/send_button",
+            "com.facebook.orca:id/composer_send_button",
+            "com.instagram.android:id/row_thread_composer_button_send",
+            "org.telegram.messenger:id/chat_send_button"
+        )
+        for (resId in knownSendIds) {
+            val found = runCatching { root.findAccessibilityNodeInfosByViewId(resId) }.getOrNull()
+            val ready = found?.firstOrNull { it.isVisibleToUser && it.isEnabled && !it.isPassword }
+            if (ready != null) return ready
+        }
+        val labelMatch = findMatchingNode(root, "Send")?.node
+            ?: findMatchingNode(root, "পাঠান")?.node
+            ?: findMatchingNode(root, "Post")?.node
+            ?: findMatchingNode(root, "পোস্ট")?.node
+        return labelMatch?.let { findClickableAncestor(it) }?.takeIf { it.isVisibleToUser && it.isEnabled && !it.isPassword }
+    }
+
+    fun executeSubmitInputAction(queryHint: String = ""): Boolean {
+        val roots = getSafeApplicationRoots()
+        val root = roots.firstOrNull() ?: return false
+        for (r in roots) {
+            val sendOrPost = findKnownSendOrPostButton(r)
+            if (sendOrPost != null) {
+                if (runCatching { sendOrPost.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)) {
+                    return true
+                }
+            }
+        }
         val activeEdit = runCatching { root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }
             .getOrNull()
             ?.takeIf { !it.isPassword && it.isEnabled && (it.isEditable || it.className?.toString()?.contains("EditText", true) == true) }
@@ -1524,17 +1666,19 @@ class JarvisAccessibilityService : AccessibilityService() {
             }.getOrDefault(false)
             if (imeOk) return true
         }
-        val submitBtn = findWhatsAppSendButton(root)
-            ?: findMatchingNode(root, "Search")?.node
-            ?: findMatchingNode(root, "সার্চ")?.node
-            ?: findMatchingNode(root, "Send")?.node
-            ?: findMatchingNode(root, "পাঠান")?.node
-            ?: findMatchingNode(root, "Go")?.node
-            ?: findMatchingNode(root, "Done")?.node
-            ?: findMatchingNode(root, "Submit")?.node
-        val clickableSubmit = submitBtn?.let { findClickableAncestor(it) }
-        if (clickableSubmit != null && clickableSubmit.isEnabled && !clickableSubmit.isPassword) {
-            return runCatching { clickableSubmit.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)
+        for (r in roots) {
+            val submitBtn = findMatchingNode(r, "Search")?.node
+                ?: findMatchingNode(r, "সার্চ")?.node
+                ?: findMatchingNode(r, "Go")?.node
+                ?: findMatchingNode(r, "Done")?.node
+                ?: findMatchingNode(r, "Submit")?.node
+                ?: queryHint.takeIf { it.isNotBlank() }?.let { findMatchingNode(r, it)?.node }
+            val clickableSubmit = submitBtn?.let { findClickableAncestor(it) }
+            if (clickableSubmit != null && clickableSubmit.isEnabled && !clickableSubmit.isPassword) {
+                if (runCatching { clickableSubmit.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)) {
+                    return true
+                }
+            }
         }
         return false
     }
@@ -1553,17 +1697,18 @@ class JarvisAccessibilityService : AccessibilityService() {
             return AccessibilityActionResult(false, "Empty text")
         }
 
-        val root = runCatching { rootInActiveWindow }.getOrNull()
+        val roots = getSafeApplicationRoots()
+        val root = roots.firstOrNull()
             ?: return AccessibilityActionResult(false, "No active window")
 
         var targetNode: AccessibilityNodeInfo? = null
         var bestDistSq = Long.MAX_VALUE
 
-        // 1. Prefer editable node closest to tapped coordinates (x, y)
+        // 1. Prefer editable node closest to tapped coordinates (x, y) across all active app windows
         val queue = ArrayDeque<AccessibilityNodeInfo>()
-        queue.add(root)
+        roots.forEach { queue.addLast(it) }
         var visited = 0
-        while (queue.isNotEmpty() && visited < 360) {
+        while (queue.isNotEmpty() && visited < 440) {
             val n = queue.removeFirst()
             visited++
             if (n.isPassword) continue
@@ -1607,29 +1752,51 @@ class JarvisAccessibilityService : AccessibilityService() {
         val typed = injectTextIntoEditableNode(node, text)
 
         if (typed && submitSearch) {
+            val freshRoots = getSafeApplicationRoots()
             var submitted = false
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            // Check explicit Send / Post buttons FIRST (prevents inserting newline in WhatsApp/Instagram/Facebook comments!)
+            for (r in freshRoots) {
+                val sendOrPost = findKnownSendOrPostButton(r)
+                if (sendOrPost != null) {
+                    submitted = runCatching { sendOrPost.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)
+                    if (submitted) break
+                }
+            }
+            if (!submitted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 submitted = runCatching {
                     node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
                 }.getOrDefault(false)
             }
             if (!submitted) {
-                // Fallback: look for a visible Send / Search / Go clickable icon
-                val freshRoot = runCatching { rootInActiveWindow }.getOrNull() ?: root
-                val submitBtn = findWhatsAppSendButton(freshRoot)
-                    ?: findMatchingNode(freshRoot, "Search")?.node
-                    ?: findMatchingNode(freshRoot, "সার্চ")?.node
-                    ?: findMatchingNode(freshRoot, "Send")?.node
-                    ?: findMatchingNode(freshRoot, "পাঠান")?.node
-                    ?: findMatchingNode(freshRoot, "Go")?.node
-                    ?: findMatchingNode(freshRoot, "Done")?.node
-                val clickableSubmit = submitBtn?.let { findClickableAncestor(it) }
-                if (clickableSubmit != null && clickableSubmit.isEnabled && !clickableSubmit.isPassword) {
-                    runCatching { clickableSubmit.performAction(AccessibilityNodeInfo.ACTION_CLICK) }
+                for (r in freshRoots) {
+                    val submitBtn = findMatchingNode(r, "Search")?.node
+                        ?: findMatchingNode(r, "সার্চ")?.node
+                        ?: findMatchingNode(r, "Go")?.node
+                        ?: findMatchingNode(r, "Done")?.node
+                        ?: findMatchingNode(r, "Submit")?.node
+                        ?: findMatchingNode(r, text)?.node
+                    val clickableSubmit = submitBtn?.let { findClickableAncestor(it) }
+                    if (clickableSubmit != null && clickableSubmit.isEnabled && !clickableSubmit.isPassword) {
+                        submitted = runCatching { clickableSubmit.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)
+                        if (submitted) break
+                    }
                 }
             }
         }
         return AccessibilityActionResult(typed, if (typed) "Typed '$text'" else "Could not type text")
+    }
+
+    fun launchActivityIntent(intent: Intent): Boolean {
+        return runCatching {
+            val launchIntent = Intent(intent).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(launchIntent)
+            true
+        }.getOrElse {
+            Log.w(TAG, "Accessibility startActivity failed: ${it.message}")
+            false
+        }
     }
 
     fun executeFocusAndTypeAtElement(

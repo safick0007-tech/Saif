@@ -19,7 +19,10 @@ data class AiMasterUiState(
     val isLiveActive: Boolean = false,
     val isConnecting: Boolean = false,
     val isMicMuted: Boolean = false,
+    val isSpeakerMuted: Boolean = false,
     val isScreenSharing: Boolean = true,
+    val isCaptionsEnabled: Boolean = true,
+    val isOverlayExpanded: Boolean = true,
     val isListening: Boolean = false,
     val isJarvisSpeaking: Boolean = false,
     val isExecutingAction: Boolean = false,
@@ -38,7 +41,8 @@ data class AiMasterUiState(
 
 /**
  * Thread-safe real-time bridge between `LiveWithJarvisService` (Live Notification + Gemini Live
- * Audio + Direct Accessibility Screen Sharing), `JarvisViewModel`, and `VoiceEngine`.
+ * Audio + Direct Accessibility Screen Sharing), `GeminiLiveFloatingOverlay`, `JarvisViewModel`,
+ * and `VoiceEngine`.
  */
 object AiMasterAssistantBridge {
 
@@ -66,6 +70,20 @@ object AiMasterAssistantBridge {
                 actionSummary = actionSummary.trim()
             )
         )
+    }
+
+    fun setOverlayExpanded(expanded: Boolean) {
+        _state.update { cur ->
+            if (!cur.isLiveActive && !cur.isConnecting) return@update cur
+            cur.copy(isOverlayExpanded = expanded)
+        }
+    }
+
+    fun toggleCaptions() {
+        _state.update { cur ->
+            if (!cur.isLiveActive && !cur.isConnecting) return@update cur
+            cur.copy(isCaptionsEnabled = !cur.isCaptionsEnabled)
+        }
     }
 
     fun setJarvisSpeaking(speaking: Boolean, replyText: String? = null) {

@@ -235,11 +235,78 @@ class DeviceActionsController(private val context: Context) {
     }
 
     fun openAppByQuery(query: String): ActionExecutionResult {
-        val clean = query.trim().lowercase()
-        if (clean.isBlank()) return ActionExecutionResult(false, "Specify an app name to launch.")
+        val rawLower = query.trim().lowercase()
+        if (rawLower.isBlank()) return ActionExecutionResult(false, "Specify an app name to launch.")
+
+        val normalized = rawLower
+            .replace("অ্যাপটা", "")
+            .replace("অ্যাপটি", "")
+            .replace("অ্যাপ", "")
+            .replace("টা", "")
+            .replace("টি", "")
+            .replace("app", "")
+            .replace("open", "")
+            .trim()
+            .ifBlank { rawLower }
+
+        val knownAliasPackages = mapOf(
+            "youtube" to "com.google.android.youtube",
+            "ইউটিউব" to "com.google.android.youtube",
+            "yt" to "com.google.android.youtube",
+            "whatsapp" to "com.whatsapp",
+            "হোয়াটসঅ্যাপ" to "com.whatsapp",
+            "হোয়াটসঅ্যাপ" to "com.whatsapp",
+            "facebook" to "com.facebook.katana",
+            "ফেসবুক" to "com.facebook.katana",
+            "instagram" to "com.instagram.android",
+            "ইনস্টাগ্রাম" to "com.instagram.android",
+            "chrome" to "com.android.chrome",
+            "ক্রোম" to "com.android.chrome",
+            "play store" to "com.android.vending",
+            "প্লে স্টোর" to "com.android.vending",
+            "telegram" to "org.telegram.messenger",
+            "টেলিগ্রাম" to "org.telegram.messenger",
+            "messenger" to "com.facebook.orca",
+            "মেসেঞ্জার" to "com.facebook.orca",
+            "maps" to "com.google.android.apps.maps",
+            "ম্যাপস" to "com.google.android.apps.maps",
+            "gmail" to "com.google.android.gm",
+            "জিমেইল" to "com.google.android.gm",
+            "spotify" to "com.spotify.music",
+            "স্পটিফাই" to "com.spotify.music",
+            "settings" to "com.android.settings",
+            "সেটিংস" to "com.android.settings"
+        )
+
+        val directAliasPkg = knownAliasPackages.entries
+            .firstOrNull { (k, _) -> normalized == k || normalized.contains(k) || rawLower.contains(k) }
+            ?.value
+
+        if (directAliasPkg != null) {
+            val directIntent = context.packageManager.getLaunchIntentForPackage(directAliasPkg)?.apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (directIntent != null) {
+                return startSafeIntent(directIntent, "Launching $directAliasPkg.")
+            }
+        }
+
+        val searchTerm = when {
+            normalized.contains("ক্যামেরা") -> "camera"
+            normalized.contains("গ্যালারি") -> "gallery"
+            normalized.contains("ক্যালকুলেটর") -> "calculator"
+            normalized.contains("ক্যালেন্ডার") -> "calendar"
+            normalized.contains("ঘড়ি") || normalized.contains("অ্যালার্ম") -> "clock"
+            normalized.contains("ফ্লিপকার্ট") -> "flipkart"
+            normalized.contains("অ্যামাজন") -> "amazon"
+            normalized.contains("সেটিংস") -> "settings"
+            else -> normalized
+        }
+
         val apps = listLaunchableApps()
-        val match = apps.firstOrNull { it.label.lowercase() == clean }
-            ?: apps.firstOrNull { it.label.lowercase().contains(clean) || it.packageName.lowercase().contains(clean) }
+        val match = apps.firstOrNull { it.label.lowercase() == searchTerm }
+            ?: apps.firstOrNull { it.label.lowercase().startsWith(searchTerm) }
+            ?: apps.firstOrNull { it.label.lowercase().contains(searchTerm) || it.packageName.lowercase().contains(searchTerm) }
 
         if (match != null) {
             val launchIntent = context.packageManager.getLaunchIntentForPackage(match.packageName)?.apply {
@@ -295,7 +362,7 @@ class DeviceActionsController(private val context: Context) {
             setPackage("com.whatsapp")
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        if (runCatching { context.startActivity(primaryIntent); true }.getOrDefault(false)) {
+        if (startSafeIntent(primaryIntent, "Opened WhatsApp chat for $label.").success) {
             return ActionExecutionResult(true, "Opened WhatsApp chat for $label.")
         }
 
@@ -304,7 +371,7 @@ class DeviceActionsController(private val context: Context) {
             setPackage("com.whatsapp.w4b")
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        if (runCatching { context.startActivity(businessIntent); true }.getOrDefault(false)) {
+        if (startSafeIntent(businessIntent, "Opened WhatsApp Business chat for $label.").success) {
             return ActionExecutionResult(true, "Opened WhatsApp Business chat for $label.")
         }
 
@@ -328,13 +395,19 @@ class DeviceActionsController(private val context: Context) {
 
     fun openYouTubeSearch(query: String): ActionExecutionResult {
         val encoded = URLEncoder.encode(query.trim(), "UTF-8")
-        val intent = Intent(
-            Intent.ACTION_VIEW,
-            Uri.parse("https://www.youtube.com/results?search_query=$encoded")
-        ).apply {
+        val searchUri = Uri.parse("https://www.youtube.com/results?search_query=$encoded")
+        // Target YouTube app directly first so MIUI/browser chooser never intercepts
+        val ytAppIntent = Intent(Intent.ACTION_VIEW, searchUri).apply {
+            setPackage("com.google.android.youtube")
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        return startSafeIntent(intent, "Opened YouTube search for '$query'.")
+        val directRes = startSafeIntent(ytAppIntent, "Opened YouTube search for '$query'.")
+        if (directRes.success) return directRes
+
+        val fallbackIntent = Intent(Intent.ACTION_VIEW, searchUri).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return startSafeIntent(fallbackIntent, "Opened YouTube search for '$query'.")
     }
 
     fun openWebSearch(query: String): ActionExecutionResult {
@@ -369,8 +442,15 @@ class DeviceActionsController(private val context: Context) {
     }
 
     private fun startSafeIntent(intent: Intent, successMessage: String): ActionExecutionResult {
+        val readyIntent = Intent(intent).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        // Prefer AccessibilityService.startActivity first: Android 10-16 / HyperOS allows BAL-exempt launches from background services!
+        if (com.example.core.accessibility.JarvisAccessibilityBridge.launchActivityIntent(readyIntent)) {
+            return ActionExecutionResult(true, successMessage)
+        }
         return try {
-            context.startActivity(intent)
+            context.startActivity(readyIntent)
             ActionExecutionResult(true, successMessage)
         } catch (e: Exception) {
             Log.e(TAG, "Intent launch failed", e)

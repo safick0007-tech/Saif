@@ -63,12 +63,12 @@ class AiMasterScreenController(
                     .put("type", "STRING")
                     .put(
                         "description",
-                        "One of: OPEN_APP, YOUTUBE_PLAY, WEB_SEARCH, OPEN_URL, TAP_ELEMENT, TAP_TEXT, TAP_COORDINATE, TYPE_TEXT, SCROLL, GLOBAL_ACTION, FLASHLIGHT_ON, FLASHLIGHT_OFF, OPEN_ACCESSIBILITY_SETTINGS"
+                        "One of: OPEN_APP, YOUTUBE_SEARCH, YOUTUBE_PLAY, WEB_SEARCH, OPEN_URL, TAP_ELEMENT, TAP_TEXT, TAP_COORDINATE, TYPE_TEXT, SCROLL, GLOBAL_ACTION, FLASHLIGHT_ON, FLASHLIGHT_OFF, OPEN_ACCESSIBILITY_SETTINGS"
                     )
             )
             put(
                 "appName",
-                JSONObject().put("type", "STRING").put("description", "App name for OPEN_APP (e.g. WhatsApp, YouTube, Facebook)")
+                JSONObject().put("type", "STRING").put("description", "App name for OPEN_APP (e.g. WhatsApp, YouTube, Facebook, Chrome, Play Store)")
             )
             put(
                 "elementId",
@@ -88,7 +88,7 @@ class AiMasterScreenController(
             )
             put(
                 "submit",
-                JSONObject().put("type", "BOOLEAN").put("description", "Whether to press Enter/Search after TYPE_TEXT")
+                JSONObject().put("type", "BOOLEAN").put("description", "Whether to press Search/Send/Post/Enter after TYPE_TEXT")
             )
             put(
                 "direction",
@@ -96,7 +96,7 @@ class AiMasterScreenController(
             )
             put(
                 "urlOrQuery",
-                JSONObject().put("type", "STRING").put("description", "Search query for YOUTUBE_PLAY or WEB_SEARCH, or https URL for OPEN_URL")
+                JSONObject().put("type", "STRING").put("description", "Search query for YOUTUBE_SEARCH, YOUTUBE_PLAY, or WEB_SEARCH, or https URL for OPEN_URL")
             )
         }
 
@@ -233,6 +233,12 @@ class AiMasterScreenController(
                 val res = deviceActions.openAppByQuery(target)
                 if (res.success) "$target খোলা হয়েছে" else "$target পাওয়া যায়নি"
             }
+            "YOUTUBE_SEARCH" -> {
+                val q = act.urlOrQuery.ifBlank { act.text }.trim()
+                if (q.isBlank()) return ""
+                val res = deviceActions.openYouTubeSearch(q)
+                if (res.success) "YouTube সার্চ: $q" else "YouTube সার্চ চালু হয়নি"
+            }
             "YOUTUBE_PLAY" -> {
                 val q = act.urlOrQuery.ifBlank { act.text }.trim()
                 if (q.isBlank()) return ""
@@ -255,7 +261,7 @@ class AiMasterScreenController(
             "TAP_ELEMENT" -> {
                 val elem = snapshot.elements.firstOrNull { it.id == act.elementId }
                 if (elem != null) {
-                    val res = JarvisAccessibilityBridge.tapAtCoordinate(elem.centerX, elem.centerY)
+                    val res = JarvisAccessibilityBridge.tapElementWithFallback(elem.centerX, elem.centerY, elem.label)
                     if (res.success) "ট্যাপ: ${elem.label.take(20)}" else "ট্যাপ ব্যর্থ"
                 } else if (act.text.isNotBlank()) {
                     val res = JarvisAccessibilityBridge.clickByText(act.text, confirmedByUser = false, useOverlayPrompt = true)
@@ -318,7 +324,7 @@ class AiMasterScreenController(
                 } else {
                     val direct = JarvisAccessibilityBridge.typeText(textToWrite)
                     if (direct.success && act.submit) {
-                        JarvisAccessibilityBridge.submitActiveInputFallback()
+                        JarvisAccessibilityBridge.submitActiveInputFallback(textToWrite)
                     }
                     direct
                 }
@@ -359,13 +365,14 @@ class AiMasterScreenController(
     private fun findSearchOrInputTrigger(snapshot: InteractiveScreenSnapshot): com.example.core.appagent.ScreenUiElement? {
         val keywords = listOf(
             "search", "সার্চ", "অনুসন্ধান", "খুঁজুন",
-            "type a message", "message", "write a comment", "comment",
-            "what's on your mind", "ask", "url", "address", "compose",
-            "search or type", "search youtube", "search google"
+            "type a message", "message", "মেসেজ", "write a comment", "add a comment", "comment", "কমেন্ট",
+            "what's on your mind", "create post", "post", "reply", "লিখুন",
+            "ask", "url", "address", "compose", "note", "subject",
+            "search or type", "search youtube", "search google", "search for apps"
         )
         return snapshot.elements.firstOrNull { el ->
             val lower = el.label.lowercase(Locale.ROOT)
-            el.clickable && keywords.any { kw -> lower.contains(kw) }
+            el.clickable && (el.role == "InputTrigger" || keywords.any { kw -> lower.contains(kw) })
         } ?: snapshot.elements.firstOrNull { el ->
             val lower = el.label.lowercase(Locale.ROOT)
             keywords.any { kw -> lower.contains(kw) }

@@ -718,6 +718,20 @@ object JarvisAccessibilityBridge {
         }
     }
 
+    suspend fun tapElementWithFallback(x: Int, y: Int, label: String = ""): AccessibilityActionResult {
+        val service = serviceRef?.get()
+            ?: return AccessibilityActionResult(false, "Accessibility Service is disabled.")
+        return withContext(Dispatchers.Main) {
+            val nodeClicked = runCatching { service.performClickAtNodeNear(x, y) }.getOrDefault(false)
+            if (nodeClicked) {
+                AccessibilityActionResult(true, "Clicked ${label.ifBlank { "($x,$y)" }}")
+            } else {
+                runCatching { service.executeTapAtCoordinate(x, y) }
+                    .getOrElse { AccessibilityActionResult(false, it.localizedMessage ?: "Tap failed") }
+            }
+        }
+    }
+
     suspend fun focusAndTypeAtElement(
         x: Int,
         y: Int,
@@ -726,31 +740,62 @@ object JarvisAccessibilityBridge {
     ): AccessibilityActionResult {
         val service = serviceRef?.get()
             ?: return AccessibilityActionResult(false, "Accessibility Service is disabled.")
+        val alreadyInsideEditable = withContext(Dispatchers.Main) {
+            runCatching { service.hasVisibleEditableNear(x, y) }.getOrDefault(false)
+        }
         if (x >= 0 && y >= 0) {
             withContext(Dispatchers.Main) {
                 runCatching { service.executeTapAtCoordinate(x, y) }
             }
-            // Poll up to ~900ms in 90ms steps so fast boxes type immediately while SearchActivity transitions still finish reliably
-            for (attempt in 0 until 10) {
-                delay(90L)
-                val ready = withContext(Dispatchers.Main) {
-                    runCatching { service.hasVisibleEditableNode() }.getOrDefault(false)
+            if (alreadyInsideEditable) {
+                delay(70L)
+            } else {
+                var foundEditable = false
+                for (attempt in 0 until 11) {
+                    delay(90L)
+                    val ready = withContext(Dispatchers.Main) {
+                        runCatching { service.hasVisibleEditableNode() }.getOrDefault(false)
+                    }
+                    if (ready && attempt >= 1) {
+                        foundEditable = true
+                        break
+                    }
+                    // If gesture tap didn't expand a search/comment trigger yet, try native ACTION_CLICK on its node
+                    if (attempt == 3) {
+                        withContext(Dispatchers.Main) {
+                            runCatching { service.performClickAtNodeNear(x, y) }
+                        }
+                    }
                 }
-                if (ready && attempt >= 1) break
+                if (foundEditable) delay(70L)
             }
         }
-        return withContext(Dispatchers.Main) {
+        val typedRes = withContext(Dispatchers.Main) {
             runCatching { service.executeTypeIntoEditableNear(x, y, text, submitSearch) }
                 .getOrElse { AccessibilityActionResult(false, it.localizedMessage ?: "Typing failed") }
         }
+        if (typedRes.success && submitSearch) {
+            delay(170L)
+            withContext(Dispatchers.Main) {
+                if (runCatching { service.hasVisibleEditableNode() }.getOrDefault(false)) {
+                    runCatching { service.executeSubmitInputAction(text) }
+                }
+            }
+        }
+        return typedRes
     }
 
-    suspend fun submitActiveInputFallback(): Boolean {
+    suspend fun submitActiveInputFallback(queryHint: String = ""): Boolean {
         val service = serviceRef?.get() ?: return false
         delay(120L)
         return withContext(Dispatchers.Main) {
-            runCatching { service.executeSubmitInputAction() }.getOrDefault(false)
+            runCatching { service.executeSubmitInputAction(queryHint) }.getOrDefault(false)
         }
+    }
+
+    fun launchActivityIntent(intent: android.content.Intent): Boolean {
+        val service = serviceRef?.get() ?: return false
+        return service.launchActivityIntent(intent)
     }
 
     fun getForegroundPackageName(): String {

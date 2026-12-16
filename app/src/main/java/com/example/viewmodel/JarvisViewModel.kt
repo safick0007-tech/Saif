@@ -284,7 +284,6 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     private val holoCanvasEngine = com.example.core.holocanvas.HoloCanvasEngine()
     private val phoneAppGuideEngine = com.example.core.appagent.PhoneAppGuideEngine()
     private val inAppTaskAgent = com.example.core.appagent.InAppTaskAgent(deviceActions)
-    private val aiMasterScreenController = com.example.core.screencast.AiMasterScreenController(deviceActions)
     val aiMasterState: StateFlow<com.example.core.screencast.AiMasterUiState> =
         com.example.core.screencast.AiMasterAssistantBridge.state
     private val voiceGateCalibrator = com.example.core.livesoul.VoiceGateCalibrator(appContext)
@@ -298,7 +297,6 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     private var holoCanvasIdleJob: Job? = null
     private var appGuideJob: Job? = null
     private var inAppAgentJob: Job? = null
-    private var aiMasterActionJob: Job? = null
     private val holoCoroutineExceptionHandler = CoroutineExceptionHandler { _, throwable ->
         if (throwable is CancellationException) return@CoroutineExceptionHandler
         Log.e(TAG, "Holo-Canvas coroutine guarded against crash", throwable)
@@ -449,27 +447,44 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
 
-        // Connect Google Gemini-style AI Master Assistant bridge
-        com.example.core.screencast.AiMasterAssistantBridge.ensurePrefsLoaded(appContext)
+        // Connect Live with JARVIS notification & Gemini Live service bridge
         com.example.core.screencast.AiMasterAssistantBridge.setViewModelAttached(true)
         viewModelScope.launch {
-            com.example.core.screencast.AiMasterAssistantBridge.overlayOpenedSignal.collect {
-                // Immediately release competing mics when AI Master foreground overlay opens
-                voiceEngine.stopListening()
-                voiceEngine.stopSpeaking()
-                if (liveSoulEngine.state.value.isActive) {
-                    pauseLiveSoulSilently("Paused while AI Master overlay is active")
+            com.example.core.screencast.AiMasterAssistantBridge.transcriptLogs.collect { logEvt ->
+                if (logEvt.isUser && logEvt.text.isNotBlank()) {
+                    repository.addMessage(MessageRole.USER, logEvt.text, InteractionMode.HUD)
+                } else {
+                    if (logEvt.text.isNotBlank()) {
+                        _hudState.update {
+                            it.copy(
+                                spokenCaptionText = logEvt.text,
+                                captionUpdatedAtMs = System.currentTimeMillis()
+                            )
+                        }
+                        repository.addMessage(MessageRole.JARVIS, logEvt.text, InteractionMode.HUD)
+                    }
+                    if (logEvt.actionSummary.isNotBlank()) {
+                        repository.logAction(
+                            "core/live_jarvis",
+                            if (logEvt.text.isNotBlank()) "${logEvt.actionSummary}: ${logEvt.text}" else logEvt.actionSummary
+                        )
+                    }
                 }
             }
         }
         viewModelScope.launch {
-            com.example.core.screencast.AiMasterAssistantBridge.stopSpeakingSignal.collect {
-                voiceEngine.stopSpeaking()
-            }
-        }
-        viewModelScope.launch {
-            com.example.core.screencast.AiMasterAssistantBridge.requests.collect { req ->
-                handleAiMasterRequest(req)
+            var wasLiveActive = false
+            com.example.core.screencast.AiMasterAssistantBridge.state.collect { liveState ->
+                val isLiveNow = liveState.isLiveActive || liveState.isConnecting
+                if (isLiveNow != wasLiveActive) {
+                    wasLiveActive = isLiveNow
+                    val soulLive = liveSoulEngine.state.value.isActive &&
+                        liveSoulEngine.state.value.status != LiveSoulStatus.PAUSED
+                    inAppCallMonitor.setJarvisOwnMicActive(isLiveNow || soulLive)
+                    if (!isLiveNow) {
+                        syncWakeWordMicArbitration()
+                    }
+                }
             }
         }
 
@@ -609,9 +624,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                                 is ParsedCommand.ToggleHandsFreePilot -> {
                                     lastLiveSoulMediaTranscript = settledText
                                     if (!routed.enable) {
-                                        com.example.core.screencast.AiMasterAssistantBridge.requestDismissOverlay()
+                                        stopLiveWithJarvis()
                                     } else {
-                                        launchAiMasterAssistant("VOICE_COMMAND")
+                                        startLiveWithJarvis()
                                     }
                                 }
                                 is ParsedCommand.GuideAppScreen -> {
@@ -761,13 +776,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 if (isAwaitingHoloCanvasVoiceEdit && vState == VoiceState.IDLE && _hudState.value.holoCanvas.isVoiceListening) {
                     isAwaitingHoloCanvasVoiceEdit = false
                 }
-                val overlayOpenNow = com.example.core.screencast.AiMasterAssistantBridge.state.value.isOverlayOpen
-                if (overlayOpenNow) {
-                    com.example.core.screencast.AiMasterAssistantBridge.setJarvisSpeaking(
-                        vState == VoiceState.SPEAKING || voiceEngine.isSpeakingOrSynthesizing()
-                    )
-                }
-                if (liveSoulActivelyStreaming) return@collect
+                val liveWithJarvisNow = com.example.core.screencast.AiMasterAssistantBridge.state.value.isLiveActive
+                if (liveSoulActivelyStreaming || liveWithJarvisNow) return@collect
                 _hudState.update { state ->
                     state.copy(
                         voiceState = vState,
@@ -3060,9 +3070,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 is ParsedCommand.ToggleHandsFreePilot -> {
                     if (!cmd.enable) {
-                        com.example.core.screencast.AiMasterAssistantBridge.requestDismissOverlay()
+                        stopLiveWithJarvis()
                     } else {
-                        launchAiMasterAssistant("VOICE_COMMAND")
+                        startLiveWithJarvis()
                     }
                 }
                 is ParsedCommand.GuideAppScreen -> {
@@ -6771,135 +6781,40 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         return actionHints.any { lower.contains(it) || text.contains(it) }
     }
 
-    // ---- GOOGLE GEMINI-STYLE AI MASTER INSTANT ASSISTANT ENGINE ----
+    // ---- LIVE WITH JARVIS (NOTIFICATION + CONTINUOUS GEMINI LIVE AUDIO + SCREEN SHARING) ----
 
-    fun launchAiMasterAssistant(triggerSource: String = "APP_BUTTON") {
+    fun startLiveWithJarvis() {
         voiceEngine.stopListening()
         voiceEngine.stopSpeaking()
+        voiceEngine.setPilotContinuousMode(false)
+        userManuallyPausedLiveSoul = true
         if (liveSoulEngine.state.value.isActive) {
-            pauseLiveSoulSilently("Paused for AI Master Assistant")
+            pauseLiveSoulSilently("Paused for Live with JARVIS")
         }
+        inAppCallMonitor.setJarvisOwnMicActive(true)
         com.example.core.voice.JarvisWakeWordService.releaseMicrophoneSync(appContext)
-        JarvisAccessibilityBridge.triggerAiMasterFromAnywhere(appContext, triggerSource)
+        com.example.core.screencast.LiveWithJarvisService.start(appContext)
+        viewModelScope.launch {
+            repository.logAction("core/live_jarvis", "Live with JARVIS started")
+        }
+        showToast("Live with JARVIS চালু হয়েছে — উপরের নোটিফিকেশন বারে দেখুন")
     }
 
-    fun toggleAiMasterVolumeShortcut(enabled: Boolean) {
-        com.example.core.screencast.AiMasterAssistantBridge.setVolumeShortcutEnabled(appContext, enabled)
-        showToast(
-            if (enabled) "ভলিউম ডাউন ২ বার চাপলেই AI Master চালু হবে"
-            else "ভলিউম ডাউন শর্টকাট বন্ধ করা হয়েছে"
-        )
+    fun stopLiveWithJarvis() {
+        com.example.core.screencast.LiveWithJarvisService.stop(appContext)
+        val soulLive = liveSoulEngine.state.value.isActive &&
+            liveSoulEngine.state.value.status != LiveSoulStatus.PAUSED
+        inAppCallMonitor.setJarvisOwnMicActive(soulLive)
+        syncWakeWordMicArbitration()
+        showToast("Live with JARVIS বন্ধ করা হয়েছে")
     }
 
-    fun openDefaultAssistantSettings() {
-        val launched = runCatching {
-            appContext.startActivity(
-                android.content.Intent(android.provider.Settings.ACTION_VOICE_INPUT_SETTINGS).apply {
-                    addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-            )
-            true
-        }.getOrDefault(false)
-        if (!launched) {
-            runCatching {
-                appContext.startActivity(
-                    android.content.Intent(android.provider.Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS).apply {
-                        addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                )
-            }
-        }
+    fun toggleLiveWithJarvisMute() {
+        com.example.core.screencast.LiveWithJarvisService.toggleMute(appContext)
     }
 
-    private fun handleAiMasterRequest(request: com.example.core.screencast.AiMasterRequest) {
-        val initialTranscript = request.transcript.trim()
-        val hasAudio = request.audioPcm16 != null && request.audioPcm16.size >= 3_200
-        if (initialTranscript.isBlank() && !hasAudio) {
-            com.example.core.screencast.AiMasterAssistantBridge.setTurnCompleted(
-                errorMessage = "স্পষ্ট কথা শোনা যায়নি—মাইকে ট্যাপ করে আবার বলুন।"
-            )
-            return
-        }
-
-        aiMasterActionJob?.cancel()
-        aiMasterActionJob = viewModelScope.launch {
-            try {
-                val curSettings = settings.value
-                val mergedGeminiKeys = listOf(
-                    curSettings.geminiApiKey.trim(),
-                    PermanentKeyStore.getGeminiApiKey(appContext).trim()
-                ).filter { it.isNotBlank() }.joinToString(",")
-                val mergedGroqKeys = listOf(
-                    curSettings.groqApiKeys.trim(),
-                    PermanentKeyStore.getGroqApiKeys(appContext).trim()
-                ).filter { it.isNotBlank() }.joinToString(",")
-
-                val result = aiMasterScreenController.handleAssistantRequest(
-                    request = request,
-                    settings = curSettings,
-                    explicitGeminiKeys = mergedGeminiKeys,
-                    explicitGroqKeys = mergedGroqKeys,
-                    onBeforeExecuteActions = {
-                        // Dismiss translucent AI Master sheet FIRST so target app regains 100% focus!
-                        com.example.core.screencast.AiMasterAssistantBridge.requestDismissOverlay()
-                        delay(260L)
-                    }
-                )
-
-                if (result.ignoredNoise) {
-                    com.example.core.screencast.AiMasterAssistantBridge.setTurnCompleted(
-                        errorMessage = "স্পষ্ট কথা শোনা যায়নি—মাইকে ট্যাপ করে আবার বলুন।"
-                    )
-                    return@launch
-                }
-
-                val heard = result.heardUserSpeech.trim().ifBlank { initialTranscript }
-                if (heard.isNotBlank()) {
-                    repository.addMessage(MessageRole.USER, heard, InteractionMode.HUD)
-                }
-
-                val reply = result.spokenReply.trim()
-                if (reply.isNotBlank()) {
-                    _hudState.update {
-                        it.copy(
-                            spokenCaptionText = reply,
-                            captionUpdatedAtMs = System.currentTimeMillis()
-                        )
-                    }
-                    repository.addMessage(MessageRole.JARVIS, reply, InteractionMode.HUD)
-                    repository.logAction(
-                        "core/ai_master",
-                        if (result.actionSummary.isNotBlank()) "${result.actionSummary}: $reply" else reply
-                    )
-                }
-
-                com.example.core.screencast.AiMasterAssistantBridge.setTurnCompleted(
-                    heardUserSpeech = heard,
-                    spokenReply = reply,
-                    actionSummary = result.actionSummary
-                )
-
-                if (reply.isNotBlank()) {
-                    com.example.core.screencast.AiMasterAssistantBridge.setJarvisSpeaking(true, reply)
-                    runCatching { voiceEngine.speak(reply, forceSpeak = true) }
-                        .onFailure {
-                            com.example.core.screencast.AiMasterAssistantBridge.setJarvisSpeaking(false)
-                        }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (t: Throwable) {
-                Log.e(TAG, "AI Master turn error: ${t.message}", t)
-                val fallback = "স্যার, কাজটা করতে সাময়িক সমস্যা হয়েছে—আরেকবার বলুন।"
-                com.example.core.screencast.AiMasterAssistantBridge.setTurnCompleted(
-                    spokenReply = fallback,
-                    errorMessage = fallback
-                )
-                com.example.core.screencast.AiMasterAssistantBridge.setJarvisSpeaking(true, fallback)
-                runCatching { voiceEngine.speak(fallback, forceSpeak = true) }
-                    .onFailure { com.example.core.screencast.AiMasterAssistantBridge.setJarvisSpeaking(false) }
-            }
-        }
+    fun toggleLiveWithJarvisScreenShare() {
+        com.example.core.screencast.LiveWithJarvisService.toggleScreenSharing(appContext)
     }
 
     fun openAndGuideAppScreen(
@@ -7165,7 +7080,6 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     override fun onCleared() {
         super.onCleared()
         com.example.core.screencast.AiMasterAssistantBridge.setViewModelAttached(false)
-        aiMasterActionJob?.cancel()
         holoCanvasJob?.cancel()
         holoCanvasIdleJob?.cancel()
         appGuideJob?.cancel()

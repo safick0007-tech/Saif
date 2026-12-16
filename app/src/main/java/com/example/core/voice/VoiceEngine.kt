@@ -2555,7 +2555,7 @@ class VoiceEngine(
                         // capture session!) whenever Hands-Free Pilot is active OR wavEnvelope already provides
                         // exact frame-accurate lip-sync. Prevents AudioFlinger HAL mic locking after TTS!
                         val sessionId = runCatching { mp.audioSessionId }.getOrDefault(0)
-                        val aiMasterOverlayOpen = com.example.core.screencast.AiMasterAssistantBridge.state.value.isOverlayOpen
+                        val aiMasterOverlayOpen = com.example.core.screencast.AiMasterAssistantBridge.state.value.isLiveActive
                         val vizAttached = if (!pilotContinuousMode && !aiMasterOverlayOpen && wavEnvelope == null && sessionId > 0) {
                             runCatching {
                                 audioFxController.attachRealtimeVisualizer(

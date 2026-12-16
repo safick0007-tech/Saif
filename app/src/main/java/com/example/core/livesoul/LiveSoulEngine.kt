@@ -1830,6 +1830,8 @@ class LiveSoulEngine(
                         }
                     }
 
+                    is LiveTransportEvent.ToolCall -> Unit
+
                     is LiveTransportEvent.GoAway -> {
                         stopSessionInternal(
                             notifyUnexpected = true,

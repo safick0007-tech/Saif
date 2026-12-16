@@ -5,9 +5,11 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
+import androidx.core.content.ContextCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -289,6 +291,38 @@ private fun MarkLviiApp(
         }
     }
 
+    val context = LocalContext.current
+    val liveJarvisPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val micGranted = grants[Manifest.permission.RECORD_AUDIO] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (micGranted) {
+            viewModel.startLiveWithJarvis()
+        }
+    }
+
+    val onToggleLiveWithJarvis: () -> Unit = {
+        if (aiMasterState.isLiveActive || aiMasterState.isConnecting) {
+            viewModel.stopLiveWithJarvis()
+        } else {
+            val missing = mutableListOf<String>()
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                missing += Manifest.permission.RECORD_AUDIO
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) {
+                missing += Manifest.permission.POST_NOTIFICATIONS
+            }
+            if (missing.isEmpty()) {
+                viewModel.startLiveWithJarvis()
+            } else {
+                liveJarvisPermissionLauncher.launch(missing.toTypedArray())
+            }
+        }
+    }
+
     // Auto-start Live Soul silently once DataStore emits saved key/settings AND after cinema intro finishes
     // so Live Soul's voice never clashes with the Dolby 3D launch sound
     LaunchedEffect(settings.geminiApiKey, settings.autoStartLiveSoulOnOpen, selectedTab, showCinemaIntro) {
@@ -318,7 +352,6 @@ private fun MarkLviiApp(
 
     // Refresh permissions, bind/unbind Mood Sensor & auto-pause Live Soul strictly on ON_RESUME / ON_PAUSE / ON_STOP
     val lifecycleOwner = LocalLifecycleOwner.current
-    val context = LocalContext.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { owner, event ->
             when (event) {
@@ -581,7 +614,9 @@ private fun MarkLviiApp(
                                 onDismissNotificationBanner = { viewModel.dismissNotificationBanner() },
                                 onToggleHoloCanvas = { viewModel.toggleHoloCanvasOpen() },
                                 aiMasterState = aiMasterState,
-                                onLaunchAiMaster = { viewModel.launchAiMasterAssistant("HUD_TOP_BUTTON") },
+                                onToggleLiveWithJarvis = onToggleLiveWithJarvis,
+                                onToggleLiveMute = { viewModel.toggleLiveWithJarvisMute() },
+                                onToggleLiveScreenShare = { viewModel.toggleLiveWithJarvisScreenShare() },
                                 onSelectHoloStyle = { viewModel.selectHoloCanvasStyle(it) },
                                 onToggleHoloArCamera = { viewModel.toggleHoloCanvasArCamera(it) },
                                 onSwitchHoloCameraFacing = { viewModel.switchHoloCameraFacing() },
@@ -738,9 +773,9 @@ private fun MarkLviiApp(
                                 },
                                 onStopInAppTask = { viewModel.stopInAppTaskAgent(disablePilot = true) },
                                 aiMasterState = aiMasterState,
-                                onLaunchAiMaster = { viewModel.launchAiMasterAssistant("ACTIONS_HUB") },
-                                onToggleAiMasterVolumeShortcut = { viewModel.toggleAiMasterVolumeShortcut(it) },
-                                onOpenDefaultAssistantSettings = { viewModel.openDefaultAssistantSettings() },
+                                onToggleLiveWithJarvis = onToggleLiveWithJarvis,
+                                onToggleLiveMute = { viewModel.toggleLiveWithJarvisMute() },
+                                onToggleLiveScreenShare = { viewModel.toggleLiveWithJarvisScreenShare() },
                                 onOpenAndGuideApp = { viewModel.openAndGuideAppScreen(it, speakResult = true) }
                             )
 

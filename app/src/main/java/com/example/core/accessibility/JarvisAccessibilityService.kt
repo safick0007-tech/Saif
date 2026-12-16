@@ -5,7 +5,6 @@ import android.accessibilityservice.GestureDescription
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Path
@@ -16,12 +15,9 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.os.VibrationEffect
-import android.os.Vibrator
 import android.util.Log
 import android.view.Display
 import android.view.Gravity
-import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
@@ -30,10 +26,6 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
-import com.example.core.appagent.InteractiveScreenSnapshot
-import com.example.core.screencast.AiMasterAssistantBridge
-import com.example.core.screencast.AiMasterCapturedContext
-import com.example.ui.AiMasterOverlayActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -55,7 +47,6 @@ private const val TAG = "JarvisAccessibilitySvc"
 class JarvisAccessibilityService : AccessibilityService() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     @Volatile
     private var currentForegroundPkg: String = ""
@@ -74,57 +65,10 @@ class JarvisAccessibilityService : AccessibilityService() {
     @Volatile
     private var lastExternalSnapshotAtMs: Long = 0L
 
-    @Volatile
-    private var lastVolDownPressMs: Long = 0L
-
-    @Volatile
-    private var lastVolDownConsumedMs: Long = 0L
-
-    @Volatile
-    private var lastAiMasterLaunchMs: Long = 0L
-
     override fun onServiceConnected() {
         super.onServiceConnected()
         Log.d(TAG, "JarvisAccessibilityService connected with Safety Shield & Direct Screenshot armed.")
-        AiMasterAssistantBridge.ensurePrefsLoaded(this)
         JarvisAccessibilityBridge.attachService(this)
-    }
-
-    override fun onKeyEvent(event: KeyEvent?): Boolean {
-        if (event == null) return false
-        if (event.keyCode != KeyEvent.KEYCODE_VOLUME_DOWN) return false
-        if (!AiMasterAssistantBridge.isVolumeShortcutEnabled()) return false
-
-        val now = System.currentTimeMillis()
-        // Eat the matching ACTION_UP right after a consumed double-press so volume slider stays clean
-        if (event.action == KeyEvent.ACTION_UP && now - lastVolDownConsumedMs <= 350L) {
-            return true
-        }
-        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-            val delta = now - lastVolDownPressMs
-            if (delta in 45L..420L && !AiMasterAssistantBridge.state.value.isOverlayOpen) {
-                lastVolDownPressMs = 0L
-                lastVolDownConsumedMs = now
-                triggerSubtleHapticTick()
-                launchAiMasterWithFreshCapture("VOLUME_DOUBLE_PRESS")
-                return true
-            }
-            lastVolDownPressMs = now
-        }
-        // Single press passes through untouched so normal phone volume works 100%
-        return false
-    }
-
-    private fun triggerSubtleHapticTick() {
-        runCatching {
-            val vib = getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator ?: return
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                vib.vibrate(VibrationEffect.createOneShot(28L, VibrationEffect.DEFAULT_AMPLITUDE))
-            } else {
-                @Suppress("DEPRECATION")
-                vib.vibrate(28L)
-            }
-        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -212,7 +156,6 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
-        serviceScope.cancel()
         dismissOverlaySafely()
         JarvisAccessibilityBridge.clearPendingWhatsAppAutoSend()
         JarvisAccessibilityBridge.clearPendingYouTubeAutoPlay()
@@ -1524,7 +1467,7 @@ class JarvisAccessibilityService : AccessibilityService() {
         }
     }
 
-    fun executeFocusAndTypeAtElement(
+    fun executeTypeIntoEditableNear(
         x: Int,
         y: Int,
         text: String,
@@ -1537,37 +1480,54 @@ class JarvisAccessibilityService : AccessibilityService() {
         if (text.isBlank()) {
             return AccessibilityActionResult(false, "Empty text")
         }
-        executeTapAtCoordinate(x, y)
 
         val root = runCatching { rootInActiveWindow }.getOrNull()
             ?: return AccessibilityActionResult(false, "No active window")
 
-        // Find focused or nearest editable non-password node
-        var targetNode: AccessibilityNodeInfo? = runCatching {
-            root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-        }.getOrNull()?.takeIf { !it.isPassword && (it.isEditable || it.className?.toString()?.contains("EditText", true) == true) }
+        var targetNode: AccessibilityNodeInfo? = null
+        var bestDistSq = Long.MAX_VALUE
 
-        if (targetNode == null) {
-            val queue = ArrayDeque<AccessibilityNodeInfo>()
-            queue.add(root)
-            var visited = 0
-            while (queue.isNotEmpty() && visited < 260) {
-                val n = queue.removeFirst()
-                visited++
-                if (n.isPassword) continue
-                val isEd = n.isEditable || n.className?.toString()?.contains("EditText", ignoreCase = true) == true
-                if (isEd && n.isVisibleToUser && n.isEnabled) {
+        // 1. Prefer editable node closest to tapped coordinates (x, y)
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < 320) {
+            val n = queue.removeFirst()
+            visited++
+            if (n.isPassword) continue
+            val isEd = n.isEditable || n.className?.toString()?.contains("EditText", ignoreCase = true) == true
+            if (isEd && n.isVisibleToUser && n.isEnabled) {
+                val rect = android.graphics.Rect()
+                n.getBoundsInScreen(rect)
+                val dx = (rect.centerX() - x).toLong()
+                val dy = (rect.centerY() - y).toLong()
+                val distSq = dx * dx + dy * dy
+                if (rect.contains(x, y)) {
                     targetNode = n
+                    bestDistSq = 0L
                     break
                 }
-                for (i in 0 until n.childCount) {
-                    n.getChild(i)?.let { queue.addLast(it) }
+                if (distSq < bestDistSq) {
+                    bestDistSq = distSq
+                    targetNode = n
                 }
+            }
+            for (i in 0 until n.childCount) {
+                n.getChild(i)?.let { queue.addLast(it) }
             }
         }
 
-        val node = findBestMessageInputNode(root)
-            ?: return AccessibilityActionResult(false, "No editable field found")
+        // 2. If distance is far or nothing matched near tap, check current focused input or WhatsApp/chat composer
+        val node = if (targetNode != null && (bestDistSq <= 260L * 260L || x < 0 || y < 0)) {
+            targetNode
+        } else {
+            runCatching { root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }
+                .getOrNull()
+                ?.takeIf { !it.isPassword && it.isEnabled && (it.isEditable || it.className?.toString()?.contains("EditText", true) == true) }
+                ?: targetNode
+                ?: findBestMessageInputNode(root)
+        } ?: return AccessibilityActionResult(false, "No editable field found")
+
         if (node.isPassword) {
             return AccessibilityActionResult(false, "Password field blocked by Safety Shield")
         }
@@ -1575,13 +1535,35 @@ class JarvisAccessibilityService : AccessibilityService() {
         val typed = injectTextIntoEditableNode(node, text)
 
         if (typed && submitSearch) {
+            var submitted = false
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                runCatching {
+                submitted = runCatching {
                     node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                }.getOrDefault(false)
+            }
+            if (!submitted) {
+                // Fallback: look for a visible Send / Search / Go clickable icon
+                val freshRoot = runCatching { rootInActiveWindow }.getOrNull() ?: root
+                val submitBtn = findWhatsAppSendButton(freshRoot)
+                    ?: findMatchingNode(freshRoot, "Search")?.node
+                    ?: findMatchingNode(freshRoot, "Go")?.node
+                val clickableSubmit = submitBtn?.let { findClickableAncestor(it) }
+                if (clickableSubmit != null && clickableSubmit.isEnabled && !clickableSubmit.isPassword) {
+                    runCatching { clickableSubmit.performAction(AccessibilityNodeInfo.ACTION_CLICK) }
                 }
             }
         }
         return AccessibilityActionResult(typed, if (typed) "Typed '$text'" else "Could not type text")
+    }
+
+    fun executeFocusAndTypeAtElement(
+        x: Int,
+        y: Int,
+        text: String,
+        submitSearch: Boolean
+    ): AccessibilityActionResult {
+        executeTapAtCoordinate(x, y)
+        return executeTypeIntoEditableNear(x, y, text, submitSearch)
     }
 
     /**
@@ -1671,8 +1653,8 @@ class JarvisAccessibilityService : AccessibilityService() {
                 } else {
                     capturedBitmap
                 }
-                val out = ByteArrayOutputStream(65_536)
-                finalBmp.compress(Bitmap.CompressFormat.JPEG, 78, out)
+                val out = ByteArrayOutputStream(48_576)
+                finalBmp.compress(Bitmap.CompressFormat.JPEG, 70, out)
                 if (finalBmp !== capturedBitmap) {
                     finalBmp.recycle()
                 }
@@ -1686,84 +1668,6 @@ class JarvisAccessibilityService : AccessibilityService() {
         }
 
         return Triple(jpegBytes?.takeIf { it.isNotEmpty() }, screenW, screenH)
-    }
-
-    /**
-     * Captures the complete unobstructed screen context (JPEG screenshot + interactive UI tree +
-     * visible screen text + Safety Shield status) BEFORE the AI Master bottom sheet opens.
-     */
-    suspend fun captureFullAiMasterContext(triggerSource: String): AiMasterCapturedContext {
-        val metrics = resources.displayMetrics
-        val screenW = metrics.widthPixels.coerceAtLeast(360)
-        val screenH = metrics.heightPixels.coerceAtLeast(640)
-
-        val fgPkg = withContext(Dispatchers.Main) { getActiveForegroundPackageName() }
-        val safety = withContext(Dispatchers.Main) { reverifyForegroundSafety() }
-        if (safety.isBlocked || safetyShieldPaused) {
-            val ctx = AiMasterCapturedContext(
-                screenJpeg = null,
-                screenWidthPx = screenW,
-                screenHeightPx = screenH,
-                foregroundPackage = fgPkg,
-                safetyShieldBlocked = true,
-                safetyShieldReason = safety.reason.ifBlank { AccessibilitySafetyShield.FINANCIAL_SHIELD_STATUS },
-                isAccessibilityReady = true,
-                triggerSource = triggerSource
-            )
-            AiMasterAssistantBridge.storeCapturedContext(ctx)
-            return ctx
-        }
-
-        val interactive = withContext(Dispatchers.Main) {
-            runCatching { captureInteractiveScreenElements() }
-                .getOrElse { InteractiveScreenSnapshot(success = false, packageName = fgPkg) }
-        }
-        val visibleText = withContext(Dispatchers.Main) {
-            runCatching { captureVisibleScreenText().extractedText }.getOrDefault("")
-        }
-        val (jpeg, sw, sh) = captureRealScreenJpeg(maxDimPx = 960)
-
-        val ctx = AiMasterCapturedContext(
-            screenJpeg = jpeg,
-            screenWidthPx = sw,
-            screenHeightPx = sh,
-            foregroundPackage = fgPkg.ifBlank { interactive.packageName },
-            interactiveSnapshot = interactive,
-            visibleText = visibleText,
-            safetyShieldBlocked = false,
-            isAccessibilityReady = true,
-            triggerSource = triggerSource
-        )
-        AiMasterAssistantBridge.storeCapturedContext(ctx)
-        return ctx
-    }
-
-    /**
-     * Captures the underlying app screen FIRST, then launches the Google Gemini-style translucent
-     * `AiMasterOverlayActivity` so the screenshot is 100% unobstructed and the mic gets foreground priority!
-     */
-    fun launchAiMasterWithFreshCapture(triggerSource: String) {
-        val now = System.currentTimeMillis()
-        if (now - lastAiMasterLaunchMs < 600L) return
-        lastAiMasterLaunchMs = now
-
-        serviceScope.launch {
-            runCatching {
-                captureFullAiMasterContext(triggerSource)
-                val intent = Intent(this@JarvisAccessibilityService, AiMasterOverlayActivity::class.java).apply {
-                    addFlags(
-                        Intent.FLAG_ACTIVITY_NEW_TASK or
-                            Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                            Intent.FLAG_ACTIVITY_SINGLE_TOP
-                    )
-                    putExtra(AiMasterOverlayActivity.EXTRA_TRIGGER_SOURCE, triggerSource)
-                    putExtra(AiMasterOverlayActivity.EXTRA_HAS_PRECAPTURE, true)
-                }
-                startActivity(intent)
-            }.onFailure { t ->
-                Log.e(TAG, "Failed to launch AI Master overlay: ${t.message}", t)
-            }
-        }
     }
 
 }

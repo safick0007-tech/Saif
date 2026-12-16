@@ -21,6 +21,12 @@ private const val DIRECT_LIVE_TAG = "DirectGeminiLive"
 private const val DIRECT_LIVE_WS_URL =
     "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 
+internal data class LiveToolCallItem(
+    val id: String,
+    val name: String,
+    val args: JSONObject
+)
+
 internal sealed interface LiveTransportEvent {
     data class ServerTurn(
         val interrupted: Boolean = false,
@@ -30,6 +36,7 @@ internal sealed interface LiveTransportEvent {
         val pcmAudioChunks: List<ByteArray> = emptyList()
     ) : LiveTransportEvent
 
+    data class ToolCall(val calls: List<LiveToolCallItem>) : LiveTransportEvent
     data class GoAway(val reason: String) : LiveTransportEvent
     data class Disconnected(val error: String?) : LiveTransportEvent
 }
@@ -102,8 +109,8 @@ internal class DirectGeminiLiveSession private constructor(
      */
     fun sendImageFrameJpeg(jpegBytes: ByteArray): Boolean {
         if (closed.get() || toolCallPending.get() || jpegBytes.isEmpty()) return false
-        // Priority guard: NEVER let camera JPEG frames choke user voice on slow 2G/3G connections!
-        if (queueSizeBytes() > 14_000L) return false
+        // Priority guard: allow crisp 18-35KB screenshots while protecting slow 2G/3G audio links
+        if (queueSizeBytes() > 64_000L) return false
         val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
         val payload = JSONObject().put(
             "realtimeInput",
@@ -137,6 +144,31 @@ internal class DirectGeminiLiveSession private constructor(
         return runCatching { webSocket.send(payload) }.getOrDefault(false)
     }
 
+    fun sendToolResponse(callId: String, name: String, resultJson: JSONObject): Boolean {
+        return sendToolResponses(listOf(Triple(callId, name, resultJson)))
+    }
+
+    fun sendToolResponses(responses: List<Triple<String, String, JSONObject>>): Boolean {
+        if (closed.get() || responses.isEmpty()) return false
+        val arr = JSONArray()
+        for ((callId, name, resultJson) in responses) {
+            if (callId.isBlank() || name.isBlank()) continue
+            arr.put(
+                JSONObject()
+                    .put("id", callId)
+                    .put("name", name)
+                    .put("response", resultJson)
+            )
+        }
+        if (arr.length() == 0) return false
+        val payload = JSONObject().put(
+            "toolResponse",
+            JSONObject().put("functionResponses", arr)
+        ).toString()
+        toolCallPending.set(false)
+        return runCatching { webSocket.send(payload) }.getOrDefault(false)
+    }
+
     fun close() {
         if (closed.compareAndSet(false, true)) {
             runCatching { webSocket.close(1000, "Session ended") }
@@ -163,6 +195,7 @@ internal class DirectGeminiLiveSession private constructor(
             systemPrompt: String,
             includeRealtimeInputConfig: Boolean = true,
             includeGoogleSearch: Boolean = true,
+            customFunctionDeclarations: JSONArray? = null,
             disableThinkingBudget: Boolean = false,
             isLowBandwidth: Boolean = false,
             connectTimeoutMs: Long = 22_000L,
@@ -244,14 +277,15 @@ internal class DirectGeminiLiveSession private constructor(
                                 )
                             )
                         }
+                        val toolsArray = JSONArray()
                         if (includeGoogleSearch) {
-                            // Standard camelCase googleSearch grounding tool (auto-stripped on Tier 1/2 fallback)
-                            put(
-                                "tools",
-                                JSONArray().put(
-                                    JSONObject().put("googleSearch", JSONObject())
-                                )
-                            )
+                            toolsArray.put(JSONObject().put("googleSearch", JSONObject()))
+                        }
+                        if (customFunctionDeclarations != null && customFunctionDeclarations.length() > 0) {
+                            toolsArray.put(JSONObject().put("functionDeclarations", customFunctionDeclarations))
+                        }
+                        if (toolsArray.length() > 0) {
+                            put("tools", toolsArray)
                         }
                         put(
                             "systemInstruction",
@@ -297,7 +331,25 @@ internal class DirectGeminiLiveSession private constructor(
                             return
                         }
                         if (obj.has("toolCall")) {
-                            toolCallPending.set(true)
+                            val callsArr = obj.optJSONObject("toolCall")?.optJSONArray("functionCalls")
+                            val parsedCalls = mutableListOf<LiveToolCallItem>()
+                            if (callsArr != null) {
+                                for (i in 0 until callsArr.length()) {
+                                    val c = callsArr.optJSONObject(i) ?: continue
+                                    val cId = c.optString("id", "").trim()
+                                    val cName = c.optString("name", "").trim()
+                                    val cArgs = c.optJSONObject("args") ?: JSONObject()
+                                    if (cId.isNotBlank() && cName.isNotBlank()) {
+                                        parsedCalls.add(LiveToolCallItem(cId, cName, cArgs))
+                                    }
+                                }
+                            }
+                            if (parsedCalls.isNotEmpty()) {
+                                toolCallPending.set(true)
+                                events.trySend(LiveTransportEvent.ToolCall(parsedCalls))
+                            } else {
+                                toolCallPending.set(false)
+                            }
                             return
                         }
                         if (obj.has("toolCallCancellation")) {

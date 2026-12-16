@@ -173,6 +173,7 @@ class DeviceActionsController(private val context: Context) {
                 }
             }
             "bluetooth" -> Intent(Settings.ACTION_BLUETOOTH_SETTINGS)
+            "accessibility" -> Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
             "brightness", "display" -> Intent(Settings.ACTION_DISPLAY_SETTINGS)
             "volume", "sound" -> {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

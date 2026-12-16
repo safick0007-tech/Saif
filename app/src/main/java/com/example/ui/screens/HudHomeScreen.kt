@@ -52,7 +52,10 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FlashlightOn
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Psychology
@@ -226,7 +229,9 @@ fun HudHomeScreen(
     onDismissNotificationBanner: () -> Unit,
     onToggleHoloCanvas: () -> Unit = {},
     aiMasterState: com.example.core.screencast.AiMasterUiState = com.example.core.screencast.AiMasterUiState(),
-    onLaunchAiMaster: () -> Unit = {},
+    onToggleLiveWithJarvis: () -> Unit = {},
+    onToggleLiveMute: () -> Unit = {},
+    onToggleLiveScreenShare: () -> Unit = {},
     onSelectHoloStyle: (HoloStyle) -> Unit = {},
     onToggleHoloArCamera: (Boolean) -> Unit = {},
     onSwitchHoloCameraFacing: () -> Unit = {},
@@ -770,12 +775,12 @@ fun HudHomeScreen(
                                     onClick = { onToggleGirlfriendMode(!gfActive) }
                                 )
                                 HudMiniToggleIconButton(
-                                    icon = Icons.Default.AutoAwesome,
-                                    isActive = aiMasterState.isOverlayOpen || aiMasterState.isExecutingAction,
-                                    accentColor = if (aiMasterState.isOverlayOpen) HudEmerald else ArcCyanBright,
-                                    contentDescription = "Launch AI Master Instant Assistant",
+                                    icon = Icons.Default.GraphicEq,
+                                    isActive = aiMasterState.isLiveActive || aiMasterState.isConnecting,
+                                    accentColor = if (aiMasterState.isLiveActive) HudEmerald else ArcCyanBright,
+                                    contentDescription = if (aiMasterState.isLiveActive) "End Live with JARVIS" else "Start Live with JARVIS",
                                     testTagName = "hud_ai_master_home_button",
-                                    onClick = onLaunchAiMaster
+                                    onClick = onToggleLiveWithJarvis
                                 )
                                 HudMiniToggleIconButton(
                                     icon = androidx.compose.material.icons.Icons.Default.ViewInAr,
@@ -1016,6 +1021,133 @@ fun HudHomeScreen(
                         onSeek = onSeekMiniPlayer,
                         onClose = onCloseMiniPlayer
                     )
+                }
+            }
+
+            if (aiMasterState.isLiveActive || aiMasterState.isConnecting) {
+                item(key = "live_with_jarvis_hud_bar") {
+                    HudGlassCard(
+                        accentGold = aiMasterState.isExecutingAction,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp),
+                        contentPadding = 12.dp
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(10.dp)
+                                        .clip(CircleShape)
+                                        .background(if (aiMasterState.isMicMuted) JarvisGold else HudEmerald)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Column {
+                                    Text(
+                                        text = "Live with JARVIS",
+                                        style = MaterialTheme.typography.titleSmall.copy(
+                                            color = if (aiMasterState.isMicMuted) JarvisGoldBright else HudEmerald,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    )
+                                    Text(
+                                        text = aiMasterState.liveStatusText,
+                                        style = MaterialTheme.typography.labelSmall.copy(color = HudTextSecondary)
+                                    )
+                                }
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = HudCrimsonAlert.copy(alpha = 0.2f),
+                                border = BorderStroke(1.dp, HudCrimsonAlert),
+                                modifier = Modifier
+                                    .clickable { onToggleLiveWithJarvis() }
+                                    .testTag("hud_live_jarvis_end_chip")
+                            ) {
+                                Text(
+                                    text = "End",
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        color = Color(0xFFFF8A9B),
+                                        fontWeight = FontWeight.Bold
+                                    ),
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (aiMasterState.isMicMuted) JarvisGold.copy(alpha = 0.22f) else HudDeepSpace,
+                                border = BorderStroke(1.dp, if (aiMasterState.isMicMuted) JarvisGold else HudBorderCyan),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clickable { onToggleLiveMute() }
+                                    .testTag("hud_live_jarvis_mute_chip")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center,
+                                    modifier = Modifier.padding(vertical = 8.dp, horizontal = 8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (aiMasterState.isMicMuted) Icons.Default.MicOff else Icons.Default.Mic,
+                                        contentDescription = null,
+                                        tint = if (aiMasterState.isMicMuted) JarvisGoldBright else ArcCyanBright,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(
+                                        text = if (aiMasterState.isMicMuted) "Unmute" else "Mute",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            color = if (aiMasterState.isMicMuted) JarvisGoldBright else HudTextPrimary,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    )
+                                }
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (aiMasterState.isScreenSharing) HudEmerald.copy(alpha = 0.16f) else HudDeepSpace,
+                                border = BorderStroke(1.dp, if (aiMasterState.isScreenSharing) HudEmerald else HudBorderCyan),
+                                modifier = Modifier
+                                    .weight(1.4f)
+                                    .clickable { onToggleLiveScreenShare() }
+                                    .testTag("hud_live_jarvis_share_chip")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center,
+                                    modifier = Modifier.padding(vertical = 8.dp, horizontal = 8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (aiMasterState.isScreenSharing) Icons.Default.StopScreenShare else Icons.Default.ScreenShare,
+                                        contentDescription = null,
+                                        tint = if (aiMasterState.isScreenSharing) HudEmerald else ArcCyanBright,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(
+                                        text = if (aiMasterState.isScreenSharing) "Stop sharing screen" else "Share screen",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            color = HudTextPrimary,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
 

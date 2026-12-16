@@ -151,9 +151,9 @@ fun ActionsHubScreen(
     onStartInAppTask: (String, String) -> Unit = { _, _ -> },
     onStopInAppTask: () -> Unit = {},
     aiMasterState: com.example.core.screencast.AiMasterUiState = com.example.core.screencast.AiMasterUiState(),
-    onLaunchAiMaster: () -> Unit = {},
-    onToggleAiMasterVolumeShortcut: (Boolean) -> Unit = {},
-    onOpenDefaultAssistantSettings: () -> Unit = {},
+    onToggleLiveWithJarvis: () -> Unit = {},
+    onToggleLiveMute: () -> Unit = {},
+    onToggleLiveScreenShare: () -> Unit = {},
     onOpenAndGuideApp: (String?) -> Unit = {}
 ) {
     var selectedSection by rememberSaveable { mutableStateOf(ActionsSubSection.DEVICE) }
@@ -242,9 +242,9 @@ fun ActionsHubScreen(
                 onStartInAppTask = onStartInAppTask,
                 onStopInAppTask = onStopInAppTask,
                 aiMasterState = aiMasterState,
-                onLaunchAiMaster = onLaunchAiMaster,
-                onToggleAiMasterVolumeShortcut = onToggleAiMasterVolumeShortcut,
-                onOpenDefaultAssistantSettings = onOpenDefaultAssistantSettings,
+                onToggleLiveWithJarvis = onToggleLiveWithJarvis,
+                onToggleLiveMute = onToggleLiveMute,
+                onToggleLiveScreenShare = onToggleLiveScreenShare,
                 onOpenAndGuideApp = onOpenAndGuideApp
             )
             ActionsSubSection.ROUTINES -> RoutinesSection(
@@ -307,9 +307,9 @@ private fun DeviceAndMediaSection(
     onStartInAppTask: (String, String) -> Unit,
     onStopInAppTask: () -> Unit,
     aiMasterState: com.example.core.screencast.AiMasterUiState,
-    onLaunchAiMaster: () -> Unit,
-    onToggleAiMasterVolumeShortcut: (Boolean) -> Unit,
-    onOpenDefaultAssistantSettings: () -> Unit,
+    onToggleLiveWithJarvis: () -> Unit,
+    onToggleLiveMute: () -> Unit,
+    onToggleLiveScreenShare: () -> Unit,
     onOpenAndGuideApp: (String?) -> Unit
 ) {
     var volumeSlider by remember(hudState.mediaVolumePercent) {
@@ -546,7 +546,7 @@ private fun DeviceAndMediaSection(
             }
         }
 
-        // 1.5 AI Master Instant Assistant (Google Gemini-Style) & Safe In-App Task Agent
+        // 1.5 Live with JARVIS (AI Master Live Notification + Voice + Screen Share) & Safe In-App Task Agent
         item {
             AppGuideAndTaskAgentCard(
                 installedApps = hubState.installedApps,
@@ -560,9 +560,9 @@ private fun DeviceAndMediaSection(
                 onSelectAppGuide = onSelectAppGuide,
                 onStartInAppTask = onStartInAppTask,
                 onStopInAppTask = onStopInAppTask,
-                onLaunchAiMaster = onLaunchAiMaster,
-                onToggleAiMasterVolumeShortcut = onToggleAiMasterVolumeShortcut,
-                onOpenDefaultAssistantSettings = onOpenDefaultAssistantSettings,
+                onToggleLiveWithJarvis = onToggleLiveWithJarvis,
+                onToggleLiveMute = onToggleLiveMute,
+                onToggleLiveScreenShare = onToggleLiveScreenShare,
                 onOpenAndGuideApp = onOpenAndGuideApp
             )
         }

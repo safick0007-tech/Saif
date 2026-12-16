@@ -726,8 +726,15 @@ object JarvisAccessibilityBridge {
     ): AccessibilityActionResult {
         val service = serviceRef?.get()
             ?: return AccessibilityActionResult(false, "Accessibility Service is disabled.")
+        if (x >= 0 && y >= 0) {
+            withContext(Dispatchers.Main) {
+                runCatching { service.executeTapAtCoordinate(x, y) }
+            }
+            // Allow expandable search bars / chat composers to open and acquire window focus
+            delay(340L)
+        }
         return withContext(Dispatchers.Main) {
-            runCatching { service.executeFocusAndTypeAtElement(x, y, text, submitSearch) }
+            runCatching { service.executeTypeIntoEditableNear(x, y, text, submitSearch) }
                 .getOrElse { AccessibilityActionResult(false, it.localizedMessage ?: "Typing failed") }
         }
     }
@@ -750,67 +757,20 @@ object JarvisAccessibilityBridge {
             .getOrElse { Triple(null, 1080, 2400) }
     }
 
-    suspend fun captureFullAiMasterContext(
-        triggerSource: String
-    ): com.example.core.screencast.AiMasterCapturedContext {
-        val service = serviceRef?.get()
-        if (service == null) {
-            val ctx = com.example.core.screencast.AiMasterCapturedContext(
-                isAccessibilityReady = false,
-                triggerSource = triggerSource
-            )
-            com.example.core.screencast.AiMasterAssistantBridge.storeCapturedContext(ctx)
-            return ctx
-        }
-        return runCatching { service.captureFullAiMasterContext(triggerSource) }
-            .getOrElse {
-                com.example.core.screencast.AiMasterCapturedContext(
-                    isAccessibilityReady = true,
-                    triggerSource = triggerSource
-                )
-            }
-    }
-
-    fun triggerAiMasterFromAnywhere(context: Context, triggerSource: String) {
-        val service = serviceRef?.get()
-        if (service != null) {
-            service.launchAiMasterWithFreshCapture(triggerSource)
-            return
-        }
-        // Accessibility not enabled yet — still launch AI Master overlay cleanly so voice & app opening work!
-        val ctx = com.example.core.screencast.AiMasterCapturedContext(
-            isAccessibilityReady = false,
-            triggerSource = triggerSource
-        )
-        com.example.core.screencast.AiMasterAssistantBridge.storeCapturedContext(ctx)
-        runCatching {
-            val intent = Intent(context, com.example.ui.AiMasterOverlayActivity::class.java).apply {
-                addFlags(
-                    Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                        Intent.FLAG_ACTIVITY_SINGLE_TOP
-                )
-                putExtra(com.example.ui.AiMasterOverlayActivity.EXTRA_TRIGGER_SOURCE, triggerSource)
-                putExtra(com.example.ui.AiMasterOverlayActivity.EXTRA_HAS_PRECAPTURE, false)
-            }
-            context.startActivity(intent)
-        }
-    }
-
     fun showAgentStopBanner(
         statusText: String,
         onStop: () -> Unit,
         onVoiceTap: (() -> Unit)? = null,
         isListeningNow: Boolean = false
     ) {
-        // Floating Iron Man Control removed — replaced by Google Gemini-Style AI Master Assistant.
+        // Removed floating overlay — replaced by Live with JARVIS notification system.
     }
 
     fun updatePilotOrbState(statusText: String, isListeningNow: Boolean) {
-        // Floating Iron Man Control removed — no floating overlay shown.
+        // Removed floating overlay.
     }
 
     fun dismissAgentStopBanner() {
-        // No floating orb overlay to dismiss.
+        // Removed floating overlay.
     }
 }

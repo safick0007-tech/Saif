@@ -19,15 +19,18 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.AutoAwesome
-import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.ScreenShare
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.SettingsVoice
 import androidx.compose.material.icons.filled.Shield
-import androidx.compose.material.icons.filled.VolumeDown
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.StopScreenShare
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -41,8 +44,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -89,9 +90,9 @@ internal fun AppGuideAndTaskAgentCard(
     onSelectAppGuide: (AppGuideEntry?) -> Unit,
     onStartInAppTask: (appQuery: String, goal: String) -> Unit,
     onStopInAppTask: () -> Unit,
-    onLaunchAiMaster: () -> Unit = {},
-    onToggleAiMasterVolumeShortcut: (Boolean) -> Unit = {},
-    onOpenDefaultAssistantSettings: () -> Unit = {},
+    onToggleLiveWithJarvis: () -> Unit = {},
+    onToggleLiveMute: () -> Unit = {},
+    onToggleLiveScreenShare: () -> Unit = {},
     onOpenAndGuideApp: (String?) -> Unit = {}
 ) {
     var targetAppInput by rememberSaveable { mutableStateOf("") }
@@ -100,7 +101,7 @@ internal fun AppGuideAndTaskAgentCard(
     var selectedCategory by rememberSaveable { mutableStateOf("সব") }
     var showAllGuideEntries by rememberSaveable { mutableStateOf(false) }
 
-    HudGlassCard(accentGold = inAppAgent.isRunning || aiMasterState.isOverlayOpen) {
+    HudGlassCard(accentGold = inAppAgent.isRunning || aiMasterState.isLiveActive) {
         // Header + Safety Shield Badge
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -112,16 +113,16 @@ internal fun AppGuideAndTaskAgentCard(
                 modifier = Modifier.weight(1f)
             ) {
                 Icon(
-                    imageVector = Icons.Default.AutoAwesome,
-                    contentDescription = "AI Master Instant Assistant",
-                    tint = ArcCyanBright,
+                    imageVector = Icons.Default.GraphicEq,
+                    contentDescription = "AI Master Live with JARVIS",
+                    tint = if (aiMasterState.isLiveActive) HudEmerald else ArcCyanBright,
                     modifier = Modifier.size(20.dp)
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = "AI MASTER • INSTANT ASSISTANT",
+                    text = "AI MASTER • LIVE WITH JARVIS",
                     style = MaterialTheme.typography.labelLarge.copy(
-                        color = ArcCyanBright,
+                        color = if (aiMasterState.isLiveActive) HudEmerald else ArcCyanBright,
                         fontWeight = FontWeight.Bold
                     )
                 )
@@ -155,17 +156,22 @@ internal fun AppGuideAndTaskAgentCard(
 
         Spacer(Modifier.height(6.dp))
         Text(
-            text = "Google Gemini-এর মতো যেকোনো অ্যাপের (WhatsApp, YouTube, Facebook, Chrome) উপরে মুহূর্তেই AI Master চলে আসবে—সরাসরি পরিষ্কার স্ক্রিন দেখবে, আপনার ভয়েস ১০০% ক্লিয়ার শুনবে, বাংলায় উত্তর ও আইডিয়া দেবে এবং A-to-Z কাজ করে দেবে।",
+            text = "কোনো পপআপ বা ওভারলে ছাড়াই উপরের নোটিফিকেশন বারে 'Live with JARVIS' চালু থাকবে—যেকোনো অ্যাপে সরাসরি আপনার পরিষ্কার কথা শুনবে, পুরো স্ক্রিন দেখবে, বাংলায় উত্তর ও আইডিয়া দেবে এবং A-to-Z কাজ করে দেবে।",
             style = MaterialTheme.typography.bodySmall.copy(color = HudTextSecondary)
         )
 
         Spacer(Modifier.height(10.dp))
+        val isLiveOrConnecting = aiMasterState.isLiveActive || aiMasterState.isConnecting
         Surface(
             shape = RoundedCornerShape(14.dp),
-            color = if (accessibilityState.isServiceConnected) ArcCyan.copy(alpha = 0.11f) else HudDeepSpace,
+            color = if (isLiveOrConnecting) HudEmerald.copy(alpha = 0.12f) else HudDeepSpace,
             border = BorderStroke(
                 1.dp,
-                if (accessibilityState.isServiceConnected) ArcCyan.copy(alpha = 0.8f) else HudBorderCyan.copy(alpha = 0.6f)
+                when {
+                    isLiveOrConnecting -> HudEmerald
+                    accessibilityState.isServiceConnected -> ArcCyan.copy(alpha = 0.8f)
+                    else -> HudBorderCyan.copy(alpha = 0.6f)
+                }
             ),
             modifier = Modifier.fillMaxWidth()
         ) {
@@ -185,44 +191,65 @@ internal fun AppGuideAndTaskAgentCard(
                         modifier = Modifier.weight(1f)
                     ) {
                         Icon(
-                            imageVector = Icons.Default.AutoAwesome,
-                            contentDescription = "AI Master Instant Assistant",
-                            tint = if (accessibilityState.isServiceConnected) HudEmerald else ArcCyanBright,
+                            imageVector = Icons.Default.GraphicEq,
+                            contentDescription = "Live with JARVIS",
+                            tint = if (isLiveOrConnecting) HudEmerald else ArcCyanBright,
                             modifier = Modifier.size(26.dp)
                         )
                         Spacer(Modifier.width(10.dp))
                         Column {
                             Text(
-                                text = "AI Master ইনস্ট্যান্ট অ্যাসিস্ট্যান্ট",
+                                text = if (isLiveOrConnecting) "Live with JARVIS চালু আছে" else "Live with JARVIS (লাইভ সিস্টেম)",
                                 style = MaterialTheme.typography.titleSmall.copy(
-                                    color = ArcCyanBright,
+                                    color = if (isLiveOrConnecting) HudEmerald else ArcCyanBright,
                                     fontWeight = FontWeight.Bold
                                 )
                             )
                             Text(
-                                text = if (accessibilityState.isServiceConnected) {
-                                    "সরাসরি স্ক্রিন ভিশন + ফোরগ্রাউন্ড ভয়েস প্রস্তুত"
-                                } else {
-                                    "সব অ্যাপ দেখতে নিচে থেকে Accessibility চালু করুন"
+                                text = when {
+                                    isLiveOrConnecting -> aiMasterState.liveStatusText
+                                    accessibilityState.isServiceConnected -> "লাইভ মাইক + স্ক্রিন শেয়ারিং ও অ্যাকশন প্রস্তুত"
+                                    else -> "সব অ্যাপ দেখতে নিচে থেকে Accessibility চালু করুন"
                                 },
                                 style = MaterialTheme.typography.labelSmall.copy(
-                                    color = if (accessibilityState.isServiceConnected) HudEmerald else JarvisGoldBright
+                                    color = when {
+                                        isLiveOrConnecting -> HudTextPrimary
+                                        accessibilityState.isServiceConnected -> HudEmerald
+                                        else -> JarvisGoldBright
+                                    }
                                 )
                             )
                         }
                     }
                     Surface(
                         shape = RoundedCornerShape(8.dp),
-                        color = if (accessibilityState.isServiceConnected) HudEmerald.copy(alpha = 0.18f) else JarvisGold.copy(alpha = 0.16f),
+                        color = when {
+                            isLiveOrConnecting -> HudEmerald.copy(alpha = 0.22f)
+                            accessibilityState.isServiceConnected -> ArcCyan.copy(alpha = 0.16f)
+                            else -> JarvisGold.copy(alpha = 0.16f)
+                        },
                         border = BorderStroke(
                             1.dp,
-                            if (accessibilityState.isServiceConnected) HudEmerald else JarvisGold
+                            when {
+                                isLiveOrConnecting -> HudEmerald
+                                accessibilityState.isServiceConnected -> ArcCyan
+                                else -> JarvisGold
+                            }
                         )
                     ) {
                         Text(
-                            text = if (accessibilityState.isServiceConnected) "প্রস্তুত ✓" else "সেটআপ",
+                            text = when {
+                                aiMasterState.isLiveActive -> "LIVE ●"
+                                aiMasterState.isConnecting -> "কানেক্টিং..."
+                                accessibilityState.isServiceConnected -> "প্রস্তুত ✓"
+                                else -> "সেটআপ"
+                            },
                             style = MaterialTheme.typography.labelSmall.copy(
-                                color = if (accessibilityState.isServiceConnected) HudEmerald else JarvisGoldBright,
+                                color = when {
+                                    isLiveOrConnecting -> HudEmerald
+                                    accessibilityState.isServiceConnected -> ArcCyanBright
+                                    else -> JarvisGoldBright
+                                },
                                 fontWeight = FontWeight.Bold
                             ),
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
@@ -230,115 +257,100 @@ internal fun AppGuideAndTaskAgentCard(
                     }
                 }
 
-                // Primary 1-Tap Launch + Default Assistant (Home Long-Press)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                // Primary Start / End Live Notification Button
+                Button(
+                    onClick = onToggleLiveWithJarvis,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isLiveOrConnecting) HudCrimsonAlert else ArcCyan,
+                        contentColor = if (isLiveOrConnecting) HudTextPrimary else HudDeepSpace
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("ai_master_instant_launch_button")
                 ) {
-                    Button(
-                        onClick = onLaunchAiMaster,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = ArcCyan,
-                            contentColor = HudDeepSpace
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp)
-                            .testTag("ai_master_instant_launch_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.AutoAwesome,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = "AI Master চালু করুন",
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-
-                    OutlinedButton(
-                        onClick = onOpenDefaultAssistantSettings,
-                        border = BorderStroke(1.dp, ArcCyan.copy(alpha = 0.7f)),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("ai_master_default_assistant_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.SettingsVoice,
-                            contentDescription = "Default Assistant Settings",
-                            tint = ArcCyanBright,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(Modifier.width(4.dp))
-                        Text(
-                            text = "হোম লং-প্রেস",
-                            color = ArcCyanBright,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
+                    Icon(
+                        imageVector = if (isLiveOrConnecting) Icons.Default.Stop else Icons.Default.GraphicEq,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = if (isLiveOrConnecting) "End Live with JARVIS" else "Live with JARVIS চালু করুন",
+                        fontWeight = FontWeight.Bold
+                    )
                 }
 
-                // Volume-Down Double-Press Trigger Toggle (Works from ANY app!)
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = HudPanelDark,
-                    border = BorderStroke(1.dp, HudBorderCyan.copy(alpha = 0.45f)),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
+                if (isLiveOrConnecting) {
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.weight(1f)
+                        OutlinedButton(
+                            onClick = onToggleLiveMute,
+                            border = BorderStroke(1.dp, if (aiMasterState.isMicMuted) JarvisGold else ArcCyan),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("live_jarvis_mute_button")
                         ) {
                             Icon(
-                                imageVector = Icons.Default.VolumeDown,
-                                contentDescription = "Volume Down Shortcut",
-                                tint = ArcCyanBright,
-                                modifier = Modifier.size(20.dp)
+                                imageVector = if (aiMasterState.isMicMuted) Icons.Default.MicOff else Icons.Default.Mic,
+                                contentDescription = null,
+                                tint = if (aiMasterState.isMicMuted) JarvisGoldBright else ArcCyanBright,
+                                modifier = Modifier.size(16.dp)
                             )
-                            Spacer(Modifier.width(8.dp))
-                            Column {
-                                Text(
-                                    text = "ভলিউম ডাউন ২ বার চাপলে চালু",
-                                    style = MaterialTheme.typography.labelMedium.copy(
-                                        color = HudTextPrimary,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                )
-                                Text(
-                                    text = "যেকোনো অ্যাপে দ্রুত ভলিউম ডাউন ২ বার চাপলেই AI Master আসবে",
-                                    style = MaterialTheme.typography.labelSmall.copy(color = HudTextSecondary)
-                                )
-                            }
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = if (aiMasterState.isMicMuted) "Unmute" else "Mute",
+                                color = if (aiMasterState.isMicMuted) JarvisGoldBright else ArcCyanBright,
+                                fontWeight = FontWeight.Bold
+                            )
                         }
-                        Spacer(Modifier.width(8.dp))
-                        Switch(
-                            checked = aiMasterState.volumeShortcutEnabled,
-                            onCheckedChange = onToggleAiMasterVolumeShortcut,
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = HudDeepSpace,
-                                checkedTrackColor = HudEmerald,
-                                uncheckedThumbColor = HudTextSecondary,
-                                uncheckedTrackColor = HudDeepSpace
-                            ),
-                            modifier = Modifier.testTag("ai_master_volume_shortcut_switch")
-                        )
+
+                        OutlinedButton(
+                            onClick = onToggleLiveScreenShare,
+                            border = BorderStroke(1.dp, if (aiMasterState.isScreenSharing) HudEmerald else HudBorderCyan),
+                            modifier = Modifier
+                                .weight(1.4f)
+                                .heightIn(min = 48.dp)
+                                .testTag("live_jarvis_screen_share_button")
+                        ) {
+                            Icon(
+                                imageVector = if (aiMasterState.isScreenSharing) Icons.Default.StopScreenShare else Icons.Default.ScreenShare,
+                                contentDescription = null,
+                                tint = if (aiMasterState.isScreenSharing) HudEmerald else ArcCyanBright,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = if (aiMasterState.isScreenSharing) "Stop sharing screen" else "Share screen",
+                                color = if (aiMasterState.isScreenSharing) HudEmerald else ArcCyanBright,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
+
+                    LinearProgressIndicator(
+                        progress = {
+                            if (aiMasterState.isMicMuted) 0f else aiMasterState.voiceLevel.coerceIn(0.05f, 1f)
+                        },
+                        color = if (aiMasterState.isJarvisSpeaking) JarvisGold else HudEmerald,
+                        trackColor = HudPanelDark,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 }
 
-                // Crisp 3-trigger cheat sheet
+                aiMasterState.errorMessage?.takeIf { !isLiveOrConnecting && it.isNotBlank() }?.let { err ->
+                    Text(
+                        text = err,
+                        style = MaterialTheme.typography.labelSmall.copy(color = JarvisGoldBright)
+                    )
+                }
+
                 Text(
-                    text = "যেকোনো অ্যাপ থেকে চালুর ৩ উপায়: ১) ভলিউম ডাউন ২ বার চাপুন  •  ২) উপরের নোটিফিকেশন 'AI Master' কুইক টাইল  •  ৩) হোম বাটন চেপে ধরুন (ডিফল্ট অ্যাসিস্ট্যান্ট সেট করলে)",
+                    text = "চালু করলে স্ক্রিনের উপরে সবুজ মাইক আইকন ও নোটিফিকেশন বারে 'Live with JARVIS' (End • Mute • Stop sharing screen) থাকবে; যেকোনো সময় 'Stop' বললেই লাইভ বন্ধ হবে।",
                     style = MaterialTheme.typography.labelSmall.copy(color = HudTextMuted)
                 )
 

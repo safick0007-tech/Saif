@@ -111,35 +111,11 @@
             </intent-filter>
         </activity>
 
-        <activity
-            android:name=".ui.AiMasterOverlayActivity"
-            android:excludeFromRecents="true"
-            android:exported="true"
-            android:label="AI Master"
-            android:launchMode="singleInstance"
-            android:taskAffinity=""
-            android:theme="@style/Theme.MarkLvii.AiMasterOverlay"
-            android:windowSoftInputMode="adjustResize">
-            <intent-filter>
-                <action android:name="android.intent.action.ASSIST" />
-                <category android:name="android.intent.category.DEFAULT" />
-            </intent-filter>
-            <intent-filter>
-                <action android:name="android.intent.action.VOICE_ASSIST" />
-                <category android:name="android.intent.category.DEFAULT" />
-            </intent-filter>
-        </activity>
-
         <service
-            android:name=".core.screencast.AiMasterTileService"
-            android:exported="true"
-            android:icon="@mipmap/ic_launcher"
-            android:label="AI Master"
-            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
-            <intent-filter>
-                <action android:name="android.service.quicksettings.action.QS_TILE" />
-            </intent-filter>
-        </service>
+            android:name=".core.screencast.LiveWithJarvisService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
 
         <receiver
             android:name=".core.ReminderAlarmReceiver"

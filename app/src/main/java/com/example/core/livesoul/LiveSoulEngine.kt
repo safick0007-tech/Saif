@@ -69,15 +69,15 @@ private const val INPUT_SAMPLE_RATE = 16_000
 private const val OUTPUT_SAMPLE_RATE = 24_000
 private const val CONNECT_ATTEMPT_TIMEOUT_MS = 30_000L
 private const val SETUP_COMPLETE_TIMEOUT_MS = 24_000L
-private const val SPEECH_END_SILENCE_FAST_MS = 320L
-private const val SPEECH_END_SILENCE_SLOW_MS = 360L
-private const val POST_PLAYBACK_ECHO_GUARD_MS = 160L
+private const val SPEECH_END_SILENCE_FAST_MS = 340L
+private const val SPEECH_END_SILENCE_SLOW_MS = 380L
+private const val POST_PLAYBACK_ECHO_GUARD_MS = 180L
 private const val PLAYBACK_IDLE_WATCHDOG_FAST_MS = 1_400L
 private const val PLAYBACK_IDLE_WATCHDOG_SLOW_MS = 3_200L
-private const val RESPONSE_NUDGE_WATCHDOG_FAST_MS = 1_500L
-private const val RESPONSE_NUDGE_WATCHDOG_SLOW_MS = 3_400L
+private const val RESPONSE_NUDGE_WATCHDOG_FAST_MS = 1_200L
+private const val RESPONSE_NUDGE_WATCHDOG_SLOW_MS = 2_400L
 private const val WS_BACKPRESSURE_LIMIT_BYTES = 480_000L
-private const val WS_SLOW_LINK_TRIGGER_BYTES = 16_000L
+private const val WS_SLOW_LINK_TRIGGER_BYTES = 10_000L
 private const val MAX_AUTO_RECONNECT_ATTEMPTS = 6
 
 // Ordered Gemini Live WebSocket fallback models (verified native audio models first)
@@ -249,10 +249,10 @@ class LiveSoulEngine(
         val downKbps = caps.linkDownstreamBandwidthKbps
         val isWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
         return if (isWifi) {
-            (upKbps in 1..3_000) || (downKbps in 1..4_000)
+            (upKbps in 1..4_000) || (downKbps in 1..6_000)
         } else {
-            // Cellular (2G / 3G / weak 4G / LTE): stay in crystal-clear 8kHz low-data mode unless strong fast upload is confirmed
-            upKbps <= 0 || upKbps < 6_000 || (downKbps in 1..6_000)
+            // Cellular (2G / 3G / weak 4G / LTE): use ultra-light 12kbps High-Frequency Turbo mode unless fast upload is confirmed
+            upKbps <= 0 || upKbps < 8_000 || (downKbps in 1..10_000)
         }
     }
 
@@ -1287,11 +1287,11 @@ class LiveSoulEngine(
                     com.example.core.voice.OwnerVoiceprintEngine.hasEnrolledProfile(context)
 
                 // Ultra-sensitive adaptive speech detector + YouTube/Phone Speaker Media Shield floor boost
-                val dynamicFloorThreshold = (ambientNoiseFloor * 1.55f).coerceIn(0.0042f, 0.052f)
+                val dynamicFloorThreshold = (ambientNoiseFloor * 1.38f).coerceIn(0.0022f, 0.052f)
                 val mediaStartFloor = if (externalMediaOnSpeaker) 0.044f else 0f
                 val mediaKeepFloor = if (externalMediaOnSpeaker) 0.026f else 0f
                 val speechStartThreshold = maxOf(manualGate, dynamicFloorThreshold, mediaStartFloor)
-                val speechKeepThreshold = maxOf(manualGate * 0.65f, dynamicFloorThreshold * 0.62f, mediaKeepFloor, 0.0036f)
+                val speechKeepThreshold = maxOf(manualGate * 0.65f, dynamicFloorThreshold * 0.62f, mediaKeepFloor, 0.0014f)
 
                 val passesRms = if (userSpeakingTurnActive || voiceLockVerifying) {
                     rawRms >= speechKeepThreshold
@@ -1737,11 +1737,11 @@ class LiveSoulEngine(
     }
 
     /**
-     * Studio-clarity vocal enhancer for 2G/3G low-bandwidth & quiet mobile microphones:
-     * 1. Continuous stateful speech-presence pre-emphasis (y[n] = x[n] - 0.38*x[n-1]) sharpens
-     *    Bengali & English consonants with ZERO inter-chunk boundary clicks even at 8kHz!
-     * 2. Auto-leveling gain targeting optimal -13 dBFS loudness (up to 3.8x boost for soft voices).
-     * 3. Soft-knee saturation limiter prevents harsh digital clipping on loud syllables.
+     * Studio-clarity High-Frequency vocal enhancer + 8.5x Whisper-Boost for 2G/3G & soft voices:
+     * 1. Continuous stateful high-frequency speech-presence pre-emphasis (y[n] = x[n] - 0.42*x[n-1])
+     *    sharpens Bengali & English consonants with ZERO inter-chunk boundary clicks.
+     * 2. Adaptive gain up to 8.5x lifts whispers & soft voices clearly to -13 dBFS.
+     * 3. Soft-knee saturation limiter prevents digital clipping on loud syllables.
      */
     private fun applySoftVoiceGain(
         pcm: ByteArray,
@@ -1749,17 +1749,17 @@ class LiveSoulEngine(
         preEmphasisMem: FloatArray = FloatArray(1)
     ): ByteArray {
         val samples = pcm.size / 2
-        if (samples <= 1 || rawRms <= 0.0015f) return pcm
-        val targetRms = 0.21f
-        val gain = (targetRms / rawRms.coerceAtLeast(0.011f)).coerceIn(1.0f, 3.8f)
+        if (samples <= 1 || rawRms <= 0.0008f) return pcm
+        val targetRms = 0.22f
+        val gain = (targetRms / rawRms.coerceAtLeast(0.0026f)).coerceIn(1.1f, 8.5f)
         val out = ByteArray(pcm.size)
         val inBuf = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN)
         val outBuf = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
         var prevX = preEmphasisMem[0]
         for (i in 0 until samples) {
             val x = inBuf.short.toFloat() / 32768f
-            // Crisp stateful vocal presence lift (1.2kHz-3.8kHz consonant clarity)
-            val pre = x - 0.38f * prevX
+            // High-Frequency vocal consonant presence lift (1.2kHz-3.8kHz clarity even on 2G/3G)
+            val pre = x - 0.42f * prevX
             prevX = x
             val boosted = pre * gain
             // Soft-knee limiter above +/-0.76 so speech stays rich & distortion-free

@@ -107,10 +107,10 @@ internal class DirectGeminiLiveSession private constructor(
      * session so both Girlfriend Mode and JARVIS literally see the user's face & expression live!
      * Automatically yields to voice audio on slow 2G/3G links whenever the uplink queue is busy.
      */
-    fun sendImageFrameJpeg(jpegBytes: ByteArray): Boolean {
+    fun sendImageFrameJpeg(jpegBytes: ByteArray, maxQueueBytes: Long = 115_000L): Boolean {
         if (closed.get() || toolCallPending.get() || jpegBytes.isEmpty()) return false
-        // Priority guard: allow crisp 768px screenshots while protecting slow 2G/3G audio links
-        if (queueSizeBytes() > 115_000L) return false
+        // Priority guard: allow crisp 768px screenshots on fast links, tighten aggressively on 2G/3G so voice NEVER stalls
+        if (queueSizeBytes() > maxQueueBytes) return false
         val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
         val payload = JSONObject().put(
             "realtimeInput",

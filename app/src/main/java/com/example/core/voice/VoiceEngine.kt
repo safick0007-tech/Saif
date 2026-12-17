@@ -666,8 +666,8 @@ class VoiceEngine(
                                     silentFramesAfterSpeech = 0
                                     _audioLevel.value = (rms * 6.4f).coerceIn(0.15f, 1f)
                                 }
-                                // Commit crisply ~400ms (5 frames) after user finishes speaking, or 11.2s cap
-                                if (silentFramesAfterSpeech >= 5 || speechFrames >= 140) {
+                                // Commit crisply ~320ms (4 frames) after user finishes speaking, or 11.2s cap
+                                if (silentFramesAfterSpeech >= 4 || speechFrames >= 140) {
                                     capturedPcm = outStream.toByteArray()
                                     break
                                 }
@@ -1277,7 +1277,11 @@ class VoiceEngine(
             "Output ONLY the spoken words with no quotes, no markdown, and no explanation. " +
             "If the audio contains only silence, breathing, wind, music, TV background, or unintelligible noise, output exactly: EMPTY"
 
-        val models = listOf("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash")
+        val models = if (isSlowNetwork) {
+            listOf("gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash")
+        } else {
+            listOf("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash")
+        }
         var lastErrorReason = "No Gemini STT response"
 
         for (apiKey in candidateKeys) {
@@ -1397,7 +1401,7 @@ class VoiceEngine(
         val enhancedPcm16k = enhanceVoicePcm16ForClarity(pcm16Bytes)
         if (enhancedPcm16k.isEmpty()) return ByteArray(0) to "audio/wav"
 
-        val targetBitrate = if (isSlowNetwork) 16_000 else 24_000
+        val targetBitrate = if (isSlowNetwork) 12_000 else 24_000
         val aacBytes = encodePcm16kToAacAdts(enhancedPcm16k, bitRateBps = targetBitrate)
         if (aacBytes != null && aacBytes.size >= 120) {
             return aacBytes to "audio/aac"
@@ -1410,9 +1414,9 @@ class VoiceEngine(
     }
 
     /**
-     * Studio vocal clarity pre-processor:
-     * - Continuous speech-presence pre-emphasis (y[n] = x[n] - 0.36*x[n-1]) sharpens Bengali & English consonants.
-     * - Smooth auto-leveling gain (up to 4.6x for soft/distant voices) + soft-knee limiter prevents clipping.
+     * Studio High-Frequency vocal clarity pre-processor + 8.5x Whisper-Boost:
+     * - Continuous speech-presence pre-emphasis (y[n] = x[n] - 0.42*x[n-1]) sharpens Bengali & English consonants.
+     * - Smooth auto-leveling gain (up to 8.5x for soft/whispered voices) + soft-knee limiter prevents clipping.
      */
     private fun enhanceVoicePcm16ForClarity(pcm16Bytes: ByteArray): ByteArray {
         val sampleCount = pcm16Bytes.size / 2
@@ -1427,7 +1431,7 @@ class VoiceEngine(
             val lo = pcm16Bytes[i * 2].toInt() and 0xFF
             val hi = pcm16Bytes[i * 2 + 1].toInt()
             val x = ((hi shl 8) or lo).toShort() / 32768f
-            val pre = x - 0.36f * prevX
+            val pre = x - 0.42f * prevX
             prevX = x
             floats[i] = pre
             sumSq += (pre * pre).toDouble()
@@ -1436,11 +1440,11 @@ class VoiceEngine(
             i++
         }
         val rms = sqrt(sumSq / sampleCount).toFloat()
-        if (peak < 0.004f) return ByteArray(0)
+        if (peak < 0.0007f) return ByteArray(0)
 
-        val rmsGain = if (rms > 0.005f) 0.22f / rms else 1f
-        val peakCapGain = if (peak > 0.01f) 0.92f / peak else 1f
-        val gain = minOf(rmsGain, peakCapGain * 1.35f).coerceIn(1.0f, 4.6f)
+        val rmsGain = if (rms > 0.0012f) 0.24f / rms else 1f
+        val peakCapGain = if (peak > 0.0025f) 0.92f / peak else 1f
+        val gain = minOf(rmsGain, peakCapGain * 1.45f).coerceIn(1.0f, 8.5f)
 
         val out = ByteArray(sampleCount * 2)
         var j = 0
@@ -1782,9 +1786,9 @@ class VoiceEngine(
         val downKbps = caps.linkDownstreamBandwidthKbps
         val isWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
         val isSlow = if (isWifi) {
-            (upKbps in 1..2_500) || (downKbps in 1..3_000)
+            (upKbps in 1..4_000) || (downKbps in 1..6_000)
         } else {
-            upKbps <= 0 || upKbps < 5_000 || (downKbps in 1..5_000)
+            upKbps <= 0 || upKbps < 8_000 || (downKbps in 1..10_000)
         }
         return false to isSlow
     }

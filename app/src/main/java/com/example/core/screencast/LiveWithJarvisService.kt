@@ -21,6 +21,8 @@ import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -39,8 +41,10 @@ import com.example.core.ai.GeminiKeyRotator
 import com.example.core.livesoul.DirectGeminiLiveSession
 import com.example.core.livesoul.LiveTransportEvent
 import com.example.core.livesoul.LiveWebSocketException
+import com.example.core.voice.GeminiSttResult
 import com.example.core.voice.JarvisWakeWordService
 import com.example.core.voice.OwnerVoiceprintEngine
+import com.example.core.voice.VoiceSttAudioCodec
 import com.example.data.AssistantSettings
 import com.example.data.JarvisPreferences
 import com.example.data.PermanentKeyStore
@@ -56,8 +60,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import okhttp3.OkHttpClient
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
@@ -191,11 +198,30 @@ class LiveWithJarvisService : Service() {
 
     private val isReconnecting = AtomicBoolean(false)
 
+    @Volatile
+    private var observedCongestionSlowLink: Boolean = false
+
+    @Volatile
+    private var isSlowTurnBridging: Boolean = false
+
+    @Volatile
+    private var cachedMergedGeminiKeys: String = ""
+
+    private val slowNetSttHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(18, TimeUnit.SECONDS)
+            .writeTimeout(14, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
+
     private var sessionJob: Job? = null
     private var micJob: Job? = null
     private var receiveJob: Job? = null
     private var playbackJob: Job? = null
     private var screenShareJob: Job? = null
+    private var slowTurnBridgeJob: Job? = null
 
     private val userTranscriptBuffer = StringBuilder()
     private val jarvisTranscriptBuffer = StringBuilder()
@@ -259,10 +285,16 @@ class LiveWithJarvisService : Service() {
                     val session = activeSession
                     if (session != null) {
                         serviceScope.launch {
+                            val slowNet = isLowBandwidthNetwork()
                             if (JarvisAccessibilityBridge.state.value.isOperational) {
-                                val (freshJpeg, _, _) = JarvisAccessibilityBridge.captureLiveScreenJpeg(maxDimPx = 640)
+                                val (freshJpeg, _, _) = JarvisAccessibilityBridge.captureLiveScreenJpeg(
+                                    maxDimPx = if (slowNet) 448 else 640
+                                )
                                 if (freshJpeg != null && freshJpeg.isNotEmpty()) {
-                                    session.sendImageFrameJpeg(freshJpeg)
+                                    session.sendImageFrameJpeg(
+                                        freshJpeg,
+                                        maxQueueBytes = if (slowNet) 8_000L else 115_000L
+                                    )
                                 }
                             }
                             session.sendTextTurn(
@@ -378,6 +410,11 @@ class LiveWithJarvisService : Service() {
                 JarvisWakeWordService.releaseMicrophoneSync(applicationContext)
                 delay(140L)
 
+                observedCongestionSlowLink = false
+                isSlowTurnBridging = false
+                slowTurnBridgeJob?.cancel()
+                slowTurnBridgeJob = null
+
                 val prefsSettings = runCatching {
                     JarvisPreferences(applicationContext).settingsFlow.first()
                 }.getOrElse { AssistantSettings() }
@@ -388,6 +425,7 @@ class LiveWithJarvisService : Service() {
                         PermanentKeyStore.getGeminiApiKey(applicationContext).trim()
                     ).filter { it.isNotBlank() }.joinToString(",")
                 )
+                cachedMergedGeminiKeys = mergedGeminiKeys
 
                 val keys = GeminiKeyRotator.acquireAllKeysPrioritized(
                     rawKeys = mergedGeminiKeys,
@@ -415,22 +453,32 @@ class LiveWithJarvisService : Service() {
 
                 val pChan = Channel<ByteArray>(Channel.UNLIMITED)
                 playbackChannel = pChan
+                val slowNetAtStart = isLowBandwidthNetwork()
 
                 AiMasterAssistantBridge.updateState {
                     it.copy(
                         isLiveActive = true,
                         isConnecting = false,
                         isListening = true,
-                        liveStatusText = "🎙️ মাইক ও স্ক্রিন শেয়ারিং লাইভ"
+                        liveStatusText = if (slowNetAtStart) {
+                            "⚡ 2G/3G হাই-ফ্রিকোয়েন্সি মোড লাইভ"
+                        } else {
+                            "🎙️ মাইক ও স্ক্রিন শেয়ারিং লাইভ"
+                        }
                     )
                 }
                 refreshNotification()
 
-                // Capture & push an immediate sharp 768px first screenshot BEFORE greeting
+                // Capture & push an immediate sharp screenshot BEFORE greeting (448px on 2G/3G for zero lag)
                 if (isScreenSharing.get() && JarvisAccessibilityBridge.state.value.isOperational) {
-                    val (initialJpeg, _, _) = JarvisAccessibilityBridge.captureLiveScreenJpeg(maxDimPx = 768)
+                    val (initialJpeg, _, _) = JarvisAccessibilityBridge.captureLiveScreenJpeg(
+                        maxDimPx = if (slowNetAtStart) 448 else 768
+                    )
                     if (initialJpeg != null && initialJpeg.isNotEmpty()) {
-                        session.sendImageFrameJpeg(initialJpeg)
+                        session.sendImageFrameJpeg(
+                            initialJpeg,
+                            maxQueueBytes = if (slowNetAtStart) 8_000L else 115_000L
+                        )
                     }
                 }
 
@@ -466,6 +514,10 @@ class LiveWithJarvisService : Service() {
                 micJob?.cancel()
                 screenShareJob?.cancel()
                 playbackJob?.cancel()
+                slowTurnBridgeJob?.cancel()
+                slowTurnBridgeJob = null
+                isSlowTurnBridging = false
+                observedCongestionSlowLink = false
                 runCatching { playbackChannel?.close() }
                 playbackChannel = null
                 runCatching { activeSession?.close() }
@@ -487,6 +539,7 @@ class LiveWithJarvisService : Service() {
                         PermanentKeyStore.getGeminiApiKey(applicationContext).trim()
                     ).filter { it.isNotBlank() }.joinToString(",")
                 )
+                cachedMergedGeminiKeys = mergedGeminiKeys
                 val keys = GeminiKeyRotator.acquireAllKeysPrioritized(
                     rawKeys = mergedGeminiKeys,
                     includeBuildFallback = true,
@@ -509,11 +562,17 @@ class LiveWithJarvisService : Service() {
                 activeSession = reconnected
                 val pChan = Channel<ByteArray>(Channel.UNLIMITED)
                 playbackChannel = pChan
+                val slowNetNow = isLowBandwidthNetwork()
 
                 if (isScreenSharing.get() && JarvisAccessibilityBridge.state.value.isOperational) {
-                    val (freshJpeg, _, _) = JarvisAccessibilityBridge.captureLiveScreenJpeg(maxDimPx = 768)
+                    val (freshJpeg, _, _) = JarvisAccessibilityBridge.captureLiveScreenJpeg(
+                        maxDimPx = if (slowNetNow) 448 else 768
+                    )
                     if (freshJpeg != null && freshJpeg.isNotEmpty()) {
-                        reconnected.sendImageFrameJpeg(freshJpeg)
+                        reconnected.sendImageFrameJpeg(
+                            freshJpeg,
+                            maxQueueBytes = if (slowNetNow) 8_000L else 115_000L
+                        )
                     }
                 }
 
@@ -564,6 +623,7 @@ class LiveWithJarvisService : Service() {
             "models/gemini-2.5-flash-native-audio-preview-09-2025"
         )
 
+        val lowBandwidth = isLowBandwidthNetwork()
         for (model in models) {
             for (apiKey in keys) {
                 val configs = listOf(
@@ -585,7 +645,7 @@ class LiveWithJarvisService : Service() {
                             includeGoogleSearch = useSearch,
                             customFunctionDeclarations = toolDecls,
                             disableThinkingBudget = zeroThink,
-                            isLowBandwidth = false
+                            isLowBandwidth = lowBandwidth
                         )
                     }
                     if (attempt.isSuccess) {
@@ -610,6 +670,21 @@ class LiveWithJarvisService : Service() {
             }
         }
         return null
+    }
+
+    private fun isLowBandwidthNetwork(): Boolean {
+        if (observedCongestionSlowLink) return true
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        val net = cm.activeNetwork ?: return true
+        val caps = cm.getNetworkCapabilities(net) ?: return true
+        val upKbps = caps.linkUpstreamBandwidthKbps
+        val downKbps = caps.linkDownstreamBandwidthKbps
+        val isWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        return if (isWifi) {
+            (upKbps in 1..4_000) || (downKbps in 1..6_000)
+        } else {
+            upKbps <= 0 || upKbps < 8_000 || (downKbps in 1..10_000)
+        }
     }
 
     private fun buildLiveSystemPrompt(): String = """
@@ -721,9 +796,10 @@ MIND-INTENT ENGINE & SELF-CORRECTION (মনের ভাষা ও অসম্
     }
 
     /**
-     * Gemini-Grade Speech Clarifier DSP:
+     * Gemini-Grade High-Frequency Speech Clarifier DSP:
      * 1) Gentle ~72Hz wind/rumble high-pass (keeps rich male & female vocal warmth 100% intact).
-     * 2) Vocal consonant presence boost (~+2.2dB above 1.8kHz) so soft Bengali whispers & consonants lock clearly.
+     * 2) High-Frequency Vocal Consonant Presence Boost (+3.4dB above 1.6kHz) so whispers & Bengali/English
+     *    consonants lock clearly even on 2G/3G networks.
      */
     private fun clarifyAndMeasureVoice(pcmBytes: ByteArray): Float {
         val alphaHp = 0.972f // ~72Hz high-pass @ 16kHz
@@ -740,8 +816,8 @@ MIND-INTENT ENGINE & SELF-CORRECTION (মনের ভাষা ও অসম্
             val hp = alphaHp * (prevY + x - prevX)
             prevX = x
             prevY = hp
-            // Subtle high-frequency consonant clarity lift so soft words remain intelligible
-            val clarified = hp + 0.22f * (hp - prevClean)
+            // High-frequency consonant clarity lift so soft words & consonants cut cleanly across 2G/3G
+            val clarified = hp + 0.38f * (hp - prevClean)
             prevClean = hp
 
             val clamped = clarified.toInt().coerceIn(-32767, 32767)
@@ -804,6 +880,7 @@ MIND-INTENT ENGINE & SELF-CORRECTION (মনের ভাষা ও অসম্
         // 8 frames = 400ms local pre-roll ring buffer so whisper onsets are 100% preserved WITHOUT spamming WebSocket with idle noise!
         val preRollQueue = ArrayDeque<ByteArray>(8)
         val voiceCheckChunks = ArrayDeque<ByteArray>(6)
+        val slowTurnPcmBuffer = ByteArrayOutputStream(32_000)
         var zeroFramesCount = 0
         var sustainedBargeInFrames = 0
         var consecutiveSpeechOnsetFrames = 0
@@ -815,6 +892,89 @@ MIND-INTENT ENGINE & SELF-CORRECTION (মনের ভাষা ও অসম্
         var reNudgedThisTurn = false
         var externalMediaPlaying = false
         var lastMediaProbeAtMs = 0L
+        var lowBandwidthMode = isLowBandwidthNetwork()
+        var turnLowBandwidthMode = lowBandwidthMode
+        var turnUsingAacBridge = false
+        var lastTurnUsedAacTextBridge = false
+        var lastNetProbeAtMs = 0L
+
+        fun commitSlowTurnAudioBridge(capturedPcm: ByteArray, nowMs: Long) {
+            if (capturedPcm.size < 4_800) {
+                awaitingReplySinceMs.set(0L)
+                AiMasterAssistantBridge.updateState { cur ->
+                    cur.copy(
+                        isListening = true,
+                        voiceLevel = 0.04f,
+                        liveStatusText = "⚡ 2G/3G হাই-ফ্রিকোয়েন্সি মোড লাইভ"
+                    )
+                }
+                return
+            }
+            isSlowTurnBridging = true
+            awaitingReplySinceMs.set(nowMs)
+            reNudgedThisTurn = false
+            AiMasterAssistantBridge.updateState {
+                it.copy(
+                    isListening = true,
+                    voiceLevel = 0.05f,
+                    liveStatusText = "⚡ 2G/3G দ্রুত উত্তর আসছে..."
+                )
+            }
+            val rawKeys = cachedMergedGeminiKeys.ifBlank { PermanentKeyStore.getGeminiApiKey(applicationContext).trim() }
+            val prompt = "Transcribe the user's exact spoken voice command verbatim in Bengali (বাংলা), English, or Banglish plain text. No quotes, no markdown. If only silence or background noise, output: EMPTY"
+            slowTurnBridgeJob?.cancel()
+            slowTurnBridgeJob = serviceScope.launch(Dispatchers.IO) {
+                try {
+                    val res = VoiceSttAudioCodec.transcribePcmWithGemini(
+                        httpClient = slowNetSttHttpClient,
+                        pcm16Bytes = capturedPcm,
+                        rawGeminiKeys = rawKeys,
+                        prompt = prompt,
+                        isSlowNetwork = true
+                    )
+                    if (!isSessionRunning.get() || activeSession !== session) return@launch
+                    when (res) {
+                        is GeminiSttResult.Transcript -> {
+                            Log.i(LIVE_TAG, "Live with JARVIS 2G/3G AAC Turbo heard: ${res.text}")
+                            AiMasterAssistantBridge.updateState { cur ->
+                                cur.copy(
+                                    lastUserSpeech = res.text,
+                                    liveStatusText = "⚡ উত্তর আসছে..."
+                                )
+                            }
+                            if (isVoiceStopPhrase(res.text)) {
+                                shutdownAndStopSelf("ভয়েস কমান্ড 'Stop' — লাইভ বন্ধ করা হয়েছে")
+                                return@launch
+                            }
+                            session.sendTextTurn(res.text)
+                        }
+                        is GeminiSttResult.SilenceOrNoise -> {
+                            awaitingReplySinceMs.set(0L)
+                            AiMasterAssistantBridge.updateState { cur ->
+                                cur.copy(
+                                    liveStatusText = when {
+                                        cur.isMicMuted -> "🔇 মাইক মিউট আছে"
+                                        else -> "⚡ 2G/3G হাই-ফ্রিকোয়েন্সি মোড লাইভ"
+                                    }
+                                )
+                            }
+                        }
+                        is GeminiSttResult.ApiUnavailable -> {
+                            Log.w(LIVE_TAG, "2G/3G AAC Turbo unavailable (${res.reason}) — rescuing via Live PCM")
+                            val enhancedRescue = VoiceSttAudioCodec.enhanceVoicePcm16ForClarity(capturedPcm)
+                            val payload = if (enhancedRescue.isNotEmpty()) enhancedRescue else capturedPcm
+                            runCatching {
+                                session.sendAudioPcm(payload, INPUT_SAMPLE_RATE)
+                                session.sendAudioPcm(silentTailFrame, INPUT_SAMPLE_RATE)
+                                session.sendAudioStreamEnd()
+                            }
+                        }
+                    }
+                } finally {
+                    isSlowTurnBridging = false
+                }
+            }
+        }
 
         while (isSessionRunning.get() && serviceScope.isActive) {
             if (isMicMuted.get()) {
@@ -823,6 +983,8 @@ MIND-INTENT ENGINE & SELF-CORRECTION (মনের ভাষা ও অসম্
                 speakerEchoBaseline = 0f
                 if (userSpeakingTurnActive) {
                     userSpeakingTurnActive = false
+                    turnUsingAacBridge = false
+                    slowTurnPcmBuffer.reset()
                     isUserSpeakingNow.set(false)
                     runCatching { session.sendAudioStreamEnd() }
                 }
@@ -882,6 +1044,17 @@ MIND-INTENT ENGINE & SELF-CORRECTION (মনের ভাষা ও অসম্
             val rawRms = clarifyAndMeasureVoice(chunk)
 
             val nowMs = System.currentTimeMillis()
+            if (nowMs - lastNetProbeAtMs >= 650L) {
+                lastNetProbeAtMs = nowMs
+                val queuedBytes = session.queueSizeBytes()
+                if (queuedBytes > 10_000L && !observedCongestionSlowLink) {
+                    observedCongestionSlowLink = true
+                    Log.i(LIVE_TAG, "Congested uplink detected ($queuedBytes B queued) — engaging 2G/3G AAC Turbo!")
+                }
+                if (!userSpeakingTurnActive) {
+                    lowBandwidthMode = isLowBandwidthNetwork()
+                }
+            }
             if (nowMs - lastMediaProbeAtMs >= 400L) {
                 lastMediaProbeAtMs = nowMs
                 externalMediaPlaying = OwnerVoiceprintEngine.isExternalMediaPlayingOnPhoneSpeaker(
@@ -894,6 +1067,8 @@ MIND-INTENT ENGINE & SELF-CORRECTION (মনের ভাষা ও অসম্
             // Dynamically adapts to speaker leak volume so JARVIS NEVER interrupts himself mid-sentence!
             if (isJarvisPlayingAudio.get()) {
                 userSpeakingTurnActive = false
+                turnUsingAacBridge = false
+                slowTurnPcmBuffer.reset()
                 isUserSpeakingNow.set(false)
                 consecutiveSpeechOnsetFrames = 0
                 preRollQueue.clear()
@@ -926,12 +1101,20 @@ MIND-INTENT ENGINE & SELF-CORRECTION (মনের ভাষা ও অসম্
                             isModelTurnActive.set(false)
                             flushPlaybackImmediately()
                             userSpeakingTurnActive = true
+                            turnLowBandwidthMode = lowBandwidthMode
+                            val hasKeys = GeminiKeyRotator.hasAnyConfiguredKeys(cachedMergedGeminiKeys)
+                            turnUsingAacBridge = turnLowBandwidthMode && hasKeys
+                            slowTurnPcmBuffer.reset()
                             turnStartedAtMs = nowMs
                             isUserSpeakingNow.set(true)
                             lastSpeechAtMs = nowMs
                             reNudgedThisTurn = false
                             val boosted = applySoftVoiceGain(chunk, rawRms, adaptiveNoiseFloor, isSpeechFrame = true)
-                            runCatching { session.sendAudioPcm(boosted, INPUT_SAMPLE_RATE) }
+                            if (turnUsingAacBridge) {
+                                slowTurnPcmBuffer.write(boosted)
+                            } else {
+                                runCatching { session.sendAudioPcm(boosted, INPUT_SAMPLE_RATE) }
+                            }
                         }
                     } else {
                         sustainedBargeInFrames = 0
@@ -1028,23 +1211,41 @@ MIND-INTENT ENGINE & SELF-CORRECTION (মনের ভাষা ও অসম্
                     suppressedModelTurnUntilNewInput.set(false)
                     awaitingReplySinceMs.set(0L)
                     reNudgedThisTurn = false
+                    turnLowBandwidthMode = lowBandwidthMode
+                    val hasKeys = GeminiKeyRotator.hasAnyConfiguredKeys(cachedMergedGeminiKeys)
+                    turnUsingAacBridge = turnLowBandwidthMode && hasKeys
+                    slowTurnPcmBuffer.reset()
                     while (preRollQueue.isNotEmpty()) {
                         val pre = preRollQueue.removeFirst()
-                        runCatching { session.sendAudioPcm(pre, INPUT_SAMPLE_RATE) }
+                        if (turnUsingAacBridge) {
+                            slowTurnPcmBuffer.write(pre)
+                        } else {
+                            runCatching { session.sendAudioPcm(pre, INPUT_SAMPLE_RATE) }
+                        }
                     }
                 }
 
-                // Safety cap so continuous audio never locks a single turn indefinitely
-                if (nowMs - turnStartedAtMs >= 14_000L) {
+                // Safety cap so continuous audio never locks a single turn indefinitely (9.5s on 2G/3G bridge, 14s on fast WS)
+                val maxTurnDurationMs = if (turnUsingAacBridge) 9_500L else 14_000L
+                if (nowMs - turnStartedAtMs >= maxTurnDurationMs || (turnUsingAacBridge && slowTurnPcmBuffer.size() >= 288_000)) {
                     userSpeakingTurnActive = false
                     consecutiveSpeechOnsetFrames = 0
                     isUserSpeakingNow.set(false)
                     preRollQueue.clear()
-                    runCatching {
-                        session.sendAudioPcm(silentTailFrame, INPUT_SAMPLE_RATE)
-                        session.sendAudioStreamEnd()
+                    if (turnUsingAacBridge) {
+                        turnUsingAacBridge = false
+                        lastTurnUsedAacTextBridge = true
+                        val capturedPcm = slowTurnPcmBuffer.toByteArray()
+                        slowTurnPcmBuffer.reset()
+                        commitSlowTurnAudioBridge(capturedPcm, nowMs)
+                    } else {
+                        lastTurnUsedAacTextBridge = false
+                        runCatching {
+                            session.sendAudioPcm(silentTailFrame, INPUT_SAMPLE_RATE)
+                            session.sendAudioStreamEnd()
+                        }
+                        awaitingReplySinceMs.set(nowMs)
                     }
-                    awaitingReplySinceMs.set(nowMs)
                     adaptiveNoiseFloor = (adaptiveNoiseFloor * 0.75f + rawRms * 0.25f).coerceIn(0.0018f, 0.040f)
                     continue
                 }
@@ -1055,10 +1256,14 @@ MIND-INTENT ENGINE & SELF-CORRECTION (মনের ভাষা ও অসম্
                     it.copy(isListening = true, voiceLevel = level)
                 }
                 val enhanced = applySoftVoiceGain(chunk, rawRms, adaptiveNoiseFloor, isSpeechFrame = true)
-                runCatching {
-                    session.sendAudioPcm(enhanced, INPUT_SAMPLE_RATE)
-                }.onFailure { t ->
-                    Log.w(LIVE_TAG, "Mic send failed: ${t.message}")
+                if (turnUsingAacBridge) {
+                    slowTurnPcmBuffer.write(enhanced)
+                } else {
+                    runCatching {
+                        session.sendAudioPcm(enhanced, INPUT_SAMPLE_RATE)
+                    }.onFailure { t ->
+                        Log.w(LIVE_TAG, "Mic send failed: ${t.message}")
+                    }
                 }
             } else {
                 // Track ambient floor only when quiet (never pollute floor during onset spikes)
@@ -1070,10 +1275,15 @@ MIND-INTENT ENGINE & SELF-CORRECTION (মনের ভাষা ও অসম্
 
                 if (userSpeakingTurnActive) {
                     val silentForMs = nowMs - lastSpeechAtMs
-                    // Hold 580ms natural breathing pause so multi-word Bengali commands never split mid-sentence
-                    if (silentForMs < 580L) {
+                    // Snappy end-of-speech window (440ms on 2G/3G Turbo, 520ms on normal) so reply starts immediately
+                    val endSilenceMs = if (turnLowBandwidthMode) 440L else 520L
+                    if (silentForMs < endSilenceMs) {
                         val enhancedPause = applySoftVoiceGain(chunk, rawRms, adaptiveNoiseFloor, isSpeechFrame = false)
-                        runCatching { session.sendAudioPcm(enhancedPause, INPUT_SAMPLE_RATE) }
+                        if (turnUsingAacBridge) {
+                            slowTurnPcmBuffer.write(enhancedPause)
+                        } else {
+                            runCatching { session.sendAudioPcm(enhancedPause, INPUT_SAMPLE_RATE) }
+                        }
                         AiMasterAssistantBridge.updateState {
                             it.copy(isListening = true, voiceLevel = (visualSpeechLevel * 0.85f).coerceIn(0.10f, 0.5f))
                         }
@@ -1082,18 +1292,27 @@ MIND-INTENT ENGINE & SELF-CORRECTION (মনের ভাষা ও অসম্
                         consecutiveSpeechOnsetFrames = 0
                         isUserSpeakingNow.set(false)
                         preRollQueue.clear()
-                        runCatching {
-                            session.sendAudioPcm(silentTailFrame, INPUT_SAMPLE_RATE)
-                            session.sendAudioStreamEnd()
-                        }
-                        awaitingReplySinceMs.set(nowMs)
-                        reNudgedThisTurn = false
-                        AiMasterAssistantBridge.updateState {
-                            it.copy(
-                                isListening = true,
-                                voiceLevel = 0.05f,
-                                liveStatusText = "⚡ দ্রুত উত্তর আসছে..."
-                            )
+                        if (turnUsingAacBridge) {
+                            turnUsingAacBridge = false
+                            lastTurnUsedAacTextBridge = true
+                            val capturedPcm = slowTurnPcmBuffer.toByteArray()
+                            slowTurnPcmBuffer.reset()
+                            commitSlowTurnAudioBridge(capturedPcm, nowMs)
+                        } else {
+                            lastTurnUsedAacTextBridge = false
+                            runCatching {
+                                session.sendAudioPcm(silentTailFrame, INPUT_SAMPLE_RATE)
+                                session.sendAudioStreamEnd()
+                            }
+                            awaitingReplySinceMs.set(nowMs)
+                            reNudgedThisTurn = false
+                            AiMasterAssistantBridge.updateState {
+                                it.copy(
+                                    isListening = true,
+                                    voiceLevel = 0.05f,
+                                    liveStatusText = "⚡ দ্রুত উত্তর আসছে..."
+                                )
+                            }
                         }
                     }
                 } else {
@@ -1109,10 +1328,12 @@ MIND-INTENT ENGINE & SELF-CORRECTION (মনের ভাষা ও অসম্
                     )
 
                     val waitStart = awaitingReplySinceMs.get()
-                    if (waitStart > 0L && !isModelTurnActive.get() && (nowMs - waitStart) >= 2_200L && !reNudgedThisTurn) {
+                    if (waitStart > 0L && !isModelTurnActive.get() && !lastTurnUsedAacTextBridge &&
+                        (nowMs - waitStart) >= 1_400L && !reNudgedThisTurn
+                    ) {
                         reNudgedThisTurn = true
                         runCatching { session.sendAudioStreamEnd() }
-                    } else if (waitStart > 0L && (nowMs - waitStart) >= 6_000L) {
+                    } else if (waitStart > 0L && (nowMs - waitStart) >= (if (lowBandwidthMode) 12_000L else 6_000L)) {
                         awaitingReplySinceMs.set(0L)
                         reNudgedThisTurn = false
                     }
@@ -1160,6 +1381,7 @@ MIND-INTENT ENGINE & SELF-CORRECTION (মনের ভাষা ও অসম্
                     is LiveTransportEvent.ServerTurn -> {
                         if (evt.pcmAudioChunks.isNotEmpty() || !evt.outputTranscript.isNullOrBlank()) {
                             awaitingReplySinceMs.set(0L)
+                            isSlowTurnBridging = false
                             isModelTurnActive.set(true)
                         }
                         if (evt.interrupted) {
@@ -1192,6 +1414,7 @@ MIND-INTENT ENGINE & SELF-CORRECTION (মনের ভাষা ও অসম্
 
                         if (evt.turnComplete) {
                             isModelTurnActive.set(false)
+                            isSlowTurnBridging = false
                             suppressedModelTurnUntilNewInput.set(false)
                             awaitingReplySinceMs.set(0L)
                             val uText = userTranscriptBuffer.toString().trim()
@@ -1212,6 +1435,7 @@ MIND-INTENT ENGINE & SELF-CORRECTION (মনের ভাষা ও অসম্
                                 cur.copy(
                                     liveStatusText = when {
                                         cur.isMicMuted -> "🔇 মাইক মিউট আছে"
+                                        isLowBandwidthNetwork() -> "⚡ 2G/3G হাই-ফ্রিকোয়েন্সি মোড লাইভ"
                                         cur.isScreenSharing -> "🎙️ মাইক ও স্ক্রিন শেয়ারিং লাইভ"
                                         else -> "🎙️ মাইক লাইভ (স্ক্রিন শেয়ার বন্ধ)"
                                     }
@@ -1222,6 +1446,7 @@ MIND-INTENT ENGINE & SELF-CORRECTION (মনের ভাষা ও অসম্
 
                     is LiveTransportEvent.ToolCall -> {
                         awaitingReplySinceMs.set(0L)
+                        isSlowTurnBridging = false
                         isModelTurnActive.set(true)
                         suppressedModelTurnUntilNewInput.set(false)
                         val batchResponses = mutableListOf<Triple<String, String, JSONObject>>()
@@ -1242,13 +1467,19 @@ MIND-INTENT ENGINE & SELF-CORRECTION (মনের ভাষা ও অসম্
                             return
                         }
                         if (needPostActionFrame && isScreenSharing.get() && JarvisAccessibilityBridge.state.value.isOperational) {
-                            // Fire-and-forget sharp 768px screenshot so tool response processing & voice reply NEVER stall
+                            // Fire-and-forget screenshot (448px on 2G/3G) so voice reply NEVER stalls
                             serviceScope.launch {
                                 delay(220L)
                                 if (isSessionRunning.get() && isScreenSharing.get()) {
-                                    val (freshJpeg, _, _) = JarvisAccessibilityBridge.captureLiveScreenJpeg(maxDimPx = 768)
+                                    val slowNet = isLowBandwidthNetwork()
+                                    val (freshJpeg, _, _) = JarvisAccessibilityBridge.captureLiveScreenJpeg(
+                                        maxDimPx = if (slowNet) 448 else 768
+                                    )
                                     if (freshJpeg != null && freshJpeg.isNotEmpty()) {
-                                        session.sendImageFrameJpeg(freshJpeg)
+                                        session.sendImageFrameJpeg(
+                                            freshJpeg,
+                                            maxQueueBytes = if (slowNet) 8_000L else 115_000L
+                                        )
                                     }
                                 }
                             }
@@ -1390,9 +1621,9 @@ MIND-INTENT ENGINE & SELF-CORRECTION (মনের ভাষা ও অসম্
                 delay(400L)
                 continue
             }
-            // Yield screen-frame bandwidth while user is talking or expecting an immediate 1s answer
-            if (isUserSpeakingNow.get() || awaitingReplySinceMs.get() > 0L) {
-                delay(160L)
+            // Yield screen-frame bandwidth while user is talking, slow-net AAC bridging, or awaiting an instant reply
+            if (isUserSpeakingNow.get() || isSlowTurnBridging || isModelTurnActive.get() || awaitingReplySinceMs.get() > 0L) {
+                delay(180L)
                 continue
             }
 
@@ -1426,14 +1657,19 @@ MIND-INTENT ENGINE & SELF-CORRECTION (মনের ভাষা ও অসম্
                 refreshNotification()
             }
 
+            val slowNet = isLowBandwidthNetwork()
             if (a11yState.isOperational) {
-                val (jpeg, _, _) = JarvisAccessibilityBridge.captureLiveScreenJpeg(maxDimPx = 768)
+                val (jpeg, _, _) = JarvisAccessibilityBridge.captureLiveScreenJpeg(
+                    maxDimPx = if (slowNet) 448 else 768
+                )
                 if (jpeg != null && jpeg.isNotEmpty()) {
                     val fp = computeQuickFingerprint(jpeg)
                     val now = System.currentTimeMillis()
                     val changed = fp != lastFingerprint
-                    if (changed || (now - lastSentAtMs >= 5_500L)) {
-                        if (session.sendImageFrameJpeg(jpeg)) {
+                    val maxQueue = if (slowNet) 8_000L else 115_000L
+                    val minKeepaliveMs = if (slowNet) 6_500L else 5_500L
+                    if (changed || (now - lastSentAtMs >= minKeepaliveMs)) {
+                        if (session.sendImageFrameJpeg(jpeg, maxQueueBytes = maxQueue)) {
                             lastFingerprint = fp
                             lastSentAtMs = now
                             AiMasterAssistantBridge.updateState {
@@ -1477,6 +1713,7 @@ MIND-INTENT ENGINE & SELF-CORRECTION (মনের ভাষা ও অসম্
                             if (stableDeltaCount >= thresholdTicks &&
                                 !isJarvisPlayingAudio.get() &&
                                 !isModelTurnActive.get() &&
+                                !isSlowTurnBridging &&
                                 !isUserSpeakingNow.get() &&
                                 awaitingReplySinceMs.get() == 0L
                             ) {
@@ -1485,7 +1722,7 @@ MIND-INTENT ENGINE & SELF-CORRECTION (মনের ভাষা ও অসম্
                                 proactiveSawGeneratingState = false
                                 proactiveWatchUntilMs = 0L
                                 stableDeltaCount = 0
-                                session.sendImageFrameJpeg(jpeg)
+                                session.sendImageFrameJpeg(jpeg, maxQueueBytes = maxQueue)
                                 session.sendTextTurn(
                                     "স্ক্রিনে নতুন তৈরি হওয়া ফটো বা অ্যাপের ফলাফল দেখা যাচ্ছে। স্যারকে না বলতেই স্বয়ংক্রিয়ভাবে এখন স্ক্রিনে যে ছবি, লেখা বা ফলাফল তৈরি হয়েছে তার সম্পূর্ণ ডিটেলস (রঙ, দৃশ্য, লেখা ও কী কী আছে) পরিষ্কার শুদ্ধ বাংলায় বলে শোনাও। আর যদি সাধারণ হোম/ফাঁকা স্ক্রিন হয় তবে সংক্ষেপে চুপ থাকো।"
                                 )
@@ -1500,7 +1737,11 @@ MIND-INTENT ENGINE & SELF-CORRECTION (মনের ভাষা ও অসম্
                 }
             }
 
-            val loopDelay = if (System.currentTimeMillis() <= proactiveWatchUntilMs) 1_100L else 1_600L
+            val loopDelay = when {
+                System.currentTimeMillis() <= proactiveWatchUntilMs -> if (slowNet) 1_600L else 1_100L
+                slowNet -> 2_600L
+                else -> 1_600L
+            }
             delay(loopDelay)
         }
     }
@@ -1783,6 +2024,10 @@ MIND-INTENT ENGINE & SELF-CORRECTION (মনের ভাষা ও অসম্
         receiveJob?.cancel()
         screenShareJob?.cancel()
         playbackJob?.cancel()
+        slowTurnBridgeJob?.cancel()
+        slowTurnBridgeJob = null
+        isSlowTurnBridging = false
+        observedCongestionSlowLink = false
         sessionJob?.cancel()
         runCatching { playbackChannel?.close() }
         playbackChannel = null

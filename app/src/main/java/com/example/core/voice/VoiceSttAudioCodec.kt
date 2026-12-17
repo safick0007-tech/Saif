@@ -67,7 +67,7 @@ internal object VoiceSttAudioCodec {
             val lo = pcm16Bytes[i * 2].toInt() and 0xFF
             val hi = pcm16Bytes[i * 2 + 1].toInt()
             val x = ((hi shl 8) or lo).toShort() / 32768f
-            val pre = x - 0.36f * prevX
+            val pre = x - 0.42f * prevX
             prevX = x
             floats[i] = pre
             sumSq += (pre * pre).toDouble()
@@ -76,11 +76,11 @@ internal object VoiceSttAudioCodec {
             i++
         }
         val rms = sqrt(sumSq / sampleCount).toFloat()
-        if (peak < 0.0012f) return ByteArray(0)
+        if (peak < 0.0007f) return ByteArray(0)
 
-        val rmsGain = if (rms > 0.0018f) 0.24f / rms else 1f
-        val peakCapGain = if (peak > 0.0035f) 0.92f / peak else 1f
-        val gain = minOf(rmsGain, peakCapGain * 1.45f).coerceIn(1.0f, 8.0f)
+        val rmsGain = if (rms > 0.0012f) 0.24f / rms else 1f
+        val peakCapGain = if (peak > 0.0025f) 0.92f / peak else 1f
+        val gain = minOf(rmsGain, peakCapGain * 1.45f).coerceIn(1.0f, 8.5f)
 
         val out = ByteArray(sampleCount * 2)
         var j = 0
@@ -106,7 +106,7 @@ internal object VoiceSttAudioCodec {
         val enhancedPcm16k = enhanceVoicePcm16ForClarity(pcm16Bytes)
         if (enhancedPcm16k.isEmpty()) return ByteArray(0) to "audio/wav"
 
-        val targetBitrate = if (isSlowNetwork) 16_000 else 24_000
+        val targetBitrate = if (isSlowNetwork) 12_000 else 24_000
         val aacBytes = encodePcm16kToAacAdts(enhancedPcm16k, bitRateBps = targetBitrate)
         if (aacBytes != null && aacBytes.size >= 120) {
             return aacBytes to "audio/aac"
@@ -325,7 +325,11 @@ internal object VoiceSttAudioCodec {
         if (audioBytes.size <= 44) return GeminiSttResult.SilenceOrNoise
 
         val audioBase64 = Base64.encodeToString(audioBytes, Base64.NO_WRAP)
-        val models = listOf("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash")
+        val models = if (isSlowNetwork) {
+            listOf("gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash")
+        } else {
+            listOf("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash")
+        }
         var lastErrorReason = "No Gemini STT response"
 
         for (apiKey in candidateKeys) {

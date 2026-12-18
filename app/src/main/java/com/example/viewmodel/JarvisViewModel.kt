@@ -295,6 +295,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     private var hologramJob: Job? = null
     private var holoCanvasJob: Job? = null
     private var holoCanvasIdleJob: Job? = null
+    private var stardustJob: Job? = null
     private var appGuideJob: Job? = null
     private var inAppAgentJob: Job? = null
     private val holoCoroutineExceptionHandler = CoroutineExceptionHandler { _, throwable ->
@@ -333,6 +334,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     private var isAwaitingHoloCanvasVoiceEdit: Boolean = false
     @Volatile
     private var lastLiveSoulHoloTranscript: String = ""
+    @Volatile
+    private var lastLiveSoulStardustTranscript: String = ""
     @Volatile
     private var lastLiveSoulMediaTranscript: String = ""
     @Volatile
@@ -510,9 +513,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 val liveUserText = soul.liveUserTranscript.trim()
                 if (soul.isActive && liveUserText.length >= 4 &&
                     liveUserText != lastLiveSoulHoloTranscript &&
+                    liveUserText != lastLiveSoulStardustTranscript &&
                     liveUserText != lastLiveSoulMediaTranscript
                 ) {
-                    // Debounce streaming partial Live Soul transcripts (~750ms) so Holo-Canvas / Media triggers
+                    // Debounce streaming partial Live Soul transcripts (~750ms) so Stardust / Holo-Canvas / Media triggers
                     // fire cleanly ONCE on the complete sentence instead of cancelling & thrashing frames mid-speech!
                     liveSoulTranscriptJob?.cancel()
                     liveSoulTranscriptJob = viewModelScope.launch {
@@ -520,6 +524,33 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                         if (!liveSoulEngine.state.value.isActive) return@launch
                         val settledText = liveSoulEngine.state.value.liveUserTranscript.trim()
                         if (settledText.length < 4) return@launch
+
+                        if (settledText != lastLiveSoulStardustTranscript) {
+                            val curStardust = _hudState.value.stardustHologram
+                            val curCanvas = _hudState.value.holoCanvas
+                            val stardustCmd = com.example.core.stardust.StardustParticleEngine.detectCommand(
+                                rawPrompt = settledText,
+                                isStardustActive = curStardust.isActive,
+                                isHoloCanvasOpen = curCanvas.isOpen
+                            )
+                            when (stardustCmd) {
+                                is com.example.core.stardust.StardustCommand.Dismiss -> {
+                                    lastLiveSoulStardustTranscript = settledText
+                                    dismissStardustHologram()
+                                    return@launch
+                                }
+                                is com.example.core.stardust.StardustCommand.Project -> {
+                                    lastLiveSoulStardustTranscript = settledText
+                                    triggerStardustHologram(
+                                        subjectPrompt = stardustCmd.subjectPrompt,
+                                        isGlobeHint = stardustCmd.isGlobeHint,
+                                        speakResult = false
+                                    )
+                                    return@launch
+                                }
+                                null -> Unit
+                            }
+                        }
 
                         if (settledText != lastLiveSoulHoloTranscript) {
                             val curCanvas = _hudState.value.holoCanvas
@@ -3171,6 +3202,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     trackGirlfriendSpokenEnglishProgress(cmd.prompt)
                     val activeHolo = _hudState.value.hologramScanner
                     val curCanvas = _hudState.value.holoCanvas
+                    val curStardust = _hudState.value.stardustHologram
+                    val stardustCmd = com.example.core.stardust.StardustParticleEngine.detectCommand(
+                        rawPrompt = cmd.prompt,
+                        isStardustActive = curStardust.isActive,
+                        isHoloCanvasOpen = curCanvas.isOpen
+                    )
                     val holoIntent = com.example.core.holocanvas.HoloCanvasEngine.detectHoloIntent(
                         rawPrompt = cmd.prompt,
                         isCanvasOpen = curCanvas.isOpen,
@@ -3184,6 +3221,18 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
                     if (activeHolo.isActive && activeHolo.bitmap != null && !activeHolo.isScanning) {
                         askHologramFollowUp(cmd.prompt)
+                    } else if (stardustCmd is com.example.core.stardust.StardustCommand.Dismiss) {
+                        dismissStardustHologram()
+                        val msg = "ঠিক আছে স্যার, হলোগ্রাম বন্ধ করে বিন্দুগুলো আবার স্বাভাবিক করে দিলাম।"
+                        _hudState.update { it.copy(spokenCaptionText = msg, captionUpdatedAtMs = System.currentTimeMillis()) }
+                        repository.addMessage(MessageRole.JARVIS, msg, InteractionMode.HUD)
+                        voiceEngine.speak(msg)
+                    } else if (stardustCmd is com.example.core.stardust.StardustCommand.Project) {
+                        triggerStardustHologram(
+                            subjectPrompt = stardustCmd.subjectPrompt,
+                            isGlobeHint = stardustCmd.isGlobeHint,
+                            speakResult = true
+                        )
                     } else if (holoIntent != null) {
                         handleHoloCanvasIntent(holoIntent, speakResult = true)
                     } else if (pilotActive && externalAppOpen && looksLikeInAppActionCommand(cmd.prompt)) {
@@ -5436,6 +5485,25 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         val cleanTrailing = trailingCommand.trim()
         if (cleanTrailing.isNotBlank()) {
             val curCanvas = _hudState.value.holoCanvas
+            val curStardust = _hudState.value.stardustHologram
+            val stardustCmd = com.example.core.stardust.StardustParticleEngine.detectCommand(
+                rawPrompt = cleanTrailing,
+                isStardustActive = curStardust.isActive,
+                isHoloCanvasOpen = curCanvas.isOpen
+            )
+            if (stardustCmd is com.example.core.stardust.StardustCommand.Dismiss) {
+                dismissStardustHologram()
+                return
+            }
+            if (stardustCmd is com.example.core.stardust.StardustCommand.Project) {
+                pauseLiveSoulSilently("Presenting 3D Stardust Hologram")
+                triggerStardustHologram(
+                    subjectPrompt = stardustCmd.subjectPrompt,
+                    isGlobeHint = stardustCmd.isGlobeHint,
+                    speakResult = true
+                )
+                return
+            }
             val detected = com.example.core.holocanvas.HoloCanvasEngine.detectHoloIntent(
                 rawPrompt = cleanTrailing,
                 isCanvasOpen = true,
@@ -5567,6 +5635,212 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
         releaseHoloFramesSafely(oldFrames)
+    }
+
+    // ---- 3D STARDUST PARTICLE HOLOGRAM (DIRECTLY ON ARC REACTOR + FACE STAGE) ----
+
+    fun dismissStardustHologram() {
+        stardustJob?.cancel()
+        stardustJob = null
+        // Preserve existing points briefly so StardustHologramOverlay smoothly scatters them outward
+        _hudState.update {
+            it.copy(
+                stardustHologram = it.stardustHologram.copy(
+                    isActive = false,
+                    isMaterializing = false,
+                    errorMessage = null
+                )
+            )
+        }
+    }
+
+    fun triggerStardustHologram(
+        subjectPrompt: String,
+        isGlobeHint: Boolean = false,
+        speakResult: Boolean = true
+    ) {
+        val cleanPrompt = subjectPrompt.trim()
+        if (cleanPrompt.isBlank()) return
+
+        stardustJob?.cancel()
+        _selectedTab.value = JarvisTab.HUD
+        if (_hudState.value.holoCanvas.isOpen) {
+            closeHoloCanvas()
+        }
+
+        val token = System.currentTimeMillis()
+        val instantModel = com.example.core.stardust.StardustParticleEngine.buildInstantProceduralModel(cleanPrompt)
+        if (instantModel != null) {
+            val (instantPoints, autoSpin, isGlobeSphere) = instantModel
+            _hudState.update {
+                it.copy(
+                    stardustHologram = com.example.core.stardust.StardustHologramState(
+                        isActive = true,
+                        isMaterializing = false,
+                        title = cleanPrompt,
+                        subjectPrompt = cleanPrompt,
+                        autoSpin = autoSpin,
+                        isGlobeSphere = isGlobeSphere,
+                        points = instantPoints,
+                        generationToken = token,
+                        errorMessage = null
+                    ),
+                    activeTaskLabel = "STARDUST // ${cleanPrompt.take(22)}"
+                )
+            }
+        } else {
+            _hudState.update {
+                it.copy(
+                    stardustHologram = com.example.core.stardust.StardustHologramState(
+                        isActive = true,
+                        isMaterializing = true,
+                        title = cleanPrompt,
+                        subjectPrompt = cleanPrompt,
+                        autoSpin = isGlobeHint,
+                        isGlobeSphere = isGlobeHint,
+                        points = emptyList(),
+                        generationToken = token,
+                        errorMessage = null
+                    ),
+                    activeTaskLabel = "STARDUST // সাজানো হচ্ছে..."
+                )
+            }
+        }
+
+        val curSettings = settings.value
+        val geminiKey = com.example.core.ai.FirebaseSafeGuard.resolveDirectGeminiApiKey(
+            curSettings.geminiApiKey.trim().ifBlank { PermanentKeyStore.getGeminiApiKey(appContext) }
+        )
+
+        stardustJob = viewModelScope.launch {
+            try {
+                supervisorScope {
+                    val detailsDeferred = async {
+                        try {
+                            holoCanvasEngine.generateEntityDetails(
+                                subjectPrompt = cleanPrompt,
+                                settings = curSettings,
+                                explicitGeminiKey = geminiKey
+                            )
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Throwable) {
+                            null
+                        }
+                    }
+
+                    val pointsDeferred = if (instantModel == null) {
+                        async {
+                            try {
+                                val enPrompt = holoCanvasEngine.translateVisualPromptToEnglish(
+                                    rawPrompt = cleanPrompt,
+                                    settings = curSettings
+                                )
+                                val bmp = holoCanvasEngine.generateHologramBitmap(
+                                    apiKey = geminiKey,
+                                    englishScenePrompt = enPrompt,
+                                    style = com.example.core.holocanvas.HoloStyle.BLUE_HOLOGRAM,
+                                    maxDim = 384
+                                )
+                                try {
+                                    val pts = com.example.core.stardust.StardustParticleEngine
+                                        .sampleBitmapToStardustPoints(
+                                            bitmap = bmp,
+                                            isGlobeSphere = isGlobeHint
+                                        )
+                                    Result.success(pts)
+                                } finally {
+                                    if (!bmp.isRecycled) bmp.recycle()
+                                }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (t: Throwable) {
+                                Result.failure<List<com.example.core.stardust.StardustPoint>>(t)
+                            }
+                        }
+                    } else {
+                        null
+                    }
+
+                    val details = detailsDeferred.await()
+                    val displayTitle = details?.title?.ifBlank { cleanPrompt } ?: cleanPrompt
+                    if (details != null) {
+                        _hudState.update {
+                            it.copy(
+                                stardustHologram = it.stardustHologram.copy(
+                                    title = displayTitle,
+                                    spokenDetails = details.spokenSummary
+                                ),
+                                spokenCaptionText = details.spokenSummary,
+                                captionUpdatedAtMs = System.currentTimeMillis()
+                            )
+                        }
+                        repository.addMessage(
+                            role = MessageRole.JARVIS,
+                            content = "${details.title}\n${details.spokenSummary}",
+                            mode = InteractionMode.HUD
+                        )
+                        if (speakResult && !liveSoulEngine.state.value.isActive) {
+                            viewModelScope.launch { runCatching { voiceEngine.speak(details.spokenSummary) } }
+                        }
+                    }
+
+                    if (pointsDeferred != null) {
+                        val ptsResult = pointsDeferred.await()
+                        val sampled = ptsResult.getOrNull()
+                        if (!sampled.isNullOrEmpty()) {
+                            _hudState.update {
+                                it.copy(
+                                    stardustHologram = it.stardustHologram.copy(
+                                        isActive = true,
+                                        isMaterializing = false,
+                                        title = displayTitle,
+                                        autoSpin = isGlobeHint,
+                                        isGlobeSphere = isGlobeHint,
+                                        points = sampled,
+                                        generationToken = System.currentTimeMillis(),
+                                        errorMessage = null
+                                    ),
+                                    activeTaskLabel = "STARDUST // ${displayTitle.take(22)}"
+                                )
+                            }
+                        } else {
+                            val errMsg = ptsResult.exceptionOrNull()?.localizedMessage
+                                ?.takeIf { it.isNotBlank() }
+                                ?: "এই মুহূর্তে তারা দিয়ে ছবি তৈরি করা যায়নি। আবার বলুন।"
+                            _hudState.update {
+                                it.copy(
+                                    stardustHologram = it.stardustHologram.copy(
+                                        isActive = false,
+                                        isMaterializing = false,
+                                        errorMessage = errMsg
+                                    ),
+                                    statusToast = errMsg,
+                                    activeTaskLabel = "STANDBY // ALL SYSTEMS NOMINAL"
+                                )
+                            }
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Log.e(TAG, "Stardust hologram failed", t)
+                if (instantModel == null) {
+                    _hudState.update {
+                        it.copy(
+                            stardustHologram = it.stardustHologram.copy(
+                                isActive = false,
+                                isMaterializing = false,
+                                errorMessage = t.localizedMessage ?: "তারা দিয়ে ছবি তৈরি করতে সমস্যা হয়েছে।"
+                            ),
+                            statusToast = "তারা দিয়ে ছবি তৈরি করতে সাময়িক সমস্যা হয়েছে।",
+                            activeTaskLabel = "STANDBY // ALL SYSTEMS NOMINAL"
+                        )
+                    }
+                }
+            }
+        }
     }
 
     /**

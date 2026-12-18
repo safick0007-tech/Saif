@@ -69,15 +69,16 @@ private const val INPUT_SAMPLE_RATE = 16_000
 private const val OUTPUT_SAMPLE_RATE = 24_000
 private const val CONNECT_ATTEMPT_TIMEOUT_MS = 30_000L
 private const val SETUP_COMPLETE_TIMEOUT_MS = 24_000L
-private const val SPEECH_END_SILENCE_FAST_MS = 340L
-private const val SPEECH_END_SILENCE_SLOW_MS = 380L
-private const val POST_PLAYBACK_ECHO_GUARD_MS = 180L
+private const val SPEECH_END_SILENCE_FAST_MS = 240L
+private const val SPEECH_END_SILENCE_SLOW_MS = 320L
+private const val POST_PLAYBACK_ECHO_GUARD_MS = 140L
 private const val PLAYBACK_IDLE_WATCHDOG_FAST_MS = 1_400L
 private const val PLAYBACK_IDLE_WATCHDOG_SLOW_MS = 3_200L
-private const val RESPONSE_NUDGE_WATCHDOG_FAST_MS = 1_200L
-private const val RESPONSE_NUDGE_WATCHDOG_SLOW_MS = 2_400L
+private const val RESPONSE_NUDGE_WATCHDOG_FAST_MS = 700L
+private const val RESPONSE_NUDGE_WATCHDOG_SLOW_MS = 1_600L
 private const val WS_BACKPRESSURE_LIMIT_BYTES = 480_000L
-private const val WS_SLOW_LINK_TRIGGER_BYTES = 10_000L
+private const val WS_SLOW_LINK_TRIGGER_BYTES = 48_000L
+private const val WS_FAST_LINK_RECOVER_BYTES = 6_000L
 private const val MAX_AUTO_RECONNECT_ATTEMPTS = 6
 
 // Ordered Gemini Live WebSocket fallback models (verified native audio models first)
@@ -248,11 +249,12 @@ class LiveSoulEngine(
         val upKbps = caps.linkUpstreamBandwidthKbps
         val downKbps = caps.linkDownstreamBandwidthKbps
         val isWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        // Stay in full-duplex real-time Gemini Live streaming on Wi-Fi, 5G, 4G, and healthy 3G;
+        // ONLY divert to the REST AAC bridge on genuinely choked 2G/EDGE links or proven WS congestion!
         return if (isWifi) {
-            (upKbps in 1..4_000) || (downKbps in 1..6_000)
+            (upKbps in 1..600) || (downKbps in 1..800)
         } else {
-            // Cellular (2G / 3G / weak 4G / LTE): use ultra-light 12kbps High-Frequency Turbo mode unless fast upload is confirmed
-            upKbps <= 0 || upKbps < 8_000 || (downKbps in 1..10_000)
+            (upKbps in 1..650) || (downKbps in 1..900)
         }
     }
 
@@ -806,56 +808,65 @@ class LiveSoulEngine(
                     if (!isRunning.get()) throw CancellationException("Live Soul cancelled while connecting")
                     val useRealtimeCfg = (tier <= 1)
                     val useGoogleSearch = (tier == 0)
-                    try {
-                        val session = DirectGeminiLiveSession.connect(
-                            apiKey = currentKey,
-                            modelName = modelPath,
-                            voiceName = voiceName,
-                            systemPrompt = systemPrompt,
-                            includeRealtimeInputConfig = useRealtimeCfg,
-                            includeGoogleSearch = useGoogleSearch,
-                            disableThinkingBudget = false,
-                            isLowBandwidth = isLowBandwidth,
-                            connectTimeoutMs = CONNECT_ATTEMPT_TIMEOUT_MS,
-                            setupCompleteTimeoutMs = SETUP_COMPLETE_TIMEOUT_MS
-                        )
-                        activeDirectApiKey = currentKey
-                        liveSetupCompatTier = tier
-                        com.example.core.ai.GeminiKeyRotator.markKeySuccess(
-                            key = currentKey,
-                            bucket = com.example.core.ai.GeminiKeyBucket.LIVE
-                        )
-                        return session
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (err: LiveWebSocketException) {
-                        lastErr = err
-                        Log.w(TAG, "Direct Live ($modelPath, tier=$tier, key #${keyIdx + 1}) failed [code=${err.code}]: ${err.rawReason}")
-
-                        // Immediately rotate to next active key on quota / invalid key errors
-                        if (com.example.core.ai.GeminiKeyRotator.isRotatableErrorDetail(err.code, err.rawReason)) {
-                            hadRotatableError = true
-                            com.example.core.ai.GeminiKeyRotator.markKeyCooldown(
+                    // Try zero-thinking FIRST for instant Gemini AI Live replies (saves 1.5–4s per turn!),
+                    // then cleanly fall back to default thinking if a preview endpoint rejects thinkingConfig.
+                    val thinkingOptions = if (tier <= 1) listOf(true, false) else listOf(false)
+                    var advanceToNextModel = false
+                    for (zeroThink in thinkingOptions) {
+                        try {
+                            val session = DirectGeminiLiveSession.connect(
+                                apiKey = currentKey,
+                                modelName = modelPath,
+                                voiceName = voiceName,
+                                systemPrompt = systemPrompt,
+                                includeRealtimeInputConfig = useRealtimeCfg,
+                                includeGoogleSearch = useGoogleSearch,
+                                disableThinkingBudget = zeroThink,
+                                isLowBandwidth = isLowBandwidth,
+                                connectTimeoutMs = CONNECT_ATTEMPT_TIMEOUT_MS,
+                                setupCompleteTimeoutMs = SETUP_COMPLETE_TIMEOUT_MS
+                            )
+                            activeDirectApiKey = currentKey
+                            liveSetupCompatTier = tier
+                            com.example.core.ai.GeminiKeyRotator.markKeySuccess(
                                 key = currentKey,
-                                httpCode = err.code ?: 429,
-                                reason = err.rawReason,
                                 bucket = com.example.core.ai.GeminiKeyBucket.LIVE
                             )
-                            rotateToNextKey = true
+                            return session
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (err: LiveWebSocketException) {
+                            lastErr = err
+                            Log.w(TAG, "Direct Live ($modelPath, tier=$tier, thinkZero=$zeroThink, key #${keyIdx + 1}) failed [code=${err.code}]: ${err.rawReason}")
+
+                            // Immediately rotate to next active key on quota / invalid key errors
+                            if (com.example.core.ai.GeminiKeyRotator.isRotatableErrorDetail(err.code, err.rawReason)) {
+                                hadRotatableError = true
+                                com.example.core.ai.GeminiKeyRotator.markKeyCooldown(
+                                    key = currentKey,
+                                    httpCode = err.code ?: 429,
+                                    reason = err.rawReason,
+                                    bucket = com.example.core.ai.GeminiKeyBucket.LIVE
+                                )
+                                rotateToNextKey = true
+                                break
+                            }
+
+                            // On 1007 (Invalid Argument) or 1008 (Policy Violation), retry without thinkingConfig or simpler tier!
+                            if ((err.code == 1007 || err.code == 1008) && isRunning.get()) {
+                                continue
+                            }
+                            // Otherwise move on to next model
+                            advanceToNextModel = true
+                            break
+                        } catch (err: Exception) {
+                            lastErr = err
+                            Log.w(TAG, "Direct Live model ($modelPath, tier=$tier, thinkZero=$zeroThink) failed: ${err.message}")
+                            advanceToNextModel = true
                             break
                         }
-
-                        // On 1007 (Invalid Argument) or 1008 (Policy Violation), immediately try simpler tier on SAME model!
-                        if ((err.code == 1007 || err.code == 1008) && tier < 2 && isRunning.get()) {
-                            continue
-                        }
-                        // Otherwise move on to next model
-                        break
-                    } catch (err: Exception) {
-                        lastErr = err
-                        Log.w(TAG, "Direct Live model ($modelPath, tier=$tier) failed: ${err.message}")
-                        break
                     }
+                    if (rotateToNextKey || advanceToNextModel) break
                 }
                 if (rotateToNextKey) break
             }
@@ -993,7 +1004,7 @@ class LiveSoulEngine(
         val record = audioRecord ?: return
         // Crisp 80ms PCM chunk at 16kHz 16-bit mono = 1280 samples = 2560 bytes
         val frameBytes = ByteArray(2560)
-        val silentFrame = ByteArray(2560)
+        val silentFrame = ByteArray(1280) // crisp 40ms tail flush before instant audioStreamEnd
         // 4-frame (320ms) pre-roll queue so soft Bengali/English opening syllables are NEVER clipped
         val preRollQueue = ArrayDeque<ByteArray>(5)
         // Adaptive 2G/3G coalescing buffer for raw PCM fallback path
@@ -1019,6 +1030,8 @@ class LiveSoulEngine(
         var awaitingReplySinceMs = 0L
         var queueDrainedAtMs = 0L
         var reNudgedThisTurn = false
+        var congestedProbeStreak = 0
+        var healthyProbeStreak = 0
         var lowBandwidthMode = isLowBandwidthNetwork()
         // Lock transport mode per spoken utterance so we NEVER switch mid-sentence!
         var turnLowBandwidthMode = lowBandwidthMode
@@ -1066,11 +1079,18 @@ class LiveSoulEngine(
             if (pcm.isEmpty()) return
             if (directSession != null) {
                 val queued = directSession.queueSizeBytes()
-                // Real-time slow-link sensing: if uplink queue grows past 16KB even on Wi-Fi, latch 2G/3G turbo mode
-                if (queued > WS_SLOW_LINK_TRIGGER_BYTES && !observedCongestionSlowLink) {
-                    observedCongestionSlowLink = true
-                    lowBandwidthMode = true
-                    _state.update { if (it.isActive) it.copy(isLowBandwidthMode = true) else it }
+                // Hysteresis slow-link sensing: require sustained >48KB queue across 3 frames before switching
+                // away from real-time full-duplex Gemini Live streaming!
+                if (queued > WS_SLOW_LINK_TRIGGER_BYTES) {
+                    congestedProbeStreak++
+                    healthyProbeStreak = 0
+                    if (congestedProbeStreak >= 3 && !observedCongestionSlowLink) {
+                        observedCongestionSlowLink = true
+                        lowBandwidthMode = true
+                        _state.update { if (it.isActive) it.copy(isLowBandwidthMode = true) else it }
+                    }
+                } else if (queued <= WS_FAST_LINK_RECOVER_BYTES) {
+                    congestedProbeStreak = 0
                 }
                 // Generous 480KB ceiling ensures 2G/3G NEVER drops mid-sentence speech packets!
                 if (!isCriticalTail && queued > WS_BACKPRESSURE_LIMIT_BYTES) {
@@ -1183,9 +1203,19 @@ class LiveSoulEngine(
                 }
 
                 val nowMs = System.currentTimeMillis()
-                // Periodically adapt between 2G/3G Low-Net Turbo and 16kHz HD ONLY between spoken turns
-                if (!userSpeakingTurnActive && nowMs - lastNetworkCheckMs >= 4_000L) {
+                // Periodically adapt between 2G/3G Low-Net Turbo and real-time 16kHz Gemini Live between spoken turns
+                if (!userSpeakingTurnActive && nowMs - lastNetworkCheckMs >= 1_500L) {
                     lastNetworkCheckMs = nowMs
+                    if (observedCongestionSlowLink && (directSession?.queueSizeBytes() ?: 0L) <= WS_FAST_LINK_RECOVER_BYTES) {
+                        healthyProbeStreak++
+                        if (healthyProbeStreak >= 2) {
+                            observedCongestionSlowLink = false
+                            healthyProbeStreak = 0
+                            congestedProbeStreak = 0
+                        }
+                    } else if (observedCongestionSlowLink) {
+                        healthyProbeStreak = 0
+                    }
                     val updatedLowBw = isLowBandwidthNetwork()
                     if (updatedLowBw != lowBandwidthMode) {
                         lowBandwidthMode = updatedLowBw
@@ -1615,13 +1645,13 @@ class LiveSoulEngine(
                                                     }
                                                 }
                                                 is GeminiSttResult.ApiUnavailable -> {
-                                                    // Seamless zero-loss fallback: stream the exact captured PCM at 8kHz over WebSocket!
-                                                    Log.w(TAG, "2G/3G AAC Bridge unavailable (${sttRes.reason}) — rescuing with 8kHz WebSocket PCM")
+                                                    // Seamless zero-loss fallback: stream the exact captured 16kHz PCM over WebSocket
+                                                    // (native-audio endpoints require audio/pcm;rate=16000 to avoid 1007/1008 drops!)
+                                                    Log.w(TAG, "2G/3G AAC Bridge unavailable (${sttRes.reason}) — rescuing with 16kHz WebSocket PCM")
                                                     val enhanced = VoiceSttAudioCodec.enhanceVoicePcm16ForClarity(capturedPcm)
                                                     val rescuePcm = if (enhanced.isNotEmpty()) enhanced else capturedPcm
                                                     runCatching {
-                                                        directSession.sendAudioPcm(downsample16kTo8k(rescuePcm), sampleRateHz = 8_000)
-                                                        directSession.sendAudioPcm(downsample16kTo8k(silentFrame), sampleRateHz = 8_000)
+                                                        directSession.sendAudioPcm(rescuePcm, sampleRateHz = 16_000)
                                                         directSession.sendAudioStreamEnd()
                                                     }
                                                 }
@@ -1633,9 +1663,11 @@ class LiveSoulEngine(
                                 }
                             } else {
                                 lastTurnUsedAacTextBridge = false
-                                // Fast Wi-Fi / 4G path: flush remaining speech + crisp silence tail + official audioStreamEnd
+                                // Fast Wi-Fi / 4G path: flush remaining speech and signal instant turn end immediately
                                 flushCoalesced(use8k = turnLowBandwidthMode, isCriticalTail = true)
-                                transmitRawPcm(silentFrame, use8k = turnLowBandwidthMode, isCriticalTail = true)
+                                if (turnLowBandwidthMode) {
+                                    transmitRawPcm(silentFrame, use8k = true, isCriticalTail = true)
+                                }
                                 directSession?.sendAudioStreamEnd()
                                 awaitingReplySinceMs = nowMs
                                 queueDrainedAtMs = 0L

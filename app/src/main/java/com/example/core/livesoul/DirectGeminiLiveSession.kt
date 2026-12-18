@@ -183,7 +183,7 @@ internal class DirectGeminiLiveSession private constructor(
                 .connectTimeout(25, TimeUnit.SECONDS)
                 .writeTimeout(45, TimeUnit.SECONDS)
                 .readTimeout(0, TimeUnit.MILLISECONDS)
-                .pingInterval(20, TimeUnit.SECONDS)
+                .pingInterval(15, TimeUnit.SECONDS)
                 .retryOnConnectionFailure(true)
                 .build()
         }
@@ -270,9 +270,9 @@ internal class DirectGeminiLiveSession private constructor(
                                     JSONObject().apply {
                                         put("disabled", false)
                                         put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
-                                        put("endOfSpeechSensitivity", "END_SENSITIVITY_LOW")
-                                        put("prefixPaddingMs", if (isLowBandwidth) 220 else 200)
-                                        put("silenceDurationMs", if (isLowBandwidth) 580 else 520)
+                                        put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
+                                        put("prefixPaddingMs", if (isLowBandwidth) 150 else 100)
+                                        put("silenceDurationMs", if (isLowBandwidth) 360 else 250)
                                     }
                                 )
                             )

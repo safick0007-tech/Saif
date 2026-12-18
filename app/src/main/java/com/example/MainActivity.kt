@@ -627,6 +627,7 @@ private fun MarkLviiApp(
                                 onShareHoloProjection = { idx -> viewModel.shareHoloCanvasProjection(idx) },
                                 onClearHoloMedia = { viewModel.clearHoloCanvasMedia() },
                                 onCloseHoloCanvas = { viewModel.closeHoloCanvas() },
+                                onDismissStardustHologram = { viewModel.dismissStardustHologram() },
                                 onSubmitHoloPrompt = { viewModel.submitHoloCanvasPrompt(it) },
                                 onHoloSilentVoiceClick = { viewModel.toggleHoloCanvasSilentVoice() },
                                 ytStudioUnreadCount = studioUnreadCount,

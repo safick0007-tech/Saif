@@ -9,6 +9,7 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -86,6 +87,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
@@ -242,6 +244,7 @@ fun HudHomeScreen(
     onShareHoloProjection: (Int) -> Unit = {},
     onClearHoloMedia: () -> Unit = {},
     onCloseHoloCanvas: () -> Unit = {},
+    onDismissStardustHologram: () -> Unit = {},
     onSubmitHoloPrompt: (String) -> Unit = {},
     onHoloSilentVoiceClick: () -> Unit = {},
     ytStudioUnreadCount: Int = 0,
@@ -888,6 +891,11 @@ fun HudHomeScreen(
                                             .weight(1f),
                                         contentAlignment = Alignment.TopCenter
                                     ) {
+                                        val reactorStageAlpha by animateFloatAsState(
+                                            targetValue = if (hudState.stardustHologram.isActive) 0.24f else 1f,
+                                            animationSpec = tween(450),
+                                            label = "reactor_stardust_dim"
+                                        )
                                         if (settings.avatarFullFocus) {
                                             if (gfActive) {
                                                 HolographicGirlfriendAvatar(
@@ -900,6 +908,7 @@ fun HudHomeScreen(
                                                         .fillMaxWidth()
                                                         .height(366.dp)
                                                         .align(Alignment.Center)
+                                                        .alpha(reactorStageAlpha)
                                                 )
                                             } else {
                                                 HolographicAvatarCanvas(
@@ -910,6 +919,7 @@ fun HudHomeScreen(
                                                         .fillMaxWidth()
                                                         .height(274.dp)
                                                         .align(Alignment.Center)
+                                                        .alpha(reactorStageAlpha)
                                                 )
                                             }
                                         } else {
@@ -925,6 +935,7 @@ fun HudHomeScreen(
                                                     .padding(top = if (gfActive && settings.avatarMode) 4.dp else 8.dp)
                                                     .size(if (gfActive && settings.avatarMode) 196.dp else 268.dp)
                                                     .align(Alignment.TopCenter)
+                                                    .alpha(reactorStageAlpha)
                                             )
                                             if (settings.avatarMode) {
                                                 if (gfActive) {
@@ -939,6 +950,7 @@ fun HudHomeScreen(
                                                             .fillMaxWidth()
                                                             .height(294.dp)
                                                             .align(Alignment.BottomCenter)
+                                                            .alpha(reactorStageAlpha)
                                                     )
                                                 } else {
                                                     // Complete 3D Wireframe Face centered in exact 182dp proportions;
@@ -951,10 +963,20 @@ fun HudHomeScreen(
                                                             .fillMaxWidth()
                                                             .height(184.dp)
                                                             .align(Alignment.BottomCenter)
+                                                            .alpha(reactorStageAlpha)
                                                     )
                                                 }
                                             }
                                         }
+
+                                        // 3D Stardust Particle Hologram rendered directly over the Iron Man Arc Reactor + Face stage
+                                        com.example.ui.components.StardustHologramOverlay(
+                                            state = hudState.stardustHologram,
+                                            isJarvisSpeaking = hudState.isJarvisSpeakingNow,
+                                            speakingEnergy = activeJarvisSpeakEnergy,
+                                            onDismiss = onDismissStardustHologram,
+                                            modifier = Modifier.matchParentSize()
+                                        )
 
                                         // Iron Man Listening Light Effect — reactive sonar rings, visor side-arcs & live 9-bar voice equalizer
                                         IronManListeningLightOverlay(

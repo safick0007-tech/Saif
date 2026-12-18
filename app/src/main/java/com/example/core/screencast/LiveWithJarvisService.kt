@@ -680,10 +680,12 @@ class LiveWithJarvisService : Service() {
         val upKbps = caps.linkUpstreamBandwidthKbps
         val downKbps = caps.linkDownstreamBandwidthKbps
         val isWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        // Stay in full-duplex real-time Gemini Live streaming on Wi-Fi, 5G, 4G, and healthy 3G;
+        // ONLY divert to REST AAC bridge on genuinely choked 2G/EDGE or proven WS congestion!
         return if (isWifi) {
-            (upKbps in 1..4_000) || (downKbps in 1..6_000)
+            (upKbps in 1..600) || (downKbps in 1..800)
         } else {
-            upKbps <= 0 || upKbps < 8_000 || (downKbps in 1..10_000)
+            (upKbps in 1..650) || (downKbps in 1..900)
         }
     }
 
@@ -897,6 +899,8 @@ MIND-INTENT ENGINE & SELF-CORRECTION (মনের ভাষা ও অসম্
         var turnUsingAacBridge = false
         var lastTurnUsedAacTextBridge = false
         var lastNetProbeAtMs = 0L
+        var congestedProbeStreak = 0
+        var healthyProbeStreak = 0
 
         fun commitSlowTurnAudioBridge(capturedPcm: ByteArray, nowMs: Long) {
             if (capturedPcm.size < 4_800) {
@@ -1044,12 +1048,26 @@ MIND-INTENT ENGINE & SELF-CORRECTION (মনের ভাষা ও অসম্
             val rawRms = clarifyAndMeasureVoice(chunk)
 
             val nowMs = System.currentTimeMillis()
-            if (nowMs - lastNetProbeAtMs >= 650L) {
+            if (nowMs - lastNetProbeAtMs >= 800L) {
                 lastNetProbeAtMs = nowMs
                 val queuedBytes = session.queueSizeBytes()
-                if (queuedBytes > 10_000L && !observedCongestionSlowLink) {
-                    observedCongestionSlowLink = true
-                    Log.i(LIVE_TAG, "Congested uplink detected ($queuedBytes B queued) — engaging 2G/3G AAC Turbo!")
+                if (queuedBytes > 48_000L) {
+                    congestedProbeStreak++
+                    healthyProbeStreak = 0
+                    if (congestedProbeStreak >= 3 && !observedCongestionSlowLink) {
+                        observedCongestionSlowLink = true
+                        Log.i(LIVE_TAG, "Sustained congested uplink ($queuedBytes B queued) — engaging 2G/3G AAC Turbo!")
+                    }
+                } else if (queuedBytes <= 6_000L) {
+                    congestedProbeStreak = 0
+                    if (observedCongestionSlowLink) {
+                        healthyProbeStreak++
+                        if (healthyProbeStreak >= 3) {
+                            observedCongestionSlowLink = false
+                            healthyProbeStreak = 0
+                            Log.i(LIVE_TAG, "Uplink recovered — returning to instant full-duplex Gemini Live!")
+                        }
+                    }
                 }
                 if (!userSpeakingTurnActive) {
                     lowBandwidthMode = isLowBandwidthNetwork()
@@ -1275,8 +1293,8 @@ MIND-INTENT ENGINE & SELF-CORRECTION (মনের ভাষা ও অসম্
 
                 if (userSpeakingTurnActive) {
                     val silentForMs = nowMs - lastSpeechAtMs
-                    // Snappy end-of-speech window (440ms on 2G/3G Turbo, 520ms on normal) so reply starts immediately
-                    val endSilenceMs = if (turnLowBandwidthMode) 440L else 520L
+                    // Gemini AI Live instant turn-taking: 260ms on normal links, 360ms on genuinely slow 2G/3G
+                    val endSilenceMs = if (turnLowBandwidthMode) 360L else 260L
                     if (silentForMs < endSilenceMs) {
                         val enhancedPause = applySoftVoiceGain(chunk, rawRms, adaptiveNoiseFloor, isSpeechFrame = false)
                         if (turnUsingAacBridge) {
@@ -1301,7 +1319,6 @@ MIND-INTENT ENGINE & SELF-CORRECTION (মনের ভাষা ও অসম্
                         } else {
                             lastTurnUsedAacTextBridge = false
                             runCatching {
-                                session.sendAudioPcm(silentTailFrame, INPUT_SAMPLE_RATE)
                                 session.sendAudioStreamEnd()
                             }
                             awaitingReplySinceMs.set(nowMs)
@@ -1329,7 +1346,7 @@ MIND-INTENT ENGINE & SELF-CORRECTION (মনের ভাষা ও অসম্
 
                     val waitStart = awaitingReplySinceMs.get()
                     if (waitStart > 0L && !isModelTurnActive.get() && !lastTurnUsedAacTextBridge &&
-                        (nowMs - waitStart) >= 1_400L && !reNudgedThisTurn
+                        (nowMs - waitStart) >= 750L && !reNudgedThisTurn
                     ) {
                         reNudgedThisTurn = true
                         runCatching { session.sendAudioStreamEnd() }
@@ -1792,16 +1809,19 @@ MIND-INTENT ENGINE & SELF-CORRECTION (মনের ভাষা ও অসম্
         try {
             var lastChunkAtMs = 0L
             while (isSessionRunning.get() && serviceScope.isActive) {
-                val nextChunk = channel.tryReceive().getOrNull()
+                val gapLimitMs = if (isModelTurnActive.get()) 680L else 360L
+                val waitMs = if (isJarvisPlayingAudio.get()) gapLimitMs else 250L
+                val nextChunk = kotlinx.coroutines.withTimeoutOrNull(waitMs) {
+                    channel.receiveCatching().getOrNull()
+                }
                 if (nextChunk == null) {
-                    val gapLimitMs = if (isModelTurnActive.get()) 680L else 360L
+                    if (channel.isClosedForReceive) break
                     if (isJarvisPlayingAudio.get() && System.currentTimeMillis() - lastChunkAtMs >= gapLimitMs) {
                         isJarvisPlayingAudio.set(false)
                         playbackEndedAtMs.set(System.currentTimeMillis())
                         AiMasterAssistantBridge.setJarvisSpeaking(false)
                         abandonVoiceAudioFocus()
                     }
-                    delay(12L)
                     continue
                 }
                 if (bargeInFlushed.get()) continue
